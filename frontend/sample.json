@@ -1,0 +1,11 @@
+{
+  "id":"demo-thread-01",
+  "title":"示例 · 窗台上的薄荷",
+  "current_node":"answer",
+  "mapping":{
+    "root":{"parent":null,"children":["question"],"message":null},
+    "question":{"parent":"root","children":["alternate","answer"],"message":{"author":{"role":"user"},"create_time":1704067200,"content":{"content_type":"text","parts":["怎样记录一盆薄荷的生长？"]}}},
+    "alternate":{"parent":"question","children":[],"message":{"author":{"role":"assistant"},"create_time":1704067230,"content":{"content_type":"text","parts":["可以每周拍一张照片。"]}}},
+    "answer":{"parent":"question","children":[],"message":{"author":{"role":"assistant"},"create_time":1704067290,"content":{"content_type":"text","parts":["每周一在同一位置测量高度，记下新叶数。\n\n| 周次 | 高度 | 新叶 |\n|---|---:|---:|\n| 1 | 8 cm | 2 |\n| 2 | 10 cm | 4 |"]}}}
+  }
+}

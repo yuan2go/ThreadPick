@@ -1,0 +1,940 @@
+/* ChatGPT 对话导出 v2.0 | 按当前打开的一个会话导出 Markdown。
+   仅处理网页渲染的内容。无网络接口调用、无第三方脚本、无凭据读取。
+   普通扫描 → 反向慢扫 → 顺序比对 → 定点补扫 → 下载一份文件。 */
+void (function localChatMarkdown() {
+  'use strict';
+  const origin=location.origin, path=location.pathname.replace(/\/+$/,'');
+  const match=path.match(/\/(?:c|share|chat|conversation|thread)\/([a-zA-Z0-9_-]+)$/);
+  if(!/^https:\/\/(?:(?:www\.)?chatgpt\.com|chat\.openai\.com)$/.test(origin) || !match){
+    alert('请打开有独立网址的 ChatGPT 会话后再运行。');return;
+  }
+  const id=match[1], canonical=origin+path, panelId='local-chat-export-v2';
+  const onTarget=()=>location.origin===origin && location.pathname.replace(/\/+$/,'')===path;
+  if(document.getElementById(panelId)){alert('导出面板已打开，请查看右下角。');return;}
+  const q = (node, sel) => node.querySelector(sel);
+  const qa = (node, sel) => Array.from(node.querySelectorAll(sel));
+  const attr = (node, key) => node && node.getAttribute(key) || '';
+  const tick = String.fromCharCode(96);
+  const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+  const roles = '[data-message-author-role="user"],[data-message-author-role="assistant"]';
+  const shells = '[data-testid^="conversation-turn-"],[data-turn="user"],[data-turn="assistant"],article[data-turn-id],section[data-turn-id]';
+  const prose = '.markdown,.markdown-body,.prose,[data-message-content],[data-testid="message-content"],[class*="markdown-body"],[class*="MarkdownBody"]';
+  const skipped = 'time,nav,form,textarea,[data-testid="composer"],[data-testid="message-actions"],[data-testid="copy-message-button"],[role="toolbar"],[role="menu"],[aria-label="Message actions"],[aria-label="消息操作"],style,script,template,noscript,svg,textarea,input,select,nav,[hidden],[aria-hidden="true"],.sr-only,[contenteditable="true"],[data-testid="copy-turn-action-button"],[data-testid="good-response-turn-action-button"],[data-testid="bad-response-turn-action-button"]';
+  const nameOf = role => role === 'user' ? '用户' : role === 'assistant' ? '助手' : '待核对';
+  function outer(list) {
+    const set = new Set(list);
+    return list.filter(el => {
+      for (let p = el.parentElement; p; p = p.parentElement) if (set.has(p)) return false;
+      return true;
+    });
+  }
+  const plain = text => String(text || '').replace(/\r\n?/g, '\n').replace(/\u00a0/g, ' ');
+  const compact = text => plain(text).replace(/\s+/g, ' ').trim();
+  const txt = el => plain(el.innerText || el.textContent);
+  const cut = (s, n) => s.length > n ? s.slice(0,n) + '…' : s;
+  const escapeTag = s => s.replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  function linkTarget(a) {
+    const raw = attr(a,'href').trim();
+    if (!raw || /^#/.test(raw)) return '';
+    try {
+      const u = new URL(raw, canonical);
+      if (!['http:', 'https:', 'mailto:', 'sandbox:'].includes(u.protocol) || u.username || u.password) return '';
+      if (/^(?:files\.oaiusercontent\.com|.*\.blob\.core\.windows\.net)$/.test(u.hostname) ||
+          /(?:[?&])(?:sig|signature|token|access_token|x-amz-signature|x-goog-signature)=/i.test(u.search)) {
+        return '';
+      }
+      return u.href.replace(/[()<>\s]/g, c => '%' + c.charCodeAt(0).toString(16));
+    } catch { return ''; }
+  }
+  function fenceFor(text, min) {
+    let width = min;
+    for (const m of text.matchAll(/\x60+/g)) width = Math.max(width, m[0].length + 1);
+    return tick.repeat(width);
+  }
+  function formatCode(pre, flags) {
+    let code = q(pre,'code'), cm = pre.matches('.cm-content') ? pre : q(pre,'.cm-content');
+    const lang = ((attr(code,'class') + ' ' + attr(pre,'class')).match(/(?:lang|language)-([\w.+#-]+)/i) || [])[1] ||
+      (attr(pre,'data-language') || attr(code,'data-language')).replace(/[^\w.+#-]/g,'');
+    let raw;
+    if (cm && q(cm,'.cm-line')) {
+      raw = qa(cm,'.cm-line').map(line => line.textContent).join('\n');
+      if (q(cm,'.cm-gap')) flags.add('代码块只加载了部分行');
+    } else if (code) {
+      raw = code.textContent;
+      if (q(code,'br')) raw = code.innerText || raw;
+    } else {
+      raw = Array.from(pre.childNodes).filter(n => !n.matches?.('button,[role="button"]') &&
+          !n.querySelector?.('button')).map(n => n.textContent).join('');
+      if (!raw.trim()) raw = txt(pre);
+      flags.add('请对照原页面检查代码块');
+    }
+    raw = String(raw || '').replace(/\r\n?/g,'\n');
+    const fence = fenceFor(raw, 3);
+    return '\n\n' + fence + lang + '\n' + raw + (raw.endsWith('\n')?'':'\n') + fence + '\n\n';
+  }
+  function asMarkdown(root, flags) {
+    const children = node => Array.from(node.childNodes, walk).join('');
+    const block = s => s.trim() ? '\n\n' + s.trim() + '\n\n' : '';
+    function walk(n) {
+      if (n.nodeType === 3) return escapeTag(plain(n.nodeValue).replace(/[ \t\r\n]+/g,' '));
+      if (n.nodeType !== 1 || n.matches(skipped)) return '';
+      const tag = n.tagName.toLowerCase();
+      if (n.matches('.katex-display,.katex,math,[data-math]')) {
+        const tex = q(n,'annotation[encoding="application/x-tex"]')?.textContent || attr(n,'data-math');
+        if (tex) return n.matches('.katex-display,[display="block"]') ? block('$$\n'+tex.trim()+'\n$$') : '$'+tex.trim()+'$';
+        flags.add('公式缺少 TeX 原文');
+        return txt(q(n,'.katex-html') || n);
+      }
+      if (n.matches('.whitespace-pre-wrap,.whitespace-pre-line') && !q(n,'pre,table,.katex,button,a,code,br') && n.textContent) return plain(n.textContent);
+      if (tag === 'br') return '  \n';
+      if (tag === 'hr') return block('---');
+      if (tag === 'pre' || n.matches('.cm-content')) return formatCode(n,flags);
+      if (tag === 'code') {
+        const s = n.textContent, f = fenceFor(s,1);
+        const pad = /^[ \x60]|[ \x60]$/.test(s)?' ':'';
+        return f + pad + s + pad + f;
+      }
+      if (tag === 'img' || tag === 'video' || tag === 'audio' || tag === 'canvas') {
+        flags.add('媒体仅保留说明');
+        return '〔媒体 · '+escapeTag(attr(n,'alt')||attr(n,'aria-label')||tag)+'〕';
+      }
+      if (tag === 'button' || attr(n,'role') === 'button' && tag !== 'a') {
+        const label = compact(txt(n)) || attr(n,'aria-label');
+        if (/^(?:下载|Download)\s*.{1,200}\.[a-z0-9]{2,8}$/i.test(label)) { flags.add('附件仅保留名称'); return '〔'+escapeTag(label)+'〕'; }
+        if (/^(复制|拷贝|重试|分享|编辑|朗读|更多操作|copy|edit|read aloud|retry|share)(?:$|代码| code)/i.test(label)) return '';
+        if (label && (/\.[a-z0-9]{2,7}(?:$|\s)/i.test(label) || n.matches('[data-testid*="citation"],[data-testid*="file"]'))) {
+          flags.add('附件或来源按钮仅保留名称');
+          return '〔'+escapeTag(label)+'〕';
+        }
+        return '';
+      }
+      if (tag === 'table') {
+        const rows = Array.from(n.rows || qa(n,'tr'), row =>
+          Array.from(row.cells || qa(row,'th,td'), cell => {
+            if (cell.colSpan > 1 || cell.rowSpan > 1) flags.add('表格含合并单元格');
+            return children(cell).trim().replace(/\n+/g,'<br>').replace(/\|/g,'\\|');
+          }));
+        if (!rows.length) return block(txt(n));
+        const width = Math.max(...rows.map(row => row.length));
+        const line = row => '| ' + Array.from({length:width}, (_,i) => row[i] || '').join(' | ') + ' |';
+        const lines = rows.map(line);
+        if (!q(n,'th')) lines.unshift(line([]));
+        lines.splice(1,0,line(Array(width).fill('---')));
+        return block(lines.join('\n'));
+      }
+      if (tag === 'ul' || tag === 'ol') {
+        let idx = Number(attr(n,'start') || 1);
+        const rows = Array.from(n.children).filter(e => e.tagName === 'LI').map(li => {
+          if (attr(li,'value')) idx = Number(attr(li,'value'));
+          const marker = tag === 'ol' ? String(idx++) + '. ' : '- ';
+          const value = children(li).trim().replace(/\n{3,}/g,'\n\n');
+          return marker + value.replace(/\n/g,'\n'+' '.repeat(marker.length));
+        });
+        return block(rows.join('\n'));
+      }
+      if (tag === 'details' && !n.open) {
+        flags.add('有折叠内容');
+        return block('〔折叠〕'+compact(q(n,'summary')?.textContent));
+      }
+      const v = children(n), s = v.trim();
+      if (tag === 'a') {
+        const url = linkTarget(n);
+        const label = (s || attr(n,'aria-label') || attr(n,'download') || url).replace(/[\[\]]/g,'\\$&');
+        if (attr(n,'href') && !url && !attr(n,'href').startsWith('#')) flags.add('临时或不支持的链接仅保留标签');
+        return url ? '['+label+']('+url+')' : label;
+      }
+      if (/^h[1-6]$/.test(tag)) return block('#'.repeat(Math.min(6,2+Number(tag[1])))+' '+s);
+      if (tag === 'blockquote') return block(s.split('\n').map(x => '> '+x).join('\n'));
+      if (tag === 'strong' || tag === 'b') return s ? '**'+s+'**' : '';
+      if (tag === 'em' || tag === 'i') return s ? '*'+s+'*' : '';
+      if (tag === 'del' || tag === 's') return s ? '~~'+s+'~~' : '';
+      if (tag === 'sup' || tag === 'sub') return '<'+tag+'>'+s+'</'+tag+'>';
+      if (/^(p|section|article|figure|figcaption|div|dl|dt|dd)$/.test(tag)) return block(v);
+      return v;
+    }
+    // 只合并代码围栏外由嵌套块生成的空行。
+    let inFence = '', blanks = 0;
+    return walk(root).trim().split('\n').filter(line => {
+      if (inFence) { if (line.trim() === inFence) inFence = ''; return true; }
+      const open = line.match(/^\s*(\x60{3,})/);
+      if (open) inFence = open[1];
+      if (line.trim()) { blanks = 0; return true; }
+      return ++blanks < 2;
+    }).join('\n');
+  }
+  function extract(row, role, whole=false) {
+    const flags = new Set();
+    const authorRoots = outer([...(row.matches(roles)?[row]:[]), ...qa(row,roles)])
+      .filter(el => attr(el,'data-message-author-role') === role && !el.closest('[hidden],[aria-hidden="true"]'));
+    const sources = authorRoots.length ? authorRoots : [row];
+    const chunks = [];
+    for (const el of sources) {
+      const isUser = role === 'user';
+      const spots = isUser ? qa(el,'.whitespace-pre-wrap,[data-testid="user-message"]') : [];
+      const blocks = whole ? [] : outer(spots.length ? spots : qa(el,prose));
+      const outside=blocks.length && qa(el,'p,pre,table,ul,ol,.whitespace-pre-wrap').some(p=>
+        !p.closest('[hidden],[aria-hidden="true"],button,[role="toolbar"],.sr-only') && compact(p.textContent) &&
+        !blocks.some(b=>b.contains(p)||p.contains(b)));
+      if (blocks.length && !outside) {
+        for (const b of blocks) {
+          if (b.closest('[hidden],[aria-hidden="true"]')) continue;
+          const raw = isUser && spots.length && !q(b,'pre,table,.katex') ? (q(b,'br') ? txt(b) : plain(b.textContent)) : asMarkdown(b,flags);
+          if (raw.trim()) chunks.push(raw);
+        }
+      } else {
+        let content = isUser && el.matches('.whitespace-pre-wrap,.whitespace-pre-line') && !q(el,'pre,table,.katex') ? plain(el.textContent) : asMarkdown(el,flags);
+
+        if (content) { chunks.push(content); }
+      }
+    }
+    const body = chunks.join('\n\n').replace(/^\n+|\n+$/g,'');
+    const extras = new Set();
+    for (const el of qa(row,'a[download],img[alt],button,[data-testid*="file"],[data-testid*="attachment"],a[href^="sandbox:"]')) {
+      if (whole || el.closest('[hidden],[aria-hidden="true"],.sr-only,pre') || el.closest(prose)) continue;
+      const label = compact(attr(el,'download') || attr(el,'alt') || txt(el) || attr(el,'aria-label'));
+      const file = el.matches('a[download],[data-testid*="file"],[data-testid*="attachment"],a[href^="sandbox:"]') ||
+         /\.[a-zA-Z0-9]{2,7}(?:\s|$)/.test(label);
+      if (!file && el.tagName !== 'IMG') continue;
+      if (!label || /^(?:avatar|用户头像|个人资料照片|profile picture|favicon)$/i.test(label) || body.includes(label)) continue;
+      extras.add('〔'+(file?'附件':'图片')+' · '+escapeTag(label)+'〕');
+      flags.add('附件或图片仅保留说明');
+    }
+    if (qa(row,'button,[role="button"]').some(el => /^(?:显示更多|展开全文|展开全部|show more|read more|continue generating|继续生成|重新加载)$/i.test(compact(txt(el))))) flags.add('可能有折叠或未生成完的内容');
+    if (q(row,'[class*="line-clamp-"]:not([class*="line-clamp-none"])')) {
+      for (const el of qa(row,'[class*="line-clamp-"]')) if (el.scrollHeight > el.clientHeight+3 && !el.closest('button,a')) flags.add('检测到折叠文本');
+    }
+    if (q(row,'[aria-busy="true"],.result-streaming,.cm-gap')) flags.add('可能仍在加载');
+    const text = [...extras,body].filter(Boolean).join('\n\n');
+    return {text, flags:[...flags]};
+  }
+  function getTitle() {
+    let t=compact(document.title).replace(/^ChatGPT\s*[-–—|·:：]\s*/i,'').replace(/\s*[-–—|·:：]\s*ChatGPT(?:\s+Work)?$/i,'');
+    if(!t || /^(ChatGPT|New chat|新聊天|ChatGPT Work)$/i.test(t)) {
+      const active=qa(document,'a[aria-current="page"],a[aria-current="true"]').find(a=>attr(a,'href').split('?')[0].endsWith(path));
+      t=compact(active?.textContent || q(document,'[data-testid="conversation-title"]')?.textContent);
+    }
+    return t || 'ChatGPT-'+id.slice(0,10);
+  }
+  const ignore='nav,aside,dialog,form,textarea,[contenteditable="true"],[role="dialog"],[role="navigation"],[role="menu"],[role="textbox"],[role="complementary"],[hidden],[aria-hidden="true"],[inert],[data-testid="sidebar"],[data-testid="history-sidebar"],[id="sidebar"],[id="stage-slideover-sidebar"],.sidebar,[data-sidebar="sidebar"],[data-testid="composer"],[data-testid="composer-container"],#prompt-textarea,#'+panelId;
+  const markerSel=roles+','+shells+',[data-author-role],[data-author="user"],[data-author="assistant"],[data-role="user"],[data-role="assistant"],[data-testid="user-message"],[data-testid="assistant-message"],[data-testid="user-turn"],[data-testid="assistant-turn"],[data-testid="conversation-turn"],[data-message-id],[data-turn-id],[data-message-role],[data-message-type="user"],[data-message-type="assistant"]';
+  const uiSel='[data-testid*="copy-turn"],[data-testid*="copy-message"],[aria-label*="复制"],[aria-label*="Copy" i],button[title*="复制"],button[title*="Copy" i]';
+  const bubbleSel='.whitespace-pre-wrap,.whitespace-pre-line,[class*="user-message" i],[class*="userMessage" i],[class*="user-bubble" i],[class*="userBubble" i],[class*="user-query" i],[class*="message-user" i],[data-testid*="user-message"],[class*="justify-end"],[class*="self-end"],[class*="bg-token-message-surface"]';
+  const rendered=prose+',[class*="markdown" i],[class*="message-content" i],[class*="messageContent" i],[class*="assistant-message" i],[class*="assistantMessage" i],[class*="message-assistant" i]';
+  const semantic='article,[role="article"],[role="listitem"],[data-item-index],[data-index],[data-testid="message"],[data-testid="chat-message"],[aria-roledescription="message"],[class*="conversation-turn" i]';
+  const classUI='script,style,template,button,select,svg,[role="button"],header,footer,[role="toolbar"],[role="banner"],[role="status"],[aria-live="assertive"],.sr-only';
+  const chromeText=/^(?:(?:你已达到|你已到达|此对话已达到).{0,12}(?:长度|上限)|you(?:'ve| have) reached the maximum length|ChatGPT (?:也可能|可能|can make mistakes)|今天\s*\d{1,2}:\d\d$|昨天\s*\d{1,2}:\d\d$|(?:用时|思考了?)\s*\d+(?:\s*(?:秒|分钟|小时|分)\s*\d*\s*秒?)?$|(?:you said|chatgpt said|你说|你说过|chatgpt 说|你问)[：:]?$)/i;
+  const noChrome=el=>!el.closest(ignore) && !el.closest('pre,code,table,blockquote,li ul,li ol,button,[role="toolbar"]');
+  const diag={scopes:0,markers:0,articles:0,prose:0,buttons:0,blocks:0,height:0,strategy:new Set()};
+  function isShown(el) {
+    if(!el || el.closest(ignore)) return false;
+    const style=getComputedStyle(el);
+    return style.display!=='none' && style.visibility!=='hidden' && (!el.getClientRects || el.getClientRects().length>0 || style.display==='contents');
+  }
+  function roleOf(el,guess=true) {
+    if(!el)return '';
+    for(const name of ['data-message-author-role','data-turn','data-author-role','data-role','data-author','data-message-role','data-message-type','data-testid']){
+      const s=attr(el,name);
+      if(/^(?:chat-)?user(?:-message|-turn)?$/i.test(s)||s==='human')return 'user';
+      if(/^(?:chat-)?assistant(?:-message|-turn)?$/i.test(s)||s==='bot')return 'assistant';
+    }
+    const label=compact(attr(el,'aria-label')+' '+(q(el,'.sr-only,[data-testid="author-name"]')?.textContent||'')).slice(0,70);
+    if(/^(?:你说|您说|你问|用户|you said|your message|user message)/i.test(label))return 'user';
+    if(/^(?:chatgpt (?:said|说)|助手|assistant|chatgpt 回复)/i.test(label))return 'assistant';
+    if(!guess)return '';
+    const cls=attr(el,'class');
+    if(/user[-_ ]?(?:message|bubble|query)|message[-_]?user|self-end|justify-end|bg-token-message-surface|items-end/i.test(cls))return 'user';
+    if(/assistant[-_]?message|message[-_]?assistant/i.test(cls))return 'assistant';
+    if(q(el,'[aria-label*="好评"],[aria-label*="差评"],[aria-label*="朗读"],[aria-label*="good response" i],[data-testid*="good-response"]'))return 'assistant';
+    if(q(el,'[aria-label*="编辑消息"],[aria-label*="Edit message" i]'))return 'user';
+    if(el.matches(rendered)||q(el,rendered))return 'assistant';
+    if(el.matches(bubbleSel)||q(el,bubbleSel))return 'user';
+    return '';
+  }
+  function scrollHost(node) {
+    let backup;
+    for(let p=node;p && p!==document.body;p=p.parentElement || p.getRootNode?.()?.host){
+      if(p.clientHeight<90 || p.scrollHeight<=p.clientHeight+3 || p.matches('pre,code,table,textarea'))continue;
+      const overflow=getComputedStyle(p).overflowY;
+      if(/^(auto|scroll|overlay)$/.test(overflow))return p;
+      if(overflow==='hidden' && p.scrollTop>0 && !backup)backup=p;
+    }
+    return backup||document.scrollingElement||document.documentElement;
+  }
+  // 在公开的页面元素中寻找对话栏。没有 main 时，按对话特征、可视宽度和可滚动距离选择。
+  function locate(manual) {
+    const roots=[document.body];
+    for(let n=0;n<roots.length && n<24;n++){
+      for(const e of qa(roots[n],'*'))if(e.shadowRoot && !e.closest(ignore) && !roots.includes(e.shadowRoot))roots.push(e.shadowRoot);
+    }
+    diag.scopes=roots.length;
+    let best=null;
+    for(const scope of roots) {
+      const scores=new Map();
+      function score(e,amount) {
+        const sc=scrollHost(e), base=scope===document.body?document.body:scope;
+        const zone=(sc===document.scrollingElement || !scope.contains(sc))?(e.closest('main,[role="main"]')||base):sc;
+        if(!scores.has(zone))scores.set(zone,{sc,zone,rank:0});
+        scores.get(zone).rank+=amount;
+      }
+      if(manual && scope.contains(manual)){score(manual,1e8)}
+      for(const [sel,points] of [[markerSel,100],[semantic,12],[rendered,15],[bubbleSel,8],[uiSel,10],['main,[role="main"]',3],['p,pre,blockquote',1]]){
+        const candidates=qa(scope,sel);
+        let accepted=0;
+        for(const e of candidates){
+          if(e.closest(ignore+',pre code,header,footer') || !isShown(e))continue;
+          score(e,points);
+          if(++accepted>45)break;
+        }
+      }
+      if(!scores.size || Math.max(...[...scores.values()].map(x=>x.rank))<20) {
+        for(const e of qa(scope,'div,section,main,[role="log"]')){
+          if(e.clientHeight<150 || e.scrollHeight<=e.clientHeight+8 || e.closest(ignore) || !isShown(e))continue;
+          if(/^(auto|scroll|overlay)$/.test(getComputedStyle(e).overflowY))score(e,24);
+        }
+      }
+      for(const item of scores.values()){
+        const r=item.sc.getBoundingClientRect(),w=window.innerWidth||1000;
+        if(r.width && r.width<w*0.27)item.rank*=0.14;
+        if(item.sc.scrollHeight>item.sc.clientHeight+5)item.rank+=7;
+        if(!best || item.rank>best.rank)best=item;
+      }
+    }
+    if(!best){
+      const zone=q(document,'main,[role="main"]')||document.body;
+      best={zone,sc:scrollHost(zone)};
+    }
+    diag.height=Math.round(best.sc.scrollHeight);
+    if(manual && best.rank>=1e8)best.manual=true;
+    return best;
+  }
+  const asList=(zone,sel)=>qa(zone,sel).filter(el=>!el.closest(ignore));
+  const parents=(el,limit,depth=9)=>{
+    const a=[]; for(let p=el;p && p!==limit && p!==document.body && a.length<depth;p=p.parentElement)a.push(p);return a;
+  };
+  // 从回复操作栏回溯至同一条消息，避开代码块自己的“复制”按钮。
+  function copyBox(b,zone){
+    for(const p of parents(b.parentElement,zone,10)){
+      if(p.matches('nav,header,footer,pre,code,table'))return null;
+      if(qa(p,uiSel).filter(x=>!x.closest('pre,code,table')).length>1)return null;
+      if(p.matches('button,[role="button"],[role="toolbar"]'))continue;
+      if(q(p,rendered+','+bubbleSel+',p,pre,table,blockquote') || Array.from(p.children).some(e=>!e.matches('button,[role="button"],[role="toolbar"],.sr-only') && !e.contains(b) && compact(e.textContent)))return p;
+    }
+    return null;
+  }
+  function readId(el,role) {
+    const inside=q(el,roles+',[data-message-id]');
+    const value=attr(el,'data-message-id') || attr(inside,'data-message-id') || attr(el,'data-turn-id') || attr(el,'data-item-id');
+    const test=attr(el,'data-testid').match(/^(?:conversation-turn|message|chat-message)-(\d+)$/);
+    const n=test?.[1] ?? (attr(el,'data-item-index')||attr(el,'data-index')||attr(el,'aria-posinset'));
+    const num=/^\d{1,8}$/.test(n)?Number(n):null;
+    return {uid:value||'',num};
+  }
+  function getRows(zone,manual=false) {
+    const typed=asList(zone,markerSel).filter(e=>!e.closest('pre,code,table,header,footer') && isShown(e));
+    const boxes=asList(zone,semantic).filter(el=>noChrome(el) && isShown(el) && !el.closest('ul,ol'));
+    const copies=asList(zone,uiSel).filter(e=>!e.closest('pre,code,table,header,footer') && isShown(e));
+    const styles=asList(zone,rendered+','+bubbleSel).filter(e=>noChrome(e) && !e.closest('header,footer') && isShown(e));
+    diag.markers=Math.max(diag.markers,typed.length);
+    diag.articles=Math.max(diag.articles,boxes.length);
+    diag.prose=Math.max(diag.prose,styles.length);
+    diag.buttons=Math.max(diag.buttons,copies.length);
+    const chosen=new Map();
+    const distinct=outer(typed.filter(el=>{
+      const inside=qa(el,roles+',[data-author-role],[data-message-role]');
+      const kinds=new Set(inside.map(e=>roleOf(e,false)).filter(Boolean));
+      return kinds.size<2;
+    }));
+    const covered=el=>{
+      for(let p=el;p;p=p.parentElement)if(chosen.has(p))return true;
+      return false;
+    };
+    const ancestors=new Set();
+    function add(el,mode) {
+      if(!el || covered(el)||ancestors.has(el))return;
+      chosen.set(el,mode);
+      for(let p=el.parentElement;p && p!==zone;p=p.parentElement)ancestors.add(p);
+    }
+    for(const e of distinct)add(e,'消息标记');
+    for(const e of outer(boxes.filter(el=>!covered(el)&&!ancestors.has(el)))){
+      const count=qa(e,uiSel).filter(b=>!b.closest('pre,code,table')).length;
+      if(count>1 || (q(e,'[class*="user-message" i],[class*="userBubble" i]') && q(e,rendered)))continue;
+      if(compact(e.textContent)||q(e,'img,canvas,video'))add(e,'语义容器');
+    }
+    for(const b of copies)if(!covered(b))add(copyBox(b,zone),'回复操作区');
+    for(const e of outer(styles.filter(e=>!covered(e) && !ancestors.has(e)))){
+      if(e.closest('header,footer,button,nav,form') || !compact(e.textContent) && !q(e,'img,canvas,video'))continue;
+      if(chromeText.test(compact(e.textContent).slice(0,90)))continue;
+      add(e,'正文样式');
+    }
+    // 混合页面也检查没有消息标记的正文，避免只识别回复而漏掉提问。
+    const generic='p,pre,table,blockquote,ul,ol,h1,h2,h3,h4,h5,h6,div,section,span,figure';
+    const noUI=ignore+','+classUI+',pre code,table td,table th,blockquote p,li,[aria-label="Message actions"]';
+    function addUncovered(start) {
+      const stack=[...start.children].reverse();
+      while(stack.length){
+        const e=stack.pop();
+        if(chosen.has(e) || e.matches(noUI) || e.matches('a[href^="/c/"],a[href^="/g/"],[role="listbox"],[aria-modal="true"]'))continue;
+        if(ancestors.has(e)) { for(let j=e.children.length-1;j>=0;j--)stack.push(e.children[j]);continue; }
+        const block=e.matches('p,pre,table,blockquote,ul,ol,h1,h2,h3,h4,h5,h6,figure');
+        const hasDirect=Array.from(e.childNodes).some(n=>n.nodeType===3 && n.textContent.trim());
+        if(block || (hasDirect && e.matches(generic) && !Array.from(e.children).some(c=>c.matches('p,div,section,article')))){
+          if(!isShown(e)||e.closest('button,header,footer,form,nav'))continue;
+          const s=compact(e.textContent);
+          if(!s || chromeText.test(s) || /^(?:[0-2]?\d:\d\d|[0-9.]+|ChatGPT|新聊天|复制|编辑|更多|发送|分享|Copy|Share|Retry|Regenerate)$/i.test(s))continue;
+          if(e.matches('ul,ol')&&q(e,'a[href^="/c/"]'))continue;
+          const r=e.getBoundingClientRect();
+          if(r.width && window.innerWidth>800 && (r.right<window.innerWidth*.25 || r.left>window.innerWidth*.93))continue;
+          add(e,'未分类正文');
+        } else for(let j=e.children.length-1;j>=0;j--)stack.push(e.children[j]);
+      }
+    }
+    addUncovered(zone);
+    // 用户明确选中消息定位后，可在该栏内按可见文字的父级补充非标准标签。
+    if(manual && document.createTreeWalker){
+      const tw=document.createTreeWalker(zone,4);
+      let n;
+      while((n=tw.nextNode())){
+        const e=n.parentElement,s=compact(n.nodeValue);
+        if(!e || !s || covered(e) || ancestors.has(e) || e.closest(noUI+',a,svg,script,style') || chromeText.test(s) || !isShown(e))continue;
+        if(e===zone || e===document.body || e.matches('html,body,main'))continue;
+        add(e,'未分类正文');
+      }
+    }
+    const result=[];
+    for(const [el,mode] of chosen){
+      let role=roleOf(el,false) || roleOf(q(el,roles+',[data-author-role],[data-message-role]'),false);
+      const explicit=!!role;
+      if(!role) {
+        for(const p of parents(el,zone,4)){
+          if(p!==el && ancestors.has(p) && (q(p,'article,section') || qa(p,rendered+','+bubbleSel).length>1))break;
+          role=roleOf(p);if(role)break;
+        }
+      }
+      if(!role && mode==='未分类正文' && el.matches('p,table,ul,ol,pre,blockquote,h1,h2,h3,h4'))role='assistant';
+      const box=el.getBoundingClientRect();
+      result.push({el,role,explicit,mode,...readId(el,role),top:box.top,bottom:box.bottom});
+      diag.strategy.add(mode);
+    }
+    diag.blocks=Math.max(diag.blocks,result.length);
+    return result.sort((a,b)=>a.el===b.el?0:(a.el.compareDocumentPosition(b.el)&4)?-1:1);
+  }
+  const soft=source=>source.flags.filter(f=>!/仅保留/.test(f)).length;
+  const clean=s=>s.trim().replace(/\r\n/g,'\n');
+  function mergeBody(a,b) {
+    if(!a || !a.text)return {...(b||a)};
+    if(!b || !b.text)return {...a};
+    const x=clean(a.text),y=clean(b.text);
+    if(x===y)return {...(soft(b)<=soft(a)?b:a)};
+    const extendsText=(s,t)=>s.startsWith(t) && (t.length>=12 || /[\u3400-\u9fff]/.test(t) && t.length>=4 || s[t.length]==='\n');
+    if(extendsText(y,x) && !b.flags.includes('可能仍在加载'))return {...b};
+    if(extendsText(x,y) && !a.flags.includes('可能仍在加载'))return {...a};
+    const useB=soft(b)<soft(a) || soft(b)===soft(a) && b.text.length>=a.text.length;
+    const good=useB?b:a, other=useB?a:b;
+    if((x.includes(y)||y.includes(x)) && soft(good)<soft(other))return {...good};
+    return {...good,conflict:other.text};
+  }
+  const bodyCopy=r=>({text:r.text,flags:r.flags,conflict:r.conflict});
+  const int=n=>Number.isInteger(n);
+  const unique=values=>Array.from(new Set(values));
+  function createLog(){
+    const records=[], ids=new Map(), indexed=new Map(), elements=new WeakMap(),variants=new Map();
+    const links=new Map(),warnings=new Set();
+    let top=null,end=null,active=0,heads=0;
+    function add(rows,frame,full=false) {
+      const out=[], seen=new Set();
+      for(const row of rows) {
+        const {el,role,uid,num,mode}=row;
+        const y=row.top-frame.origin+frame.y;
+        const near=row.bottom>=frame.origin-frame.height*.26 && row.top<=frame.origin+1.26*frame.height;
+        if(!full&&!near)continue;
+        const key=uid?uid+'|'+role:'';
+        let rec=(key&&ids.get(key))||null;
+        if(rec && seen.has(rec)){warnings.add('同屏存在重复标识，已按可见位置分开');rec=null}
+        if(!rec && int(num) && indexed.has(num)){
+          const other=indexed.get(num);
+          if(!seen.has(other)&&(!uid || !other.uid || uid===other.uid)&&(!role||!other.role||role===other.role))rec=other;
+          else if(other.uid&&uid&&uid!==other.uid)warnings.add('页面编号曾对应多条消息');
+        }
+        let body;
+        const read=()=>{
+          if(!body) {
+            try{
+              body=extract(el,role,mode==='未分类正文'||mode==='正文样式');
+              body.text=clean(body.text);
+            }catch(e){body={text:'',flags:['正文转换失败']}}
+          }
+          return body;
+        };
+        if(!rec && !uid && !int(num)){
+          const current=read();
+          const previous=elements.get(el);
+          if(previous && !seen.has(previous) && previous.role===role &&
+             (previous.text===current.text || Math.abs(previous.y-y)<6))rec=previous;
+          if(!rec && current.text){
+            const candidates=variants.get(role+'|'+current.text)||[];
+            let dist=Infinity;
+            for(const c of candidates){
+              const d=Math.abs(c.y-y);
+              if(!seen.has(c)&&d<dist&&d<=Math.max(9,Math.min(45,(row.bottom-row.top)*.24))){rec=c;dist=d}
+            }
+          }
+        }
+        if(!rec) {
+          rec={uid,num,role,mode,explicit:row.explicit,y,ratio:frame.max?frame.y/frame.max:0,
+            text:'',flags:[],serial:records.length};
+          records.push(rec);links.set(rec,new Set());
+        }
+        if(!rec.uid && uid)rec.uid=uid;
+        if(!rec.role && role)rec.role=role;
+        if(int(num) && int(rec.num) && num!==rec.num)warnings.add('同一条消息的页面编号发生变化');
+        if(int(num))rec.num=num;
+        if(key&&!ids.has(key))ids.set(key,rec);
+        if(int(num)&&!indexed.has(num))indexed.set(num,rec);
+        if(!uid&&!int(num))elements.set(el,rec);
+        if(near||!rec.text||full){
+          const current=read();
+          const oldText=rec.text, merged=mergeBody(bodyCopy(rec),current);
+          if(merged.conflict || rec.conflict)rec.conflict=merged.conflict||rec.conflict;
+          rec.text=merged.text;rec.flags=merged.flags;
+          if(!uid && !int(num) && rec.text && oldText!==rec.text) {
+            const k=role+'|'+rec.text;
+            if(!variants.has(k))variants.set(k,[]);
+            variants.get(k).push(rec);
+          }
+          if(near){rec.y=y;rec.ratio=frame.max?frame.y/frame.max:0}
+        }
+        if(out.length && out.at(-1)!==rec)links.get(out.at(-1)).add(rec);
+        seen.add(rec);out.push(rec);
+      }
+      active++;return out;
+    }
+    function boundary(first,list){
+      if(!list.length)return;
+      if(first){top=list[0];heads++}else end=list.at(-1);
+    }
+    function ordered(){
+      const cmp=(a,b)=>int(a.num)&&int(b.num)&&a.num!==b.num?a.num-b.num:a.y-b.y||a.serial-b.serial;
+      const indeg=new Map(records.map(r=>[r,0]));
+      for(const next of links.values())for(const r of next)indeg.set(r,indeg.get(r)+1);
+      const queue=records.filter(r=>!indeg.get(r)),rows=[];
+      let disconnected=false;
+      while(queue.length) {
+        if(queue.length>1){queue.sort(cmp);disconnected=true}
+        const first=queue.shift();rows.push(first);
+        for(const r of links.get(first)){
+          indeg.set(r,indeg.get(r)-1);if(indeg.get(r)===0)queue.push(r);
+        }
+      }
+      const notes=[...warnings];
+      if(rows.length!==records.length){notes.push('滚动片段前后次序冲突，已按页面位置重排');rows.splice(0,rows.length,...records.slice().sort(cmp))}
+      const orderedNum=rows.length>0&&rows.every((r,i)=>int(r.num)&&(!i||r.num===rows[i-1].num+1));
+      if(disconnected && !orderedNum)notes.push('片段之间缺少重叠消息');
+      if(!top || rows[0]!==top)notes.push('未确认页面顶端');
+      if(!end || rows.at(-1)!==end)notes.push('未确认页面底端');
+      return {rows:rows.map(r=>({...r,flags:r.flags.slice()})),notes,active};
+    }
+    return {add,boundary,ordered,records,warnings};
+  }
+  // 两次扫描分开记账。以消息标识优先，按顺序对齐无标识的重复文本。
+  function pairScore(a,b) {
+    if(a.role && b.role && a.role!==b.role)return -1;
+    if(a.uid&&b.uid)return a.uid===b.uid?80:-1;
+    if(int(a.num)&&int(b.num))return a.num===b.num?42:-1;
+    if(a.text && a.text===b.text)return 17;
+    if(a.text && b.text && Math.min(a.text.length,b.text.length)>=14 &&
+      (a.text.startsWith(b.text)||b.text.startsWith(a.text)))return 9;
+    return -1;
+  }
+  function align(A,B) {
+    const n=A.length,m=B.length;
+    if(n===m && A.every((r,i)=>pairScore(r,B[i])>0))return A.map((r,i)=>[r,B[i]]);
+    if(!n||!m)return [...A.map(a=>[a,null]),...B.map(b=>[null,b])];
+    // Hirschberg 分治对齐，动态规划行仅占线性内存。
+    function scores(a,b,reverse){
+      let x=new Float64Array(b.length+1),y=new Float64Array(b.length+1);
+      for(let i=0;i<a.length;i++){
+        const r=a[reverse?a.length-1-i:i];
+        for(let j=0;j<b.length;j++){
+          const s=pairScore(r,b[reverse?b.length-1-j:j]);
+          y[j+1]=Math.max(x[j+1],y[j],x[j]+s);
+        }
+        [x,y]=[y,x];
+      }
+      return x;
+    }
+    function split(a,b) {
+      if(!a.length)return b.map(r=>[null,r]);
+      if(!b.length)return a.map(r=>[r,null]);
+      if(a.length===1){
+        let best=0,pos=-1;
+        for(let j=0;j<b.length;j++){const s=pairScore(a[0],b[j]);if(s>best){best=s;pos=j}}
+        if(pos<0)return [[a[0],null],...b.map(r=>[null,r])];
+        return b.map((r,j)=>[j===pos?a[0]:null,r]);
+      }
+      const mid=a.length>>1, left=a.slice(0,mid),right=a.slice(mid);
+      const f=scores(left,b,false),g=scores(right,b,true);
+      let score=-1,k=0;
+      for(let j=0;j<=b.length;j++){
+        const v=f[j]+g[b.length-j];
+        if(v>score || (v===score && Math.abs(j-mid*b.length/a.length)<Math.abs(k-mid*b.length/a.length))){score=v;k=j}
+      }
+      return split(left,b.slice(0,k)).concat(split(right,b.slice(k)));
+    }
+    return split(A,B);
+  }
+  function reconcile(a,b) {
+    const pairs=align(a.rows,b.rows), rows=[], notes=[], targets=[], findings=[];
+    const stat={both:0,first:0,second:0,different:0,extended:0};
+    const chosen=new Set();
+    function place(r) {
+      const key=r.uid && r.uid+'|'+r.role;
+      if(key && chosen.has(key)){
+        const old=rows.find(x=>x.uid===r.uid && x.role===r.role);
+        Object.assign(old,mergeBody(bodyCopy(old),bodyCopy(r)));
+        findings.push('两次扫描中相同 ID 的次序不同');
+        return;
+      }
+      if(key)chosen.add(key);
+      rows.push(r);
+    }
+    for(let k=0;k<pairs.length;){
+      const [x,y]=pairs[k];
+      if(x&&y) {
+        stat.both++;
+        const rec={...y,uid:y.uid||x.uid,num:y.num??x.num,role:y.role||x.role,explicit:y.explicit||x.explicit,...mergeBody(bodyCopy(x),bodyCopy(y))};
+        if(x.text!==y.text){
+          stat.different++;targets.push(y);
+          if(!rec.conflict)stat.extended++;
+        }
+        if(x.text===y.text && x.text)rec.conflict=x.conflict||y.conflict||null;
+        place(rec);k++;continue;
+      }
+      const gap=[],left=[],right=[];
+      while(k<pairs.length && (!pairs[k][0]||!pairs[k][1])){
+        const [one,two]=pairs[k++],r=one||two;
+        if(one){stat.first++;left.push(r)}else{stat.second++;right.push(r)}
+        gap.push({...r,only:one?'普通扫描':'慢速扫描'});targets.push(r);
+      }
+      if(left.length && right.length){
+        if(gap.every(r=>int(r.num)) && unique(gap.map(r=>r.num)).length===gap.length)gap.sort((a,b)=>a.num-b.num);
+        else if(left.length===right.length && left.every((r,i)=>!r.uid&&!right[i].uid&&r.role===right[i].role&&!int(r.num)&&!int(right[i].num))){
+          for(let i=0;i<left.length;i++){
+            const l=left[i], r=right[i];
+            place({...r,...mergeBody(bodyCopy(l),bodyCopy(r)),uncertain:true});
+          }
+          findings.push('无编号片段存在不同文本，按相邻消息定位，保留差异');
+          continue;
+        }else{gap.sort((a,b)=>a.y-b.y);findings.push('部分消息只在单次扫描出现，先后关系不确定')}
+      }
+      for(const r of gap)place(r);
+    }
+    if(rows.some(r=>r.conflict))findings.push('部分正文不能自动判定，另一个版本保留于文末');
+    const numbered=rows.length>0 && rows.every(r=>int(r.num));
+    const contiguous=numbered&&rows.every((r,i)=>!i||r.num===rows[i-1].num+1);
+    const indices={empty:[],unknown:[],conflicts:[],same:[],incomplete:[],single:[],gaps:[]};
+    const mark=(arr,i)=>{arr.push(i+1);targets.push(rows[i])};
+    rows.forEach((r,i)=>{
+      const prev=rows[i-1];
+      if(!r.text)mark(indices.empty,i);
+      if(!r.role)indices.unknown.push(i+1);
+      if(r.conflict)mark(indices.conflicts,i);
+      if(r.only)indices.single.push(i+1);
+      if(soft(r)>0)mark(indices.incomplete,i);
+      if(i && prev.role && r.role===prev.role && r.mode!=='未分类正文' && prev.mode!=='未分类正文'){
+        mark(indices.same,i);targets.push(prev);
+      }
+      if(i && int(prev.num) && int(r.num) && r.num!==prev.num+1) {
+        indices.gaps.push(prev.num+' → '+r.num);
+        targets.push(prev,r,{ratio:(prev.ratio+r.ratio)/2});
+      }
+    });
+    const brief=arr=>arr.slice(0,25).join('、')+(arr.length>25?' 等 '+arr.length+' 处':'');
+    if(indices.empty.length)findings.push('未读取到正文，序号 '+brief(indices.empty));
+    if(indices.gaps.length)findings.push('页面编号不连续，'+brief(indices.gaps));
+    if(indices.conflicts.length)findings.push('正文版本不一致，见文末差异附录，序号 '+brief(indices.conflicts));
+    if(indices.same.length)findings.push('相邻内容作者相同，请检查是否分段或缺少中间消息，后项序号 '+brief(indices.same));
+    if(indices.incomplete.length)findings.push('存在折叠、未加载完或格式疑点，序号 '+brief(indices.incomplete));
+    if(indices.unknown.length)findings.push('作者无法确认，序号 '+brief(indices.unknown));
+    if(indices.single.length){
+      const detail='仅在一次扫描取到，已按顺序补入，序号 '+brief(indices.single);
+      if(contiguous && rows.every(r=>r.uid || int(r.num)))notes.push(detail);else findings.push(detail);
+    }
+    if(!a.rows.length||!b.rows.length)findings.push('有一轮未取得有效消息');
+    if(numbered && rows[0].num>1){findings.push('首条页面编号为 '+rows[0].num+'，可能缺少更早消息');targets.push({ratio:0})}
+    if(rows[0]?.role==='assistant'){findings.push('开头为助手消息，请核对首问');targets.push({ratio:0})}
+    if(rows.at(-1)?.role==='user'){findings.push('末尾为用户消息，请核对是否应有回复');targets.push({ratio:1})}
+    if(rows.some(r=>!r.explicit&&r.role) && !rows.some(r=>r.role==='user'))findings.push('没有可靠定位到用户提问，请对照首尾和问题数');
+    if(!numbered)notes.push('缺少可连续核对的页面编号，文内序号是导出时生成的。');
+    if(rows.some(r=>!r.explicit&&r.role))notes.push('带“推定”的作者来自页面样式，未发现明确作者标记。');
+    if(rows.some(r=>r.mode==='未分类正文'))findings.push('部分内容按可见正文块收录，分段及作者需要核对');
+    if(rows.some(r=>!r.uid&&!int(r.num)))notes.push('部分消息缺少稳定标识，已依据正文、相邻位置和顺序比对。');
+    for(const s of unique([...a.notes,...b.notes])){
+      if(a.notes.includes(s)&&b.notes.includes(s)||s.includes('冲突')||s.includes('停止')||s.includes('异常')||s.includes('超时'))findings.push(s);
+      else notes.push('单轮提示 · '+s);
+    }
+    if(a.notes.length||b.notes.length)targets.push({ratio:0},{ratio:1});
+    return {rows,targets,stat,findings:unique(findings),notes:unique(notes),numbered,contiguous};
+  }
+  const safeFilename=s=>Array.from(s.replace(/[<>:"/\\|?*\u0000-\u001f\u007f]/g,'_').trim()).slice(0,75).join('').replace(/[ .]+$/,'')||'ChatGPT';
+  const serial=i=>String(i+1).padStart(3,'0');
+  function describe(result) {
+    const rows=result.rows;
+    return '共 '+rows.length+' 个区块，用户 '+rows.filter(r=>r.role==='user').length+'，助手 '+rows.filter(r=>r.role==='assistant').length+'，未分类 '+rows.filter(r=>!r.role).length;
+  }
+  function exportText(title,r) {
+    const {rows,counts,findings,notes,initial,stat,tries}=r;
+    const when=new Date(Date.now()+8*3600*1000).toISOString().slice(0,19).replace('T',' ');
+    const out=['# '+escapeTag(title),'','[原会话]('+canonical+')　·　'+when+'（北京时间）','',
+      '> '+describe(r)+'。仅包含此次打开的页面分支。附件及媒体保留可提取的说明或链接。','',
+      '## 导出核对记录','',
+      '- 普通扫描 '+counts[0]+' 个区块，反向慢扫 '+counts[1]+' 个区块。两轮初次对齐 '+initial.both+' 个，普通扫描独有 '+initial.first+' 个，慢扫独有 '+initial.second+' 个，正文差异 '+initial.different+' 个。',
+      '- 定点补扫 '+tries+' 个位置。最终保留 '+rows.length+' 个区块，其中 '+stat.extended+' 个采用可确认的较完整正文。',
+      '- '+(findings.length?'仍有需要核对的项目。':'在两轮可读取的内容中未发现未解决的明显缺口。')+'此检查无法证明服务器记录已全部呈现。'];
+    if(r.contiguous)out.push('- 页面区块编号 '+rows[0].num+' 至 '+rows.at(-1).num+' 连续。');
+    for(const s of findings)out.push('- **请核对**　'+s);
+    for(const s of notes)out.push('- '+s);
+    const appendix=[];
+    rows.forEach((item,i)=>{
+      out.push('','---','','## '+serial(i)+' · '+nameOf(item.role)+(!item.explicit&&item.role?'（推定）':''),'');
+      const flags=item.flags.slice();
+      if(item.only)flags.push('仅在'+item.only+'读取到');
+      if(item.conflict){
+        flags.push('另一个版本见文末');
+        appendix.push('','### 序号 '+serial(i)+' 的另一个版本','',item.conflict);
+      }
+      if(flags.length)out.push('> '+unique(flags).join('、'),'');
+      out.push(item.text||'〔未读取到该区块的正文〕');
+    });
+    if(appendix.length)out.push('','---','','## 差异附录','', '以下文本来自同一位置的不同扫描版本，无法自动判断的部分已保留。',...appendix);
+    return out.join('\n')+'\n';
+  }
+  function save(title,report) {
+    if(!onTarget())return;
+    const blob=new Blob([exportText(title,report)],{type:'text/markdown;charset=utf-8'});
+    const a=document.createElement('a'),u=URL.createObjectURL(blob);
+    a.href=u;
+    a.download=safeFilename(title)+'_'+id.slice(0,8)+(report.findings.length?'_待核对':'')+'.md';
+    document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(u),60000);
+  }
+  function createPanel() {
+    const host=document.createElement('div');host.id=panelId;
+    host.style.cssText='all:initial;position:fixed;right:14px;bottom:14px;z-index:2147483647;display:block;width:min(355px,calc(100vw - 28px))';
+    const shadow=host.attachShadow({mode:'closed'});
+    function make(parent,tag,text,css) {
+      const e=document.createElement(tag);e.textContent=text;e.style.cssText=css||'';parent.appendChild(e);return e;
+    }
+    const box=make(shadow,'section','','color:#1d353a;background:#fff;font:14px/1.6 system-ui,"Microsoft YaHei",sans-serif;padding:16px 17px;border-radius:16px;box-shadow:0 8px 44px #0003;border:1px solid #b8d0cb;max-height:72vh;overflow:auto;overflow-wrap:anywhere;box-sizing:border-box;text-align:left');
+    const flex='display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap';
+    const top=make(box,'div','',flex);
+    const caption=make(top,'strong',cut(getTitle(),20),'font-size:15px');
+    const close=make(top,'button','关闭','border:0;background:none;color:#435e5e;cursor:pointer;font-size:13px;padding:4px');
+    const line=make(box,'div','','background:#e7eeed;height:5px;border-radius:6px;margin:10px 0');
+    const progress=make(line,'div','','height:5px;background:#007762;border-radius:6px;width:1%;transition:width .15s');
+    const state=make(box,'div','','margin:6px 0;color:#066c5b;font-weight:650');
+    state.setAttribute('role','status');
+    const details=make(box,'div','','font-size:13px;white-space:pre-wrap;max-height:30vh;overflow:auto;line-height:1.65');
+    const tip=make(box,'div','','margin:10px 0;color:#506565;font-size:12px');
+    const bar=make(box,'div','',flex);
+    const button=(s,primary)=>make(bar,'button',s,'border:1px solid #a3beb9;border-radius:9px;padding:7px 10px;cursor:pointer;font-weight:600;background:'+(primary?'#046b5b;color:white':'white;color:#184842'));
+    const stop=button('停止'),again=button('重试'),manual=button('按选区定位'),download=button('再次保存',true);
+    again.hidden=manual.hidden=download.hidden=true;
+    manual.onmousedown=e=>e.preventDefault();
+    const info=make(box,'details','','margin-top:10px;font-size:12px;color:#53706e');
+    make(info,'summary','结构诊断 · 不含正文','cursor:pointer');
+    const diagText=make(info,'div','','white-space:pre-wrap;user-select:text;margin:5px 0');
+    document.body.appendChild(host);
+    return {host,close,state,details,tip,stop,again,manual,download,progress,diagText,caption};
+  }
+  function diagnostics(){
+    return 'v2.0  范围 '+diag.scopes+'  滚动高度 '+diag.height+'\n标记 '+diag.markers+'  语义容器 '+diag.articles+'  正文样式 '+diag.prose+'  操作区 '+diag.buttons+'\n单次最多识别 '+diag.blocks+' 个区块\n'+[...diag.strategy].join(' / ');
+  }
+  const ui=createPanel();
+  let running=false,cancel=false,closed=false;
+  const idleTip='运行期间请勿手动滚动、发消息或切换分支。结束后自动保存一个文件。';
+  ui.close.onclick=()=>{closed=cancel=true;ui.host.remove();ui.download.onclick=null};
+  const watch=setInterval(()=>{
+    if(!ui.host.isConnected||!onTarget()){clearInterval(watch);ui.close.onclick()}
+  },700);
+  ui.stop.onclick=()=>{cancel=true;ui.state.textContent='正在停止…'};
+  ui.again.onclick=()=>{if(!running && onTarget())run()};
+  ui.manual.onclick=()=>{
+    const selection=window.getSelection();
+    let el=selection?.anchorNode;
+    if(el?.nodeType!==1)el=el?.parentElement;
+    if(!el || selection.isCollapsed || el.closest(ignore) || !el.isConnected){
+      ui.tip.textContent='用鼠标选中原会话中一小段正文，保持选中后点「按选区定位」。';return;
+    }
+    if(!running && onTarget())run(el);
+  };
+  async function run(manual) {
+    cancel=false;running=true;
+    ui.state.style.color='#066c5b';ui.stop.hidden=false;ui.again.hidden=ui.manual.hidden=ui.download.hidden=true;
+    ui.download.onclick=null;ui.tip.textContent=idleTip;ui.details.textContent='';
+    ui.state.textContent='正在定位当前会话…';ui.progress.style.width='1%';
+    const normal=createLog(),slow=createLog();
+    let region,sc,startY,nearEnd,observer,stale=true,cached=[],phase=0,title=getTitle();
+    function guard() {
+      if(!onTarget()||closed||!ui.host.isConnected)throw Error('会话已切换');
+      if(cancel)throw Error('已停止扫描，未触发下载');
+      if(sc && !sc.isConnected)throw Error('会话区域重新加载，请重新运行');
+    }
+    async function delay(ms) {
+      guard();await wait(ms);guard();
+      while(document.hidden){ui.tip.textContent='页面位于后台。返回本标签页后继续。';await wait(600);guard()}
+      ui.tip.textContent=idleTip;
+    }
+    const maximum=()=>Math.max(0,sc.scrollHeight-sc.clientHeight);
+    const move=y=>{guard();sc.scrollTo({top:Math.max(0,Math.min(y,maximum())),behavior:'instant'})};
+    const originY=()=>sc===document.scrollingElement?0:sc.getBoundingClientRect().top;
+    const frame=()=>({origin:originY(),y:sc.scrollTop,height:sc.clientHeight,max:maximum()});
+    function status(message,progress,extra) {
+      ui.state.textContent=message;
+      ui.progress.style.width=Math.round(100*Math.min(1,Math.max(.01,progress)))+'%';
+      ui.details.textContent='普通扫描 '+normal.records.length+'　·　慢速扫描 '+slow.records.length+(extra?'\n'+extra:'');
+      ui.diagText.textContent=diagnostics();
+    }
+    function view(force) {
+      if(!observer || stale || force || !cached.length || !cached[0].el.isConnected){
+        cached=getRows(region.zone,region.manual);stale=false;
+      }else for(const r of cached){
+        const box=r.el.getBoundingClientRect();r.top=box.top;r.bottom=box.bottom;
+      }
+      return cached;
+    }
+    const collect=(log,full=false,force=false)=>log.add(view(force),frame(),full);
+    async function edge(log,top,isSlow) {
+      let same=performance.now(),prev='',list=[],start=same;
+      const point=top?0:1;
+      for(let attempt=0;attempt<260;attempt++) {
+        const before=maximum();
+        move(top?0:before);await delay(isSlow?450:310);
+        list=collect(log);
+        const delta=top?sc.scrollTop:maximum()-sc.scrollTop;
+        const sample=list[top?0:list.length-1];
+        const sig=[Math.round(maximum()),list.length,sample?.uid,sample?.text.length,sample?.num].join('|');
+        status((isSlow?'2 / 4  反向慢扫':'1 / 4  普通扫描')+' · '+(top?'核对顶部':'核对末尾'),
+          isSlow ? .35+.50*(1-point) : .04+.30*point);
+        if(sig!==prev || Math.abs(delta)>4 || !list.length){same=performance.now();prev=sig}
+        else if(performance.now()-same>(isSlow?2600:1500)){
+          list=collect(log,false,true);
+          log.boundary(top,list);return;
+        }
+        if(!list.length && performance.now()-start>5200 || performance.now()-start>105000)break;
+      }
+      log.warnings.add((top?'顶部':'底部')+'稳定性检查超时');
+    }
+    async function sweep(log,back) {
+      await edge(log,!back,back);
+      let frozen=0,empty=0;
+      const start=performance.now();
+      for(let i=0;i<28000;i++) {
+        guard();
+        const max=maximum(), y=sc.scrollTop, fraction=max?Math.max(0,Math.min(1,y/max)):1;
+        const progress=back?1-fraction:fraction;
+        status((back?'2 / 4  反向慢扫':'1 / 4  普通扫描')+' · '+Math.round(progress*100)+'%',
+          back ? .35+.50*progress : .04+.30*progress);
+        if((back?y:max-y)<=3)break;
+        const step=Math.max(35,Math.floor(sc.clientHeight*(back ? .57 : .88)));
+        move(y+(back?-step:step));await delay(back?235:100);
+        if(Math.abs(sc.scrollTop-y)<2 && Math.abs(max-maximum())<3){
+          if(++frozen>7){log.warnings.add('页面滚动停滞');break}await delay(380);
+        }else frozen=0;
+        let list=collect(log);
+        if(!list.length){
+          await delay(back?560:250);list=collect(log,false,true);
+          if(!list.length && ++empty>10){log.warnings.add('多屏没有识别到正文');empty=0}
+        }else empty=0;
+        if(performance.now()-start>2700000 || i===27999){log.warnings.add('本轮扫描超时');break}
+      }
+      await edge(log,back,back);
+    }
+    function positions(targets){
+      const max=maximum(), step=Math.max(50,sc.clientHeight*.60);
+      const sorted=unique(targets.map(r=>Math.max(0,Math.min(1,r.ratio ?? 0)))).sort((a,b)=>a-b);
+      const chosen=[];
+      for(const p of sorted)if(!chosen.length || (p-chosen.at(-1))*max>=step)chosen.push(p);
+      if(chosen.length>55){
+        slow.warnings.add('疑点跨越超过 55 个位置，补扫覆盖受限');
+        return Array.from({length:55},(_,i)=>chosen[Math.round(i*(chosen.length-1)/54)]);
+      }
+      return chosen;
+    }
+    function finish(report) {
+      const {rows,findings}=report;
+      const preview=(v,tail=false)=>{
+        const s=compact(v?.text);
+        return tail&&s.length>68?'…'+s.slice(-68):cut(s,68)||'空正文';
+      };
+      ui.caption.textContent=cut(title,20);
+      ui.state.textContent=findings.length?'已请求下载 · 有待核对项':'已请求下载 · 双轮扫描结束';
+      ui.state.style.color=findings.length?'#904719':'#066c5b';
+      ui.details.textContent=[describe(report),'普通 '+report.counts[0]+'　慢扫 '+report.counts[1]+'　补扫 '+report.tries+' 处',
+        '首条　'+preview(rows[0]),'末条　'+preview(rows.at(-1),true),...findings.slice(0,4).map(x=>'⚠ '+x)].join('\n\n');
+      ui.progress.style.width='100%';ui.details.scrollTop=0;
+      ui.tip.textContent='请查看下载列表。若浏览器未自动保存，可点「再次保存」。核对信息在同一个 Markdown 文件中。';
+      ui.manual.hidden=!findings.length;ui.download.hidden=false;ui.download.onclick=()=>{if(!running)save(title,report)};
+      ui.again.textContent='重新扫描';
+    }
+    try {
+      guard();
+      let rows=[];
+      for(let i=0;i<5;i++){
+        region=locate(manual);sc=region.sc;
+        rows=view(true);ui.diagText.textContent=diagnostics();
+        if(rows.length)break;
+        await delay(600);
+      }
+      if(!rows.length)throw Error('没有定位到可读正文。请选中一小段消息后点「按选区定位」，或展开下方结构诊断。');
+      startY=sc.scrollTop;nearEnd=maximum()-startY<80;
+      if(typeof MutationObserver!=='undefined'){
+        observer=new MutationObserver(changes=>{
+          if(changes.some(m=>m.target!==ui.host))stale=true;
+        });
+        observer.observe(region.zone,{childList:true,subtree:true,attributes:true,attributeFilter:['data-message-id','data-turn-id','data-index','hidden','aria-hidden']});
+      }
+      collect(normal);
+      phase=1;await sweep(normal,false);
+      phase=2;await sweep(slow,true);
+      phase=3;status('3 / 4  对齐消息并检查差异',.86);
+      await delay(35);
+      const a=normal.ordered(),b=slow.ordered(),initial=reconcile(a,b);
+      const counts=[a.rows.length,b.rows.length];
+      const spots=positions(initial.targets);
+      phase=4;
+      for(let i=0;i<spots.length;i++){
+        status('4 / 4  定点补扫 '+(i+1)+' / '+spots.length,.87+.12*(i+1)/spots.length,'两轮正文差异 '+initial.stat.different+' 个');
+        const base=spots[i]*maximum();
+        for(const shift of unique([-.32,0,.32].map(n=>Math.round(Math.max(0,Math.min(maximum(),base+sc.clientHeight*n)))))){
+          move(shift);await delay(shift===Math.round(base)?550:280);
+          collect(slow,false,true);
+        }
+      }
+      status('4 / 4  合并正文并生成 Markdown',.99);
+      const report=spots.length?reconcile(a,slow.ordered()):initial;
+      Object.assign(report,{counts,initial:{...initial.stat},tries:spots.length});
+      guard();
+      if(!report.rows.some(r=>r.text))throw Error('只找到空白占位区块，没有生成空文件。请选中一小段正文后再试。');
+      if(phase===4 && spots.length===55 && slow.warnings.has('疑点跨越超过 55 个位置，补扫覆盖受限'))report.findings.push('疑点位置过多，补扫覆盖受限。');
+      if(sc.clientHeight<80)report.findings.push('滚动区域高度异常');
+      if(phase===4 && spots.length>0) {
+        const repaired=report.rows.length-initial.rows.length;
+        if(repaired>0)report.notes.push('定点补扫额外找回 '+repaired+' 个区块。');
+      }
+      finish(report);save(title,report);
+    }catch(e){
+      if(closed || !onTarget())return;
+      ui.state.style.color='#974715';ui.state.textContent=cancel?'已停止':'导出未完成';
+      ui.details.textContent=cut(String(e.message||'未能识别页面布局'),240);
+      ui.tip.textContent='可在原会话选中正文后点「按选区定位」。结构诊断只显示数量，不显示聊天内容。';
+      ui.manual.hidden=false;
+    }finally{
+      observer?.disconnect();running=false;
+      if(!closed && onTarget() && sc?.isConnected && startY!==undefined){
+        try{sc.scrollTo({top:nearEnd?maximum():Math.min(startY,maximum()),behavior:'instant'})}catch{}
+      }
+      ui.stop.hidden=true;ui.again.hidden=false;ui.diagText.textContent=diagnostics();
+      if(!onTarget())ui.close.onclick();
+    }
+  }
+  run();
+})();

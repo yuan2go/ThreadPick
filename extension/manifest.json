@@ -1,0 +1,9 @@
+{
+  "manifest_version": 3,
+  "name": "ThreadPick · 拾谈",
+  "description": "点击图标，将当前打开的 ChatGPT 会话双向扫描、比对后导出为 Markdown。",
+  "version": "0.1.0",
+  "permissions": ["activeTab", "scripting"],
+  "action": { "default_title": "拾谈 · 导出此会话" },
+  "background": { "service_worker": "action.js" }
+}

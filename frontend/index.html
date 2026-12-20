@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>拾谈 · ThreadPick</title>
+<link rel="icon" href="/logo.svg">
+<link rel="stylesheet" href="/styles.css">
+<script type="module" src="/app.js"></script>
+</head>
+<body>
+<header><div class="top">
+  <div class="brand"><img src="/logo.svg" width="37" height="37" alt="">拾谈 <span>ThreadPick</span></div>
+  <div class="status"><span id="service">正在连接本机</span><button id="exit" class="link">退出服务</button></div>
+</div></header>
+<main>
+  <div class="intro"><div><small>CHATGPT　/　MARKDOWN</small><h1>导出指定会话</h1><p>保留提问、回复与代码，按会话整理成一份 Markdown。</p></div>
+  <button class="link demo" id="demo">用示例会话试用 ↗</button></div>
+  <div class="grid">
+    <section class="panel">
+      <label for="target">会话链接或 ID</label>
+      <div class="target"><input id="target" placeholder="https://chatgpt.com/c/…" autocomplete="off" spellcheck="false"><button id="clear" aria-label="清空会话链接" class="link">清空</button></div>
+      <div class="tabs" aria-label="来源">
+        <button id="liveTab" aria-pressed="true">从打开的网页</button>
+        <button id="fileTab" aria-pressed="false">从官方备份</button>
+      </div>
+      <div id="live">
+        <h2>直接从网页导出</h2>
+        <p>首次使用，把下方书签拖到书签栏。已经装好随包扩展时，直接点扩展图标即可。</p>
+        <div class="drag"><a id="bookmark" draggable="true" title="拾谈 · 导出">拾谈 · 导出</a><span>拖到浏览器书签栏 ↑</span></div>
+        <ol><li>输入链接并打开目标会话，等回复生成完毕。</li><li>在会话页点一次书签或扩展图标，保持页面在前台。</li><li>双向扫描和补扫结束后，浏览器会下载一份 Markdown。</li></ol>
+        <a id="open" class="button primary" target="_blank" rel="noopener noreferrer" aria-disabled="true">打开目标会话 ↗</a>
+        <p class="minor">链接用于定位会话。聊天页面使用浏览器当前的登录状态。导出文件保存在下载目录，当前工具页不会收到会话内容。</p>
+      </div>
+      <div id="backup" hidden>
+        <h2>从本地备份中提取</h2>
+        <p>可留空链接，先按标题查找。拖入同一批备份的 ZIP 或所有会话 JSON 分卷。</p>
+        <label class="box" id="drop" tabindex="0" for="files">
+          <strong>选择文件或拖到这里</strong><span id="filename">ZIP　/　JSON　/　JSONL</span>
+        </label>
+        <input type="file" multiple id="files" accept=".zip,.json,.jsonl" hidden>
+        <div class="actions"><button id="scan" class="primary">读取备份</button><button id="cancel" hidden>取消</button></div>
+        <progress id="progress" value="0" max="1" hidden></progress>
+        <div id="browse" hidden>
+          <label for="search" id="found">筛选会话</label>
+          <input type="search" id="search" placeholder="输入标题或 ID 筛选"><div id="list"></div>
+          <button id="more" hidden class="link">显示更多</button>
+        </div>
+        <p class="minor">备份在浏览器本地筛选。选中一条后，仅将这条会话发送到本机 Rust 服务进行核对和转换。</p>
+      </div>
+      <div id="message" role="status" aria-live="polite" hidden></div>
+    </section>
+    <section class="panel preview">
+      <div class="line"><h2 id="previewTitle">导出范围</h2><span class="tag" id="tag">网页</span></div>
+      <div id="empty">
+        <div class="art" aria-hidden="true">
+          <div class="sheet back"></div>
+          <div class="sheet"><div class="paperHead">MD</div><i></i><i></i><i></i><i></i><b>✓</b></div>
+        </div>
+        <h3 id="hintTitle">当前显示的对话分支</h3>
+        <p id="hint">普通扫描与反向慢扫会对齐消息顺序，发现差异时回到对应位置补扫。不能确认的版本会保留在文末。</p>
+        <p class="minor" id="limit">未加载的内容和旧分支可能缺失。文件名带有“待核对”时，请检查文首提示。</p>
+      </div>
+      <div id="result" hidden>
+        <h3 id="name"></h3><code id="identity"></code>
+        <div class="stats"><div><b id="userCount"></b>提问</div><div><b id="answerCount"></b>回复</div><div><b id="branchCount"></b>其他分支消息</div></div>
+        <small>首条消息</small><p id="first"></p><small>末条消息</small><p id="last"></p>
+        <div id="warnings"></div>
+        <label class="check"><input type="checkbox" id="branches" checked>把其他分支作为附录</label>
+        <div class="actions"><button class="primary" id="save">下载 Markdown</button><button id="raw">保存单会话 JSON</button></div>
+        <p class="minor">原始 JSON 含备份中的完整会话对象及相关元数据。请妥善保管。</p>
+      </div>
+    </section>
+  </div>
+  <footer><span>ThreadPick　0.1.0</span><span>每次处理一条会话 · 附件仅保留引用</span></footer>
+</main></body></html>
