@@ -30,8 +30,8 @@ export function Live() {
   }
   const steps = [
     [Puzzle, '安装扩展', '在 Chrome 或 Edge 中加载解压后的扩展文件夹。'],
-    [ScanLine, '启动双轮扫描', '在会话页点击拾谈图标，自动正向扫描、反向慢扫并补查差异。'],
-    [FileCheck2, '保存 Markdown', '浏览器自动下载文件。若标有「待核对」，可用备份逐条检查。'],
+    [ScanLine, '启动双轮扫描', '在会话页点击拾谈图标普通导出，或按 Alt + Shift + U 一键验收。'],
+    [FileCheck2, '保存 Markdown', '验收 ZIP 内含 Markdown 和报告。若标有「待核对」，可用备份逐条检查。'],
   ] as const;
   return (
     <>
@@ -147,7 +147,14 @@ export function Extension() {
         </ol>
       </section>
       <section className="card box">
-        <h2>恢复未完成的扫描</h2>
+        <h2>一键验收长会话</h2>
+        <p>
+          按 <kbd>Alt + Shift + U</kbd> 或点击扩展面板里的「一键验收」。扩展先完整扫描，再在第二次扫描中途保存并读回断点，核对差异后补扫。解压 ZIP 可得到 Markdown 和 JSON 报告。
+        </p>
+        <p>
+          临时断点含明文，完成后自动删除。写入后中断可在同一会话继续或清除。两遍都没加载的消息仍可能漏读。
+        </p>
+        <h3>恢复普通扫描</h3>
         <p>
           在原会话页点击扩展，选择「导入断点」。程序会核对已保存的普通扫描前缀，重新反向慢扫。若分支有变化，会丢弃旧记录并重扫。
         </p>

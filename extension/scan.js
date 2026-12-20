@@ -1,4 +1,4 @@
-/* ThreadPick 0.4 · ChatGPT 对话导出 | 按当前打开的一个会话导出 Markdown。
+/* ThreadPick 0.5 · ChatGPT 对话导出 | 按当前打开的一个会话导出 Markdown。
    仅处理网页渲染的内容。无网络接口调用、无第三方脚本、无凭据读取。
    普通扫描 → 反向慢扫 → 顺序比对 → 定点补扫 → 下载一份文件。 */
 void (function localChatMarkdown() {
@@ -10,7 +10,14 @@ void (function localChatMarkdown() {
   }
   const id=match[1], canonical=origin+path, panelId='local-chat-export-v2';
   const onTarget=()=>location.origin===origin && location.pathname.replace(/\/+$/,'')===path;
-  if(document.getElementById(panelId)){alert('导出面板已打开，请查看右下角。');return;}
+  const audit=typeof chrome!=='undefined' && chrome.runtime?.id && globalThis.threadPickAudit;
+  const direct=audit?.start;
+  if(audit)audit.start=false;
+  if(document.getElementById(panelId)){
+    if(direct && globalThis.threadPickStart)globalThis.threadPickStart();
+    else alert('导出面板已打开，请查看右下角。');
+    return;
+  }
   const q = (node, sel) => node.querySelector(sel);
   const qa = (node, sel) => Array.from(node.querySelectorAll(sel));
   const attr = (node, key) => node && node.getAttribute(key) || '';
@@ -694,6 +701,16 @@ void (function localChatMarkdown() {
       }
     }
     if(rows.some(r=>r.conflict))findings.push('部分正文不能自动判定，另一个版本保留于文末');
+    if(!a.rows.length||!b.rows.length)findings.push('有一轮未取得有效消息');
+    for(const s of unique([...a.notes,...b.notes])){
+      findings.push(a.notes.includes(s)&&b.notes.includes(s)?s:'单轮提示 · '+s);
+    }
+    if(a.notes.length||b.notes.length)targets.push({ratio:0},{ratio:1});
+    const persistent=findings.slice();
+    const layout=checkRows(rows,targets,stat,findings,notes);
+    return {rows,targets,stat,persistent,findings:unique(findings),notes:unique(notes),...layout};
+  }
+  function checkRows(rows,targets,stat,findings,notes){
     const numbered=rows.length>0 && rows.every(r=>int(r.num));
     const contiguous=numbered&&rows.every((r,i)=>!i||r.num===rows[i-1].num+1);
     const indices={empty:[],unknown:[],conflicts:[],same:[],incomplete:[],single:[],gaps:[]};
@@ -725,7 +742,6 @@ void (function localChatMarkdown() {
       const detail='仅在一次扫描取到，已按顺序补入，序号 '+brief(indices.single);
       findings.push(detail);
     }
-    if(!a.rows.length||!b.rows.length)findings.push('有一轮未取得有效消息');
     if(numbered && rows[0].num>1){findings.push('首条页面编号为 '+rows[0].num+'，可能缺少更早消息');targets.push({ratio:0})}
     if(rows[0]?.role==='assistant'){findings.push('开头为助手消息，请核对首问');targets.push({ratio:0})}
     if(rows.at(-1)?.role==='user'){findings.push('末尾为用户消息，请核对是否应有回复');targets.push({ratio:1})}
@@ -737,11 +753,7 @@ void (function localChatMarkdown() {
     if(rows.some(r=>!r.explicit&&r.role))notes.push('带“推定”的作者来自页面样式，未发现明确作者标记。');
     if(rows.some(r=>r.mode==='未分类正文'))findings.push('部分内容按可见正文块收录，分段及作者需要核对');
     if(rows.some(r=>!r.uid&&!int(r.num)))notes.push('部分消息缺少稳定标识，已依据正文、相邻位置和顺序比对。');
-    for(const s of unique([...a.notes,...b.notes])){
-      findings.push(a.notes.includes(s)&&b.notes.includes(s)?s:'单轮提示 · '+s);
-    }
-    if(a.notes.length||b.notes.length)targets.push({ratio:0},{ratio:1});
-    return {rows,targets,stat,findings:unique(findings),notes:unique(notes),numbered,contiguous};
+    return {numbered,contiguous};
   }
   const safeFilename=s=>Array.from(s.replace(/[<>:"/\\|?*\u0000-\u001f\u007f]/g,'_').trim()).slice(0,75).join('').replace(/[ .]+$/,'')||'ChatGPT';
   const serial=i=>String(i+1).padStart(3,'0');
@@ -854,6 +866,8 @@ void (function localChatMarkdown() {
     const tip=make(box,'div','','margin:10px 0;color:#506565;font-size:12px');
     const bar=make(box,'div','',flex);
     const button=(s,primary)=>make(bar,'button',s,'border:1px solid #a3beb9;border-radius:9px;padding:7px 10px;cursor:pointer;font-weight:600;background:'+(primary?'#046b5b;color:white':'white;color:#184842'));
+    const oneClick=button('一键验收',true), discard=button('清除验收断点'),bundle=button('再次保存 ZIP'),auditFile=button('保存验收报告');
+    oneClick.hidden=discard.hidden=bundle.hidden=auditFile.hidden=true;
     const stop=button('停止'),again=button('重试'),manual=button('按选区定位'),download=button('再次保存',true);
     const pause=button('暂停'),resume=button('从断点继续',true);
     const checkpoint=button('保存断点'),restore=button('导入断点'),summary=button('保存诊断');
@@ -867,30 +881,57 @@ void (function localChatMarkdown() {
     make(info,'summary','结构诊断 · 不含正文','cursor:pointer');
     const diagText=make(info,'div','','white-space:pre-wrap;user-select:text;margin:5px 0');
     document.body.appendChild(host);
-    return {host,close,state,details,tip,stop,again,manual,download,progress,diagText,caption,pause,resume,checkpoint,restore,file,message,summary};
+    return {host,close,state,details,tip,stop,again,manual,download,progress,diagText,caption,pause,resume,checkpoint,restore,file,message,summary,oneClick,discard,bundle,auditFile};
   }
   function diagnostics(){
-    return 'ThreadPick 0.4  范围 '+diag.scopes+'  滚动高度 '+diag.height+'\n标记 '+diag.markers+'  语义容器 '+diag.articles+'  正文样式 '+diag.prose+'  操作区 '+diag.buttons+'\n单次最多识别 '+diag.blocks+' 个区块\n'+[...diag.strategy].join(' / ');
+    return 'ThreadPick 0.5  范围 '+diag.scopes+'  滚动高度 '+diag.height+'\n标记 '+diag.markers+'  语义容器 '+diag.articles+'  正文样式 '+diag.prose+'  操作区 '+diag.buttons+'\n单次最多识别 '+diag.blocks+' 个区块\n'+[...diag.strategy].join(' / ');
   }
   const ui=createPanel();
   let running=false,cancel=false,closed=false,paused=false,pending=null;
-  const idleTip='请勿滚动或切换分支。断点含明文，仅手动保存。可直接导入原会话的断点。';
-  ui.close.onclick=()=>{closed=cancel=true;ui.host.remove();ui.download.onclick=null};
+  let pendingJob=null,storedJob=null,inAudit=false;
+  const idleTip='扫描时请勿滚动或切换分支。'+(audit?'一键验收会临时保存明文断点，完成后自动清理。':'断点含明文，请妥善保管。');
+  const auditTip='验收中请保持前台。断点仅存扩展本地，完成后删除。中断可在同一会话重新点击扩展。';
+  function auditButtons(){
+    if(!audit)return;
+    ui.oneClick.hidden=inAudit;
+    ui.oneClick.textContent=storedJob?'继续上次验收':'一键验收';
+    ui.discard.hidden=inAudit||!storedJob;
+  }
+  function startAudit(){
+    if(inAudit||closed||!onTarget()||pending||pendingJob||ui.oneClick.disabled)return;
+    const job=storedJob?{step:'resume',id:storedJob}:{step:'first',id:crypto.randomUUID()};
+    if(running){pendingJob=job;cancel=true}
+    else run(null,null,job);
+  }
+  ui.oneClick.onclick=startAudit;
+  ui.discard.onclick=async()=>{
+    if(!storedJob||inAudit)return;
+    ui.oneClick.disabled=ui.discard.disabled=true;
+    try{
+      await audit.request('remove',canonical,storedJob);
+      storedJob=null;ui.message.textContent='已删除本会话的验收断点。';auditButtons();
+    }catch(e){ui.message.textContent=e.message}
+    finally{ui.oneClick.disabled=ui.discard.disabled=false}
+  };
+  ui.close.onclick=()=>{
+    closed=cancel=true;ui.host.remove();ui.download.onclick=null;
+    if(audit&&globalThis.threadPickStart===startAudit)delete globalThis.threadPickStart;
+  };
   const watch=setInterval(()=>{
     if(!ui.host.isConnected||!onTarget()){clearInterval(watch);ui.close.onclick()}
   },700);
   ui.pause.onclick=()=>{
     paused=!paused;ui.pause.textContent=paused?'继续':'暂停';
-    ui.tip.textContent=paused?'已暂停。可保存断点，或点「继续」原地恢复。':idleTip;
+    ui.tip.textContent=paused?'已暂停。可保存断点，或点「继续」原地恢复。':inAudit?auditTip:idleTip;
   };
   ui.restore.onclick=()=>ui.file.click();
   ui.file.onchange=async()=>{
     const file=ui.file.files[0];ui.file.value='';
-    if(!file||closed||!onTarget())return;
+    if(!file||closed||inAudit||!onTarget())return;
     try{
       if(file.size>maxCheckpoint)throw Error('断点文件超过 64 MiB。');
       const seed=readCheckpoint(JSON.parse(await file.text()));
-      if(closed||!onTarget())return;
+      if(closed||inAudit||!onTarget())return;
       // Let the current scan unwind and drop its observer before moving to a checkpoint.
       if(running){
         pending=seed;cancel=true;ui.state.textContent='正在切换到断点…';
@@ -908,14 +949,17 @@ void (function localChatMarkdown() {
     }
     if(!running && onTarget())run(el);
   };
-  async function run(manual,seed=null) {
-    cancel=false;paused=false;running=true;
+  async function run(manual,seed=null,job=null) {
+    cancel=false;paused=false;running=true;inAudit=!!job;auditButtons();
+    ui.bundle.hidden=ui.auditFile.hidden=true;
+    ui.bundle.onclick=ui.auditFile.onclick=null;
+    const label=!job?'':job.step==='first'?'验收 A · ':job.step==='second'?'验收 B · 保存断点 · ':'验收 B · 恢复验证 · ';
     ui.pause.textContent='暂停';ui.pause.hidden=ui.checkpoint.hidden=false;
-    ui.resume.hidden=true;ui.restore.hidden=false;ui.message.textContent='';
+    ui.resume.hidden=true;ui.restore.hidden=inAudit;ui.message.textContent='';
     ui.summary.hidden=true;ui.summary.onclick=null;
     ui.resume.onclick=null;ui.download.textContent='再次保存';
     ui.state.style.color='#066c5b';ui.stop.hidden=false;ui.again.hidden=ui.manual.hidden=ui.download.hidden=true;
-    ui.download.onclick=null;ui.tip.textContent=idleTip;ui.details.textContent='';
+    ui.download.onclick=null;ui.tip.textContent=inAudit?auditTip:idleTip;ui.details.textContent='';
     ui.state.textContent='正在定位当前会话…';ui.progress.style.width='1%';
     let normal=createLog(seed),recovery='';
     const slow=createLog();
@@ -944,14 +988,15 @@ void (function localChatMarkdown() {
         await wait(350);guard();
       }
       pausedMs+=performance.now()-hold;
-      ui.tip.textContent=idleTip;
+      ui.tip.textContent=inAudit?auditTip:idleTip;
     }
     const maximum=()=>Math.max(0,sc.scrollHeight-sc.clientHeight);
     const move=y=>{guard();sc.scrollTo({top:Math.max(0,Math.min(y,maximum())),behavior:'instant'})};
     const originY=()=>sc===document.scrollingElement?0:sc.getBoundingClientRect().top;
     const frame=()=>({origin:originY(),y:sc.scrollTop,height:sc.clientHeight,max:maximum()});
     function status(message,progress,extra) {
-      ui.state.textContent=message;
+      ui.state.textContent=label+message;
+      if(job)progress=(job.step==='first'?0:.5)+progress*.5;
       ui.progress.style.width=Math.round(100*Math.min(1,Math.max(.01,progress)))+'%';
       ui.details.textContent='普通扫描 '+normal.records.length+'　·　慢速扫描 '+slow.records.length+(extra?'\n'+extra:'');
       ui.diagText.textContent=diagnostics();
@@ -1007,6 +1052,33 @@ void (function localChatMarkdown() {
           await delay(back?560:250);list=collect(log,false,true);
           if(!list.length && ++empty>10){log.warnings.add('多屏没有识别到正文');empty=0}
         }else empty=0;
+        if(job?.step==='second'&&!back&&!job.skip&&list.length&&maximum()>0){
+          const ratio=sc.scrollTop/maximum();
+          if(ratio>=.42&&ratio<.95&&log.records.length<job.first.rows.length){
+            let cp;
+            try{
+              const candidate=checkpoint(log,false);
+              readCheckpoint(candidate);
+              cp=candidate;
+            }catch{ /* Wait for a connected prefix. */ }
+            if(cp&&cp.rows.length&&cp.rows.at(-1).text){
+              status('提交本地断点',.18);
+              try{
+                const value=JSON.stringify({format:'ThreadPickAudit/1',first:job.first,cp});
+                await audit.request('put',canonical,job.id,value);
+                storedJob=job.id;
+              }catch{
+                job.skip='storage_error';ui.message.textContent='断点写入失败，继续独立扫描并标记未验收。';
+              }
+              guard();
+              if(storedJob===job.id){
+                // End this run. No in-memory rows or seed are passed to the next scanner.
+                pendingJob={step:'resume',id:job.id};
+                return;
+              }
+            }
+          }
+        }
         if(scanTime()-start>2700000 || i===27999){log.warnings.add('本轮扫描超时');break}
       }
       await edge(log,back,back);
@@ -1026,7 +1098,7 @@ void (function localChatMarkdown() {
     function offerSummary(report){
       const rows=report?.rows||[];
       const counts=report?.counts||[normal.records.length,slow.records.length];
-      const summary={version:'0.4.0',state:!report?'interrupted':report.findings.length?'review':'scanned',
+      const summary={version:'0.5.0',state:!report?'interrupted':report.findings.length?'review':'scanned',
         phase,forward:counts[0],reverse:counts[1],checkedPositions:report?.tries||0,
         firstComparison:report?.initial||null,blocks:rows.length,
         users:rows.filter(r=>r.role==='user').length,assistants:rows.filter(r=>r.role==='assistant').length,
@@ -1036,6 +1108,95 @@ void (function localChatMarkdown() {
         markers:diag.markers,prose:diag.prose,articles:diag.articles,buttons:diag.buttons};
       ui.summary.hidden=false;
       ui.summary.onclick=()=>downloadBlob(new Blob([JSON.stringify(summary,null,2)],{type:'application/json'}),'ThreadPick-scan.json');
+    }
+    async function completeAudit(report) {
+      const first=job.first.rows, second=audit.stats(report);
+      const before=audit.diff(first,report.rows), delta=before.out;
+      const targets=before.targets.slice();
+      for(const n of delta.firstOnly){
+        if(first[n-2])targets.push(first[n-2]);
+        if(first[n])targets.push(first[n]);
+      }
+      const spots=positions(targets.filter(r=>Number.isFinite(r.ratio)));
+      const fresh=createLog();
+      for(const [i,p] of spots.entries()){
+        status('跨轮差异补扫 '+(i+1)+' / '+spots.length,.99);
+        const base=maximum()*p;
+        for(const pos of unique([-.6,0,.6].map(n=>Math.round(Math.max(0,Math.min(maximum(),base+sc.clientHeight*n)))))){
+          move(pos);await delay(pos===Math.round(base)?540:320);
+          collect(fresh,false,true);
+        }
+      }
+      guard();
+      const fallback=job.step==='resume'&&!seed;
+      const unsafe=fallback||delta.reordered.length||delta.renumbered.length||delta.duplicatesA.length||delta.duplicatesB.length||fresh.warnings.size;
+      const fixed=unsafe?{rows:report.rows,added:[],extended:[]}:audit.repair(first,report.rows,fresh.records);
+      const changed=fixed.added.length+fixed.extended.length;
+      if(changed){
+        report.rows=fixed.rows;
+        // Recompute row numbers and gap warnings while retaining scan and boundary warnings.
+        report.findings=report.persistent.slice();
+        Object.assign(report,checkRows(report.rows,[],report.stat,report.findings,report.notes));
+        report.findings=unique(report.findings);report.notes=unique(report.notes);
+      }
+      const after=audit.diff(first,report.rows).out;
+      const matchesA=!!seed&&audit.prefix(seed.rows,first);
+      const matchesB=!!seed&&audit.prefix(seed.rows,report.rows);
+      const verified=matchesA&&matchesB&&second.forward>seed.rows.length&&
+        seed.rows.every(r=>r.mid&&r.explicit&&r.text&&!r.conflict&&!r.flags.length);
+      const cpStatus=fallback?'fallback':!seed?'skipped':verified?'verified':'review';
+      const reason=job.skip||(!seed&&!fallback?'no_safe_prefix':null);
+      const cpLabel={verified:'断点已写入并读回，续扫前缀与两份结果一致',
+        fallback:'断点锚点或前缀已变化，已弃用旧记录并重扫',
+        review:'断点已读回，但前缀或续扫证据不足',
+        skipped:reason==='storage_error'?'本地写入失败，未验证恢复':'未取得安全的中途断点，未验证恢复'}[cpStatus];
+      if(!verified)report.findings.push(cpLabel);
+      if(job.first.stats.warnings)report.findings.push('首次扫描有 '+job.first.stats.warnings+' 项疑点，请结合当前结果检查。');
+      if(report.rows.some(r=>r.mid&&!/^[a-zA-Z0-9_-]{1,150}$/.test(r.mid)))report.findings.push('部分标识无法写入索引，需核对。');
+      if(!after.strong)report.findings.push('两次结果仍有差异或缺少唯一标识，详见验收报告。未确认的旧记录未并入正文。');
+      if(fresh.warnings.size)report.findings.push('补扫时页面标识异常，已停用跨轮自动合并。');
+      if(slow.warnings.has('疑点跨越超过 55 个位置，补扫覆盖受限'))
+        report.findings.push('疑点跨越超过 55 个位置，补扫覆盖受限');
+      report.findings=unique(report.findings);
+      const statusCode=report.findings.length?'review':changed?'repaired':'matched';
+      const conclusion={review:'验收待核对',matched:'可见消息一致，恢复验证通过',repaired:'补扫后一致，恢复验证通过'}[statusCode];
+      const overview='A '+first.length+' 条，B '+second.total+' 条，跨轮补回 '+fixed.added.length+' 条，补全 '+fixed.extended.length+' 条。';
+      const scope='仅核对当前可见分支。没有独立备份基准，无法排除两次扫描共同漏读。';
+      report.notes.push('一键验收 · '+conclusion+'。'+overview,scope);
+      if(verified)report.notes.push(cpLabel+'。');
+      const record={
+        format:'ThreadPickAuditReport/1',version:'0.5.0',state:statusCode,conclusion,scope,independentReference:false,
+        checkpoint:{status:cpStatus,reason,detail:cpLabel,reloaded:job.step==='resume',
+          count:job.count||0,scrollPercent:job.count?Math.round(job.ratio*100):null,
+          matchesA,matchesB,continued:!!seed&&second.forward>job.count},
+        positions:'序号从 1 开始。firstOnly、changed、reordered、renumbered、weak、duplicatesA 按 A，secondOnly 和 duplicatesB 按 B，added 和 extended 按最终稿。',
+        first:job.first.stats,second,before:delta,
+        repair:{positions:spots.length,blocked:!!unsafe,added:fixed.added,extended:fixed.extended},
+        after,final:audit.stats(report),warnings:report.findings
+      };
+      const md=exportText(title,report);
+      record.checkedMarkdownRows=audit.checkOutput(md,id,report.rows);
+      const digest=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(md));
+      record.markdownSha256=Array.from(new Uint8Array(digest),n=>n.toString(16).padStart(2,'0')).join('');
+      const blob=audit.archive(md,record);
+      const name=safeFilename(title)+'_'+id.slice(0,8)+'_验收'+(statusCode==='review'?'_待核对':'');
+      guard();
+      finish(report);
+      ui.state.textContent=conclusion+' · 已请求下载 ZIP';
+      ui.details.textContent=overview+'\n'+cpLabel+'。\n\n'+ui.details.textContent;
+      ui.tip.textContent='ZIP 内含 Markdown 和 JSON 报告。若未自动下载，可再次保存。'+scope;
+      ui.bundle.hidden=ui.auditFile.hidden=false;
+      ui.download.textContent='单独保存 Markdown';
+      ui.download.onclick=()=>downloadBlob(new Blob([md],{type:'text/markdown;charset=utf-8'}),name+'.md');
+      ui.auditFile.onclick=()=>downloadBlob(new Blob([JSON.stringify(record,null,2)],{type:'application/json'}),'ThreadPick-audit.json');
+      ui.bundle.onclick=()=>downloadBlob(blob,name+'.zip');
+      ui.stop.hidden=ui.pause.hidden=ui.checkpoint.hidden=true;ui.message.textContent='';
+      ui.bundle.onclick();
+      if(job.step==='resume'&&storedJob===job.id){
+        try{
+          await audit.request('remove',canonical,job.id);storedJob=null;
+        }catch{ui.message.textContent='本地断点清理未确认，请检查并手动清除。'}
+      }
     }
     function finish(report) {
       offerSummary(report);
@@ -1056,6 +1217,18 @@ void (function localChatMarkdown() {
     }
     try {
       guard();
+      if(job?.step==='resume'){
+        status('从扩展本地读回断点',.18);
+        const saved=JSON.parse(await audit.request('get',canonical,job.id));
+        guard();
+        if(saved?.format!=='ThreadPickAudit/1'||!Array.isArray(saved.first?.rows)||!saved.first.rows.length||
+            !saved.first.stats||saved.first.stats.total!==saved.first.rows.length)throw Error('验收断点缺少首轮记录。');
+        seed=readCheckpoint(saved.cp);
+        if(seed.complete||seed.rows.length>=saved.first.rows.length)throw Error('验收断点不是中途前缀。');
+        normal=createLog(seed);
+        job.first=audit.validateSnapshot(saved.first);job.count=seed.rows.length;
+        job.ratio=seed.rows.at(-1).ratio;
+      }
       let rows=[];
       for(let i=0;i<5;i++){
         region=locate(manual);sc=region.sc;
@@ -1087,6 +1260,7 @@ void (function localChatMarkdown() {
       }
       if(seed&&!seed.complete)collect(normal,false,true);
       if(!seed?.complete)await sweep(normal,false,!!seed);
+      if(pendingJob)return;
       phase=2;await sweep(slow,true);
       // A URL can survive edits and branch switches. Never silently union stale records.
       if(seed && !prefixMatches(seed,slow.ordered().rows)){
@@ -1122,9 +1296,15 @@ void (function localChatMarkdown() {
         const repaired=report.rows.length-initial.rows.length;
         if(repaired>0)report.notes.push('定点补扫额外找回 '+repaired+' 个区块。');
       }
-      finish(report);save(title,report);
+      if(job?.step==='first'){
+        pendingJob={step:'second',id:job.id,first:audit.snapshot(report)};
+        return;
+      }
+      if(job){
+        await completeAudit(report);
+      }else{finish(report);save(title,report)}
     }catch(e){
-      if(closed || pending || !onTarget())return;
+      if(closed || pending || pendingJob || !onTarget())return;
       offerSummary(null);
       ui.state.style.color='#974715';ui.state.textContent=cancel?'已停止':'导出未完成';
       ui.details.textContent=cut(String(e.message||'未能识别页面布局'),240);
@@ -1146,16 +1326,41 @@ void (function localChatMarkdown() {
         }catch{ui.checkpoint.hidden=true}
       }else ui.checkpoint.hidden=true;
     }finally{
-      observer?.disconnect();running=false;
+      observer?.disconnect();running=false;inAudit=false;
       if(!closed && onTarget() && sc?.isConnected && startY!==undefined){
         try{sc.scrollTo({top:nearEnd?maximum():Math.min(startY,maximum()),behavior:'instant'})}catch{}
       }
       ui.stop.hidden=ui.pause.hidden=true;ui.again.hidden=ui.restore.hidden=false;ui.diagText.textContent=diagnostics();
       if(!onTarget())ui.close.onclick();
-      if(pending&&!closed&&onTarget()){
+      if(pendingJob&&!closed&&onTarget()){
+        const next=pendingJob;pendingJob=null;run(manual,null,next);
+      }else if(pending&&!closed&&onTarget()){
         const next=pending;pending=null;run(null,next);
+      }else{
+        auditButtons();
+        if(storedJob&&job){
+          ui.resume.hidden=true;
+          ui.tip.textContent='已保留验收断点。可继续上次验收，或清除断点后重新开始。';
+        }
       }
     }
   }
-  run();
+  async function start(){
+    if(audit){
+      try{storedJob=await audit.request('peek',canonical)}catch{
+        ui.message.textContent='验收存储不可用，可尝试重新加载扩展。';
+      }
+      if(!onTarget()||closed)return;
+      globalThis.threadPickStart=startAudit;
+      if(direct){startAudit();return}
+      if(storedJob){
+        ui.stop.hidden=ui.pause.hidden=ui.checkpoint.hidden=true;
+        ui.again.hidden=ui.restore.hidden=false;ui.again.textContent='普通导出';
+        ui.state.textContent='上次验收尚未完成';
+        ui.tip.textContent='可从本地断点继续，或清除后重新验收。';auditButtons();return;
+      }
+    }
+    run();
+  }
+  start();
 })();

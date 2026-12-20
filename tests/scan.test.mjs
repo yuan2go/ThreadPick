@@ -2,6 +2,7 @@ import {readFileSync} from 'node:fs';
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
+import {worker,unpack} from './audit-helpers.mjs';
 import {JSDOM} from 'jsdom';
 import {readExport,verifyExport} from '../frontend/logic.js';
 
@@ -68,7 +69,7 @@ test('reject foreign and malformed checkpoints',()=>{
 
 // Offline DOM with a small moving window. No real browser, credentials or service calls.
 const settle=()=>new Promise(resolve=>setImmediate(resolve));
-async function page({event,layout='typed',rows=make(22),omitted=[]}={}){
+async function page({audit,direct=true,event,layout='typed',rows=make(22),omitted=[]}={}){
   const {window}=new JSDOM('<!doctype html><title>示例</title><body><aside>无关内容</aside><div id="stage"></div></body>',{pretendToBeVisual:true});
   const {document}=window,stage=document.getElementById('stage');
   stage.style.overflowY='auto';
@@ -127,8 +128,16 @@ async function page({event,layout='typed',rows=make(22),omitted=[]}={}){
       });
     },setInterval:()=>0,clearInterval:()=>{}};
   session.location=ctx.location;
+  if(audit)audit.attach(ctx,direct);
   vm.runInNewContext(source,ctx);
   await settle();
+  if(audit){
+    for(let i=0;i<150;i++){
+      if(button('一键验收')||button('继续上次验收'))break;
+      await new Promise(resolve=>setTimeout(resolve,2));
+    }
+    assert(button('一键验收')||button('继续上次验收'),shadow.textContent);
+  }
   return session;
 }
 test('real scanner IIFE, plain layout and a length notice with no main or IDs',async t=>{
@@ -250,4 +259,153 @@ test('v0.2 synthetic files remain readable and an old checkpoint passes fresh re
   }finally{algorithm.canonical=previous}
   const md=readFileSync('tests/fixtures/web-v02.md','utf8');
   assert(verifyExport(md,{id:demo.id,rows,issues:0}).consistent);
+});
+
+async function result(session){
+  assert.equal(session.blobs.length,1,session.panel.textContent);
+  assert.match(session.names[0],/验收.*\.zip$/);
+  return unpack(Buffer.from(await session.blobs[0].arrayBuffer()));
+}
+test('one-click panel replaces ordinary export, roundtrips a real IDB transaction, saves a single bundle',async t=>{
+  const audit=worker();
+  let clicked=false;
+  const s=await page({audit,direct:false,event:s=>{
+    if(!clicked&&s.button('一键验收')){clicked=true;s.button('一键验收').click()}
+  }});
+  t.after(()=>s.window.close());
+  const {md,report,json}=await result(s);
+  assert.deepEqual(audit.ops,['peek','part','put','get','remove']);
+  assert.equal(report.state,'matched',json);
+  assert.equal(report.checkpoint.status,'verified');
+  assert(report.checkpoint.count>0&&report.checkpoint.count<s.rows.length);
+  assert(report.checkpoint.matchesA&&report.checkpoint.matchesB&&report.checkpoint.continued);
+  assert.equal(report.before.matched,s.rows.length);
+  assert.equal(report.independentReference,false);
+  assert.equal(report.final.warnings,0);
+  assert(!/示例|记录 \d|下一步|synthetic|chatgpt\.com|"k\d+"/.test(json));
+  assert.deepEqual(readExport(md,id).rows.map(r=>r.text),s.rows.map(r=>r.text));
+  s.button('单独保存 Markdown').click();s.button('保存验收报告').click();
+  assert.equal(await s.blobs[1].text(),md);
+  assert.equal(await s.blobs[2].text(),json);
+  assert.equal(await audit.attach().request('peek',algorithm.canonical),null);
+});
+test('stop after persistence and recover from the same store in a fresh document',async t=>{
+  const audit=worker();
+  let stopped=false;
+  const first=await page({audit,event:s=>{
+    if(!stopped&&audit.ops.includes('get')){stopped=true;s.button('停止').click()}
+  }});
+  assert(stopped&&first.button('继续上次验收'));
+  assert.equal(first.blobs.length,0);
+  first.window.close();
+  const paused=await page({audit,direct:false});
+  assert(paused.button('继续上次验收'));
+  assert.equal(paused.blobs.length,0);
+  paused.window.close();
+  const second=await page({audit});
+  t.after(()=>second.window.close());
+  const {report}=await result(second);
+  assert.equal(report.state,'matched');
+  assert.deepEqual(audit.ops,['peek','part','put','get','peek','peek','get','remove']);
+});
+test('a changed prefix on the same route is discarded and fallback never passes',async t=>{
+  const rows=make(26);rows[1].text='old-branch';
+  const audit=worker({onWrite:()=>{rows[1].text='current-branch'}});
+  const s=await page({rows,audit});
+  t.after(()=>s.window.close());
+  const {md,report}=await result(s);
+  assert.equal(report.checkpoint.status,'fallback');
+  assert.equal(report.state,'review');
+  assert.match(s.names[0],/待核对/);
+  assert(!md.includes('old-branch')&&md.includes('current-branch'));
+  assert.deepEqual(report.before.changed,[2]);
+  assert(report.repair.blocked);
+});
+test('an unavailable store or a short conversation cannot silently pass recovery',async t=>{
+  for(const [failWrite,total,reason] of [[true,22,'storage_error'],[false,6,'no_safe_prefix']]){
+    const audit=worker({failWrite});
+    const s=await page({audit,rows:make(total)});
+    t.after(()=>s.window.close());
+    const {md,report}=await result(s);
+    assert.equal(report.state,'review');
+    assert.equal(report.checkpoint.status,'skipped');
+    assert.equal(report.checkpoint.reason,reason);
+    assert.equal(readExport(md,id).rows.length,total);
+    assert(!audit.ops.includes('get'));
+  }
+});
+test('gap in both B sweeps can be filled only by a new live confirmation between two anchors',async t=>{
+  const omitted=[],rows=make(38);
+  const audit=worker({onWrite:()=>omitted.push(28,29)});
+  let live=false;
+  const s=await page({audit,rows,omitted,event:s=>{
+    if(s.panel.textContent.includes('跨轮差异补扫')){live=true;omitted.length=0}
+  }});
+  t.after(()=>s.window.close());
+  const {md,report,json}=await result(s);
+  assert(live,json);
+  assert.deepEqual(report.before.firstOnly,[29,30]);
+  assert.deepEqual(report.repair.added,[29,30],json);
+  assert.equal(report.state,'repaired',json);
+  assert(report.after.strong);
+  assert.deepEqual(readExport(md,id).rows.map(r=>r.mid),rows.map(r=>r.mid));
+});
+test('two matching scans with a shared numbered omission are still flagged',async t=>{
+  const s=await page({audit:worker(),omitted:[16,17]});
+  t.after(()=>s.window.close());
+  const {report}=await result(s);
+  assert(report.after.strong);
+  assert.equal(report.state,'review');
+  assert.equal(report.final.contiguous,false);
+});
+test('temporary records are chunked, URL-bound, non-overwriting, expiring and job-specific',async()=>{
+  const audit=worker(),api=audit.attach(),url=algorithm.canonical,key=crypto.randomUUID();
+  const payload='x'.repeat(524287)+'🌱中文';
+  await api.request('put',url,key,payload);
+  assert.deepEqual(audit.ops,['part','part','put']);
+  assert.equal(await api.request('get',url,key),payload);
+  await assert.rejects(api.request('get',url+'-other',key));
+  await assert.rejects(api.request('put',url,crypto.randomUUID(),'replace'));
+  await assert.rejects(api.request('remove',url,crypto.randomUUID()));
+  assert.equal(await api.request('peek',url),key);
+  audit.expire();
+  assert.equal(await api.request('peek',url),null);
+  await assert.rejects(api.request('get',url,key));
+});
+test('unverified history cannot fill a gap, replace a conflict or hide duplicate and weak IDs',()=>{
+  const {repair,diff}=worker().attach(),a=make(8),b=a.filter(r=>r.num!==4);
+  assert.equal(repair(a,b,[]).added.length,0);
+  assert.equal(repair(a,b,a.slice(3)).added.length,0);
+  assert.equal(repair(a,b,a.concat({...a[3],text:'changed'})).added.length,0);
+  assert.equal(repair(a,b,a).added[0],4);
+  const short=structuredClone(a);short[1].text='记录';
+  assert.equal(repair(a,short,a).extended[0],2);
+  short[1].text='new version';
+  assert.equal(repair(a,short,a).extended.length,0);
+  short[0].mid=short[1].mid;
+  assert(!diff(short,short).out.strong);
+  short[0].mid='';
+  assert(!diff(short,short).out.strong);
+  const reversed=[...a].reverse();
+  assert.equal(diff(a,reversed).out.reordered.length,7);
+});
+
+test('20,000-message acceptance roundtrips storage, aligns repeated prompts and verifies the generated file',async()=>{
+  const api=worker().attach(),rows=make(20000);
+  const r=algorithm.reconcile(log(rows),log(rows));
+  const first=api.snapshot({...r,counts:[rows.length,rows.length],tries:0});
+  const job=crypto.randomUUID(),url=algorithm.canonical;
+  await api.request('put',url,job,JSON.stringify(first));
+  const restored=api.validateSnapshot(JSON.parse(await api.request('get',url,job)));
+  assert(api.diff(restored.rows,rows).out.strong);
+  const cut=rows.filter((_,i)=>i!==12000&&i!==12001);
+  const d=api.diff(restored.rows,cut);
+  assert.deepEqual([...d.out.firstOnly],[12001,12002]);
+  const fixed=api.repair(restored.rows,cut,rows.slice(11999,12003));
+  assert(api.diff(restored.rows,fixed.rows).out.strong);
+  const md=markdown(fixed.rows);
+  assert.equal(api.checkOutput(md,id,rows),rows.length);
+  assert.throws(()=>api.checkOutput(md.replace('记录 1','记录 7'),id,rows),/回读/);
+  assert.throws(()=>api.checkOutput(md.slice(0,-20),id,rows),/回读/);
+  await api.request('remove',url,job);
 });

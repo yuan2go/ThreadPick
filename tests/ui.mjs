@@ -1,5 +1,6 @@
 // Run against a built Vite preview or the live Compose stack, using only synthetic inputs.
 import { chromium } from 'playwright-core';
+import { auditBrowser } from './audit-browser.mjs';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import assert from 'node:assert/strict';
@@ -176,4 +177,5 @@ if (!executablePath || process.env.TEST_MV3) {
   } finally {
     await ctx.close();
   }
+  await auditBrowser(path,launch);
 }

@@ -1,0 +1,351 @@
+// Isolated content-script world. No fetch, page storage or host permissions.
+(() => {
+  'use strict';
+  const CHUNK = 512 * 1024;
+  function request(op, url, jobId, payload) {
+    return new Promise((resolve, reject) => {
+      const port = chrome.runtime.connect({ name: 'threadpick-audit-v1' });
+      const parts = [];
+      let done = false;
+      function finish(error, value) {
+        if (done) return;
+        done = true;
+        port.disconnect();
+        if (error) reject(Error(error));
+        else resolve(value);
+      }
+      port.onDisconnect.addListener(() => {
+        void chrome.runtime.lastError;
+        if (!done) {
+          done = true;
+          reject(Error('扩展存储连接中断，请重新打开扩展。'));
+        }
+      });
+      port.onMessage.addListener((msg) => {
+        if (msg.error) {
+          finish(
+            msg.error === 'occupied'
+              ? '已有验收断点，请先继续或清除。'
+              : msg.error === 'missing'
+                ? '验收断点已失效，请重新开始。'
+                : '扩展本地存储失败，请检查可用空间。',
+          );
+        } else if (typeof msg.part === 'string') parts.push(msg.part);
+        else finish(null, msg.end ? parts.join('') : msg.result);
+      });
+      try {
+        if (payload) {
+          if (payload.length > 128 * 1024 * 1024) throw Error();
+          for (let i = 0; i < payload.length; i += CHUNK)
+            port.postMessage({ op: 'part', url, data: payload.slice(i, i + CHUNK) });
+        }
+        port.postMessage({ op, url, jobId });
+      } catch {
+        finish('未能写入完整验收断点，请检查文件大小及存储空间。');
+      }
+    });
+  }
+
+  function stats(report) {
+    const r = report.rows;
+    return {
+      total: r.length,
+      users: r.filter((v) => v.role === 'user').length,
+      assistants: r.filter((v) => v.role === 'assistant').length,
+      unknown: r.filter((v) => !v.role).length,
+      empty: r.filter((v) => !v.text).length,
+      missingId: r.filter((v) => !v.mid).length,
+      conflicts: r.filter((v) => v.conflict).length,
+      contiguous: report.contiguous,
+      warnings: report.findings.length,
+      forward: report.counts[0],
+      reverse: report.counts[1],
+      repairPositions: report.tries,
+    };
+  }
+  // Persist only data needed for comparing against a new scanner instance.
+  function snapshot(report) {
+    return {
+      stats: stats(report),
+      rows: report.rows.map(({ mid, uid, num, role, text, ratio }) => ({
+        mid: mid || '',
+        uid,
+        num,
+        role,
+        text,
+        ratio,
+      })),
+    };
+  }
+  function validateSnapshot(value) {
+    const reject = () => {
+      throw Error('首次扫描记录损坏，请清除验收断点后重试。');
+    };
+    if (!Array.isArray(value?.rows) || !value.rows.length || value.rows.length !== value.stats?.total)
+      reject();
+    for (const row of value.rows) {
+      if (
+        typeof row?.mid !== 'string' ||
+        typeof row.text !== 'string' ||
+        !['user', 'assistant', ''].includes(row.role) ||
+        !Number.isFinite(row.ratio) ||
+        (row.num !== null && !Number.isInteger(row.num))
+      )
+        reject();
+    }
+    // Rebuild the allowed fields. Never echo arbitrary properties from stored data in the report.
+    const safe = {};
+    const shape = stats({ rows: [], counts: [0, 0], findings: [], contiguous: false, tries: 0 });
+    for (const [key, example] of Object.entries(shape)) {
+      const n = value.stats[key];
+      if (typeof example === 'boolean' ? typeof n !== 'boolean' : !Number.isSafeInteger(n) || n < 0)
+        reject();
+      safe[key] = n;
+    }
+    return { rows: value.rows, stats: safe };
+  }
+  const same = (a, b) =>
+    !!a && !!b && a.role === b.role && a.text === b.text && (a.mid || '') === (b.mid || '');
+  function prefix(seed, rows) {
+    return seed.length > 0 && seed.length < rows.length && seed.every((v, i) => same(v, rows[i]));
+  }
+  function diff(a, b) {
+    const out = {
+      firstOnly: [],
+      secondOnly: [],
+      changed: [],
+      reordered: [],
+      renumbered: [],
+      duplicatesA: [],
+      duplicatesB: [],
+      weak: [],
+      matched: 0,
+    };
+    const index = new Map(),
+      seen = new Set(),
+      used = new Set(),
+      targets = [];
+    b.forEach((v, i) => {
+      if (!v.mid) return;
+      if (index.has(v.mid)) out.duplicatesB.push(i + 1);
+      else index.set(v.mid, i);
+    });
+    let latest = -1;
+    a.forEach((row, i) => {
+      if (row.mid && seen.has(row.mid)) out.duplicatesA.push(i + 1);
+      if (row.mid) seen.add(row.mid);
+      let j = index.get(row.mid);
+      // Without a stable ID equality is positional, never proof of message identity.
+      if (!row.mid && same(row, b[i])) {
+        j = i;
+        out.weak.push(i + 1);
+      }
+      if (j === undefined || used.has(j)) {
+        out.firstOnly.push(i + 1);
+        targets.push(row);
+        return;
+      }
+      used.add(j);
+      if (row.mid) out.matched++;
+      if (j < latest) {
+        out.reordered.push(i + 1);
+        targets.push(row, b[j]);
+      }
+      latest = Math.max(latest, j);
+      if (row.num !== b[j].num) {
+        out.renumbered.push(i + 1);
+        targets.push(row, b[j]);
+      }
+      if (!same(row, b[j])) {
+        out.changed.push(i + 1);
+        targets.push(row, b[j]);
+      }
+    });
+    b.forEach((row, j) => {
+      if (!used.has(j)) {
+        out.secondOnly.push(j + 1);
+        targets.push(row);
+      }
+    });
+    out.equal = a.length === b.length && a.every((r, i) => same(r, b[i]));
+    out.strong =
+      out.equal &&
+      !out.renumbered.length &&
+      !out.weak.length &&
+      !out.duplicatesA.length &&
+      !out.duplicatesB.length;
+    return { out, targets };
+  }
+
+  // Only fresh observations can fill gaps. A historical row is never inserted by itself.
+  function repair(a, b, observations) {
+    const byNum = new Map(),
+      byId = new Map(),
+      ambiguous = new Set();
+    const first = new Map(a.filter((r) => r.mid).map((r) => [r.mid, r]));
+    for (const v of observations) {
+      if (!v.mid || !v.text || !v.explicit || !Number.isInteger(v.num) || v.flags.length || v.conflict)
+        continue;
+      if (byNum.has(v.num) && !same(v, byNum.get(v.num))) ambiguous.add(v.num);
+      if (byId.has(v.mid) && byId.get(v.mid) !== v.num) {
+        ambiguous.add(byId.get(v.mid));
+        ambiguous.add(v.num);
+      }
+      byNum.set(v.num, v);
+      byId.set(v.mid, v.num);
+    }
+    const existing = new Set(b.map((v) => v.mid)),
+      rows = [],
+      added = [],
+      extended = [];
+    const confirmed = (v) => v.mid && !ambiguous.has(v.num) && same(v, byNum.get(v.num));
+    const ordered = b.every((v, i) => Number.isInteger(v.num) && (!i || b[i - 1].num < v.num));
+    for (const [i, current] of b.entries()) {
+      const prev = b[i - 1];
+      if (
+        ordered &&
+        i &&
+        current.num - prev.num > 1 &&
+        current.num - prev.num <= byNum.size &&
+        confirmed(prev) &&
+        confirmed(current) &&
+        same(first.get(prev.mid), prev) &&
+        same(first.get(current.mid), current) &&
+        first.get(prev.mid).num === prev.num &&
+        first.get(current.mid).num === current.num
+      ) {
+        const missing = [];
+        for (let n = prev.num + 1; n < current.num; n++) {
+          const v = byNum.get(n);
+          if (
+            !v ||
+            ambiguous.has(n) ||
+            existing.has(v.mid) ||
+            !same(v, first.get(v.mid)) ||
+            first.get(v.mid).num !== n
+          )
+            break;
+          missing.push(v);
+        }
+        if (missing.length === current.num - prev.num - 1) {
+          for (const v of missing) {
+            rows.push(v);
+            added.push(rows.length);
+            existing.add(v.mid);
+          }
+        }
+      }
+      const live = byNum.get(current.num);
+      if (
+        current.mid &&
+        !current.conflict &&
+        live &&
+        current.mid === live.mid &&
+        live.role === current.role &&
+        !ambiguous.has(current.num) &&
+        same(live, first.get(current.mid)) &&
+        first.get(current.mid).num === current.num &&
+        live.text.length > current.text.length &&
+        live.text.startsWith(current.text)
+      ) {
+        rows.push(live);
+        extended.push(rows.length);
+      } else rows.push({ ...current });
+    }
+    return { rows, added, extended };
+  }
+
+  // Read the actual generated index back before packaging. No second copy of the transcript in the report.
+  function checkOutput(markdown, id, rows) {
+    const invalid = () => {
+      throw Error('Markdown 回读校验失败，未生成验收包。请保留断点并重试。');
+    };
+    const start = markdown.lastIndexOf('\n<!-- ThreadPick ') + 1;
+    if (!start || !markdown.endsWith(' -->\n')) invalid();
+    const index = JSON.parse(markdown.slice(start + '<!-- ThreadPick '.length, -5));
+    if (
+      index.id !== id ||
+      index.v !== 2 ||
+      index.partial !== false ||
+      index.size !== start ||
+      index.rows?.length !== rows.length
+    )
+      invalid();
+    let end = 0;
+    for (const [i, row] of rows.entries()) {
+      const [pos, length, role, mid] = index.rows[i];
+      const body = row.text || '〔未读取到该区块的正文〕';
+      const expectedId = /^[a-zA-Z0-9_-]{1,150}$/.test(row.mid || '') ? row.mid : '';
+      if (
+        !Number.isSafeInteger(pos) ||
+        pos <= end ||
+        length !== body.length ||
+        pos + length >= start ||
+        markdown[pos + length] !== '\n' ||
+        markdown.slice(pos, pos + length) !== body ||
+        mid !== expectedId ||
+        role !== (row.role || '')
+      )
+        invalid();
+      end = pos + length;
+    }
+    return index.rows.length;
+  }
+  // Write two UTF-8 entries as a single ZIP (stored). This avoids a second download prompt.
+  const crcTable = Uint32Array.from({ length: 256 }, (_, i) => {
+    for (let j = 0; j < 8; j++) i = (i >>> 1) ^ (i & 1 ? 0xedb88320 : 0);
+    return i >>> 0;
+  });
+  function archive(md, report) {
+    const enc = new TextEncoder(),
+      local = [],
+      central = [];
+    let offset = 0,
+      dirSize = 0;
+    for (const [file, text] of [
+      ['ThreadPick.md', md],
+      ['ThreadPick-audit.json', JSON.stringify(report, null, 2)],
+    ]) {
+      const name = enc.encode(file),
+        bytes = enc.encode(text);
+      let crc = 0xffffffff;
+      for (const n of bytes) crc = (crc >>> 8) ^ crcTable[(crc ^ n) & 255];
+      const header = new DataView(new ArrayBuffer(30)),
+        dir = new DataView(new ArrayBuffer(46));
+      header.setUint32(0, 0x04034b50, true);
+      header.setUint16(4, 20, true);
+      header.setUint16(6, 2048, true);
+      header.setUint16(12, 0x21, true);
+      header.setUint32(14, ~crc, true);
+      header.setUint32(18, bytes.length, true);
+      header.setUint32(22, bytes.length, true);
+      header.setUint16(26, name.length, true);
+      dir.setUint32(0, 0x02014b50, true);
+      dir.setUint16(4, 20, true);
+      new Uint8Array(dir.buffer).set(new Uint8Array(header.buffer, 4), 6);
+      dir.setUint32(42, offset, true);
+      local.push(header, name, bytes);
+      central.push(dir, name);
+      offset += 30 + name.length + bytes.length;
+      dirSize += 46 + name.length;
+    }
+    const end = new DataView(new ArrayBuffer(22));
+    end.setUint32(0, 0x06054b50, true);
+    end.setUint16(8, 2, true);
+    end.setUint16(10, 2, true);
+    end.setUint32(12, dirSize, true);
+    end.setUint32(16, offset, true);
+    return new Blob([...local, ...central, end], { type: 'application/zip' });
+  }
+  globalThis.threadPickAudit = {
+    request,
+    stats,
+    snapshot,
+    validateSnapshot,
+    prefix,
+    diff,
+    repair,
+    checkOutput,
+    archive,
+  };
+})();

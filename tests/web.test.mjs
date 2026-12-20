@@ -69,13 +69,17 @@ test('scanning and merging recover a missing turn without collapsing repeated pr
 test('extension uses a temporary active tab only',()=>{
  const manifest=JSON.parse(readFileSync('extension/manifest.json','utf8'));
  assert.deepEqual(manifest.permissions,['activeTab','scripting']);assert(!manifest.host_permissions);
- let handler,executed=[];
- const chrome={action:{onClicked:{addListener:f=>{handler=f}},setBadgeText:async()=>{},setTitle:async()=>{}},
+ let handler,command,executed=[];
+ const chrome={commands:{onCommand:{addListener:f=>{command=f}}},action:{onClicked:{addListener:f=>{handler=f}},setBadgeText:async()=>{},setTitle:async()=>{}},
  scripting:{executeScript:async opt=>{executed.push(opt);return [{result:'https://chatgpt.com/c/demo',documentId:'test-document'}]}}};
  vm.runInNewContext(readFileSync('extension/action.js','utf8'),{chrome,URL});
  return (async()=>{
   await handler({id:1,url:'https://example.com/c/demo'});assert.equal(executed.length,0);
   await handler({id:1,url:'https://chatgpt.com/c/demo'});assert.equal(executed.length,2);
+  assert.equal(executed.at(-1).target.documentIds[0],'test-document');
+  assert.deepEqual(Array.from(executed.at(-1).files),['audit.js','scan.js']);
+  await command('audit',{id:1,url:'https://chatgpt.com/c/demo'});
+  assert.deepEqual(Array.from(executed.at(-1).files),['audit.js','start-audit.js','scan.js']);
   assert.equal(executed.at(-1).target.documentIds[0],'test-document');
  })();
 });

@@ -9,6 +9,9 @@ function downloads(): Plugin {
   const names = [
     'manifest.json',
     'action.js',
+    'audit.js',
+    'checkpoints.js',
+    'start-audit.js',
     'scan.js',
     'reader.js',
     'handoff.js',

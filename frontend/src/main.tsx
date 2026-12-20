@@ -129,7 +129,7 @@ function App() {
         </nav>
         <div className="version">
           <Monitor size={16} />
-          ThreadPick <span>v0.4.0</span>
+          ThreadPick <span>v0.5.0</span>
         </div>
       </aside>
       <main>

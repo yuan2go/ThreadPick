@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "ThreadPick · 拾谈",
-  "description": "一键扫描当前 ChatGPT 会话并导出 Markdown，支持断点恢复、文件检查和离线会话接力。",
-  "version": "0.4.0",
+  "description": "导出当前 ChatGPT 会话，支持一键断点验收、差异补扫、离线检查和会话接力。",
+  "version": "0.5.0",
   "permissions": [
     "activeTab",
     "scripting"
@@ -20,6 +20,13 @@
         "default": "Alt+Shift+Y",
         "mac": "Alt+Shift+Y"
       }
+    },
+    "audit": {
+      "suggested_key": {
+        "default": "Alt+Shift+U",
+        "mac": "Alt+Shift+U"
+      },
+      "description": "一键验收并导出 Markdown 和报告（使用扩展本地临时断点）"
     }
   }
 }
