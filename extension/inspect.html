@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>ThreadPick · 文件检查</title>
+    <link rel="stylesheet" href="inspect.css" />
+    <script type="module" src="inspect.js"></script>
+  </head>
+  <body>
+    <main>
+      <header><b>ThreadPick</b>　浏览器扩展</header>
+      <h1>导出当前会话</h1>
+      <p>
+        打开已登录的 ChatGPT 会话，点击工具栏中的拾谈图标，或使用 <kbd>Alt + Shift + Y</kbd>（Mac 使用
+        Option）。扫描期间可以暂停、保存或导入断点。
+      </p>
+      <a href="https://chatgpt.com/" target="_blank" rel="noreferrer">打开 ChatGPT ↗</a>
+      <section>
+        <h2>检查本地文件</h2>
+        <p>
+          选择网页导出的 Markdown
+          或断点。文件只在此页读取。此处检查文件结构和消息数量，逐条核对备份请使用 Web 应用。
+        </p>
+        <label>选择文件<input type="file" id="input" accept=".json,.md,.markdown" /></label>
+        <output id="result" aria-live="polite"></output>
+        <a id="resume" target="_blank" rel="noreferrer" hidden>打开原会话 ↗</a>
+      </section>
+    </main>
+  </body>
+</html>

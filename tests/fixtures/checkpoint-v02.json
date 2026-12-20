@@ -1,0 +1,33 @@
+{
+  "format": "ThreadPick/2",
+  "url": "https://chatgpt.com/c/demo-thread-01",
+  "complete": true,
+  "rows": [
+    {
+      "mid": "question",
+      "uid": "question",
+      "num": 1,
+      "role": "user",
+      "text": "怎样记录一盆薄荷的生长？",
+      "explicit": true,
+      "flags": [],
+      "mode": "消息标记",
+      "ratio": 0,
+      "y": 0,
+      "serial": 0
+    },
+    {
+      "mid": "answer",
+      "uid": "answer",
+      "num": 2,
+      "role": "assistant",
+      "text": "每周一在同一位置测量高度，记下新叶数。\n\n| 周次 | 高度 | 新叶 |\n|---|---:|---:|\n| 1 | 8 cm | 2 |\n| 2 | 10 cm | 4 |",
+      "explicit": true,
+      "flags": [],
+      "mode": "消息标记",
+      "ratio": 0,
+      "y": 150,
+      "serial": 1
+    }
+  ]
+}

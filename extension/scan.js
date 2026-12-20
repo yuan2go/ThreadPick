@@ -1,4 +1,4 @@
-/* ThreadPick 0.2 · ChatGPT 对话导出 | 按当前打开的一个会话导出 Markdown。
+/* ThreadPick 0.3 · ChatGPT 对话导出 | 按当前打开的一个会话导出 Markdown。
    仅处理网页渲染的内容。无网络接口调用、无第三方脚本、无凭据读取。
    普通扫描 → 反向慢扫 → 顺序比对 → 定点补扫 → 下载一份文件。 */
 void (function localChatMarkdown() {
@@ -870,11 +870,11 @@ void (function localChatMarkdown() {
     return {host,close,state,details,tip,stop,again,manual,download,progress,diagText,caption,pause,resume,checkpoint,restore,file,message,summary};
   }
   function diagnostics(){
-    return 'ThreadPick 0.2  范围 '+diag.scopes+'  滚动高度 '+diag.height+'\n标记 '+diag.markers+'  语义容器 '+diag.articles+'  正文样式 '+diag.prose+'  操作区 '+diag.buttons+'\n单次最多识别 '+diag.blocks+' 个区块\n'+[...diag.strategy].join(' / ');
+    return 'ThreadPick 0.3  范围 '+diag.scopes+'  滚动高度 '+diag.height+'\n标记 '+diag.markers+'  语义容器 '+diag.articles+'  正文样式 '+diag.prose+'  操作区 '+diag.buttons+'\n单次最多识别 '+diag.blocks+' 个区块\n'+[...diag.strategy].join(' / ');
   }
   const ui=createPanel();
-  let running=false,cancel=false,closed=false,paused=false;
-  const idleTip='请勿滚动或切换分支。断点含明文，仅手动保存。要导入断点，请先停止。';
+  let running=false,cancel=false,closed=false,paused=false,pending=null;
+  const idleTip='请勿滚动或切换分支。断点含明文，仅手动保存。可直接导入原会话的断点。';
   ui.close.onclick=()=>{closed=cancel=true;ui.host.remove();ui.download.onclick=null};
   const watch=setInterval(()=>{
     if(!ui.host.isConnected||!onTarget()){clearInterval(watch);ui.close.onclick()}
@@ -886,11 +886,15 @@ void (function localChatMarkdown() {
   ui.restore.onclick=()=>ui.file.click();
   ui.file.onchange=async()=>{
     const file=ui.file.files[0];ui.file.value='';
-    if(!file||running||closed||!onTarget())return;
+    if(!file||closed||!onTarget())return;
     try{
       if(file.size>maxCheckpoint)throw Error('断点文件超过 64 MiB。');
       const seed=readCheckpoint(JSON.parse(await file.text()));
-      if(!running&&!closed&&onTarget())run(null,seed);
+      if(closed||!onTarget())return;
+      // Let the current scan unwind and drop its observer before moving to a checkpoint.
+      if(running){
+        pending=seed;cancel=true;ui.state.textContent='正在切换到断点…';
+      }else run(null,seed);
     }catch(e){ui.message.textContent=e instanceof SyntaxError?'断点文件无法解析。':e.message}
   };
   ui.stop.onclick=()=>{cancel=true;ui.state.textContent='正在停止…'};
@@ -907,7 +911,7 @@ void (function localChatMarkdown() {
   async function run(manual,seed=null) {
     cancel=false;paused=false;running=true;
     ui.pause.textContent='暂停';ui.pause.hidden=ui.checkpoint.hidden=false;
-    ui.resume.hidden=ui.restore.hidden=true;ui.message.textContent='';
+    ui.resume.hidden=true;ui.restore.hidden=false;ui.message.textContent='';
     ui.summary.hidden=true;ui.summary.onclick=null;
     ui.resume.onclick=null;ui.download.textContent='再次保存';
     ui.state.style.color='#066c5b';ui.stop.hidden=false;ui.again.hidden=ui.manual.hidden=ui.download.hidden=true;
@@ -1022,7 +1026,7 @@ void (function localChatMarkdown() {
     function offerSummary(report){
       const rows=report?.rows||[];
       const counts=report?.counts||[normal.records.length,slow.records.length];
-      const summary={version:'0.2.0',state:!report?'interrupted':report.findings.length?'review':'scanned',
+      const summary={version:'0.3.0',state:!report?'interrupted':report.findings.length?'review':'scanned',
         phase,forward:counts[0],reverse:counts[1],checkedPositions:report?.tries||0,
         firstComparison:report?.initial||null,blocks:rows.length,
         users:rows.filter(r=>r.role==='user').length,assistants:rows.filter(r=>r.role==='assistant').length,
@@ -1120,7 +1124,7 @@ void (function localChatMarkdown() {
       }
       finish(report);save(title,report);
     }catch(e){
-      if(closed || !onTarget())return;
+      if(closed || pending || !onTarget())return;
       offerSummary(null);
       ui.state.style.color='#974715';ui.state.textContent=cancel?'已停止':'导出未完成';
       ui.details.textContent=cut(String(e.message||'未能识别页面布局'),240);
@@ -1148,6 +1152,9 @@ void (function localChatMarkdown() {
       }
       ui.stop.hidden=ui.pause.hidden=true;ui.again.hidden=ui.restore.hidden=false;ui.diagText.textContent=diagnostics();
       if(!onTarget())ui.close.onclick();
+      if(pending&&!closed&&onTarget()){
+        const next=pending;pending=null;run(null,next);
+      }
     }
   }
   run();

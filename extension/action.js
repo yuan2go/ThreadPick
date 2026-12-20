@@ -13,7 +13,8 @@ async function badge(tabId, text, title) {
 chrome.action.onClicked.addListener(async tab => {
   if (!Number.isInteger(tab.id)) return;
   if (!allowed(tab.url)) {
-    return badge(tab.id, '?', '请打开有独立链接的 ChatGPT 会话后再点击');
+    await badge(tab.id, '?', '请打开有独立链接的 ChatGPT 会话后再点击');
+    return chrome.runtime?.openOptionsPage();
   }
   try {
     await badge(tab.id,'','拾谈 · 导出此会话');

@@ -1,43 +1,50 @@
-# ThreadPick 0.2 · 架构与接口
+# ThreadPick 0.3 架构
 
-## 选择 Rust 的理由
+## 三个模块
 
-项目需要小型本机服务，最终用户不应承担独立语言运行时的安装和配置。Rust 原生程序嵌入静态前端，用系统浏览器提供界面。编辑、重新生成、虚拟滚动和富文本还原是主要正确性风险。Rust 负责输入验证、主线恢复和结构化导出，网页兼容工作集中在 JavaScript。当前没有引入 WebView 或 Tauri。若后续需要托盘、系统文件选择器和桌面更新，可复用 Rust 库。
-
-| 模块 | 负责的工作 |
-|---|---|
-| extension/action.js | 用户主动点击时限定当前标签和文档，核对站点和路径 |
-| extension/scan.js | 定位可见消息、双向滚动、序列对齐、有限补扫、本地下载 |
-| frontend | 链接验证、选择会话、首尾预览、警告、下载 |
-| frontend/archive-worker.js | 读取 ZIP 目录、校验 CRC、按会话解析 JSON，查找同名或目标 ID |
-| backend/src/lib.rs | 无网络依赖的单会话校验与 Markdown 生成 |
-| backend/src/main.rs | 本机静态资源和无状态 HTTP 接口 |
-| tools/package.py | 根据当前平台整理原生应用和可选扩展 |
-
-## HTTP 契约
-
-服务启动时选择空闲端口。仅接受本机回环地址对应的 Host，拒绝其他来源和跨站访问。不设置允许跨域读取的响应头。POST 请求须附带本次启动生成的 X-ThreadPick 值。该机制用于减少跨站误调用，无法隔离本机上其他具有访问权限的进程。
-
-| 方法 | 路径 | 请求与结果 |
+| 模块 | 运行与构建 | 数据范围 |
 |---|---|---|
-| GET | /api/v1/status | 应用名、版本、本次启动的 nonce 和 maxBytes |
-| POST | /api/v1/conversations/{id}/preview | 单个 JSON 对象，返回首尾和消息统计、结构警告 |
-| POST | /api/v1/conversations/{id}/reference | 仅返回备份主线的消息 ID、作者、正文及警告数，用于浏览器本地核对 |
-| POST | /api/v1/conversations/{id}/markdown | 同一对象，返回 UTF-8 Markdown |
-| POST | /api/v1/stop | 结束当前本机服务 |
+| frontend | React、TypeScript、Ant Design、Vite，生产由 Nginx 提供静态资源 | 浏览器 Worker 分段处理 ZIP 与 JSON，主线程负责选择、预览、下载和核对 |
+| backend | Rust、Axum、Tokio，独立 API 进程 | 解析一份选中的会话，按 current_node 构造主线，输出预览、Markdown 或对照数据 |
+| extension | Manifest V3，免编译加载，也可下载 ZIP | 用户主动选择的单个页面、手动保存的断点与检查文件 |
 
-会话请求指定 Content-Type 为 application/json。X-Archive-Gap 为 1 时标记疑似缺卷。X-Include-Branches 为 0 时只写当前路径。拒绝 URL 和正文中不一致的 ID。服务串行处理请求，不提供远程 URL 下载、任意本机路径读写及外部网络代理。
+~~~mermaid
+flowchart TD
+    A[会话页] --> B[浏览器扩展]
+    B --> C[网页 Markdown]
+    B --> D[本地断点]
+    D --> B
+    E[备份 ZIP 或 JSON] --> F[浏览器 Worker]
+    F --> G[React 会话选择]
+    G -->|单会话 JSON| H[Nginx]
+    H --> I[Rust API]
+    I --> J[备份 Markdown]
+    I -->|主线基准| K[浏览器核对]
+    C --> K
+~~~
 
-## 导出判定
+扩展不需要 Web 服务。Vite 在开发和构建时从 extension 的固定文件清单生成下载包，并直接提供 scan.js 作为书签。网页和扩展复用 reader.js，读取 v0.2 引入的索引。前端没有 Rust 编译依赖，后端也不嵌入前端。Web 页面不接触 ChatGPT 的登录凭据。
 
-1. 网页路径以节点标识优先，缺少标识时按顺序与上下文进行匹配。不会仅凭相同的提问文字做全局去重。对缺号、只有一轮出现的内容、相邻相同角色、空白与折叠做检查，最多定点补扫 55 个位置。
-2. 备份路径逐条解析会话对象。仅匹配对象本身的 ID，正文包含另一个会话链接不会触发匹配。相同 ID 对应不同备份内容时停止选择，避免拼接两份不同的快照。
-3. 主线从 current_node 逐级追溯父节点再逆序排列。隐藏、工具和非面向用户的消息不写入阅读版，原始 JSON 单独保留。附录按时间列出其他分支，可读时标注上接编号。
-4. 单轮截图、DOM 模拟和 CI 无法证明线上网页所有结构都能读取。发布前建议在自有测试会话核对首尾、重复提问、重新生成、长代码、表格、附件、切换页面和停止导出。
+## 部署和接口
 
-## 中断与核对
+Compose 仅在宿主机回环地址发布 web 的 8080 端口。api 通过容器网络访问。容器以非 root 用户运行，根文件系统只读，Nginx 临时目录使用 tmpfs。开发代理和生产反向代理都保留浏览器的原始 Host。默认允许 localhost 与回环地址，可另设一个公开源。服务校验 Host、Origin、Sec-Fetch-Site 与 X-ThreadPick，不向跨站请求开放 CORS。随机 nonce 用于防止跨站误调用，不能替代部署层的认证。
 
-- 面板持有两个独立日志，记录相邻顺序和首尾证据。在 ID 唯一、共有 ID 单调时线性合并。缺少 ID 时可按唯一编号走同一路径。其余情况用 Hirschberg 顺序对齐，最坏时间为两轮记录数之积。额外补扫保留初次计数，不能将首次在补扫出现的消息直接判成双轮一致。
-- 手动断点为带版本和规范网址的普通扫描记录，最多 64 MiB、100,000 条。恢复前限制字段、检查序号和标识是否重复。恢复后要用新慢扫按顺序核对原前缀，避免仅凭标题或网址合并。用户应只导入自己保存的断点。
-- 网页 Markdown 末行是一条 HTML 注释，含会话 ID、消息 ID、角色、正文区间及警告数。位置按 LF 换行后的 UTF-16 代码单元计。核对程序从原文件读取正文区间，忽略正文中仿造的标题。索引用于定位和检查截断，不能鉴别文件来源或防止恶意改写。
-- 页面 DOM 看不到的内容无法仅靠滚动恢复。备份核对在本机工具的浏览器端执行，网页 .md 不传给本机服务，报告不导出 ID 和正文。两种来源不自动跨分支拼接。
+| 方法 | 路径 | 用途 |
+|---|---|---|
+| GET | /healthz | 进程健康检查，Web 容器转发给 API |
+| GET | /api/v1/status | 应用版本、随机 nonce、请求大小上限 |
+| GET | /api/v1/openapi.json | OpenAPI 3.1 契约 |
+| POST | /api/v1/conversations/{id}/preview | 主线首尾、计数和结构警告 |
+| POST | /api/v1/conversations/{id}/markdown | UTF-8 Markdown |
+| POST | /api/v1/conversations/{id}/reference | 当前分支的消息 ID、作者、正文及警告数 |
+
+POST 使用 application/json，X-ThreadPick 取自 status。X-Archive-Gap 为 1 表示疑似缺卷。X-Include-Branches 为 0 时只输出主线。会话 ID 必须与请求体匹配。API 重启时 Web 页面会重新获取一次 nonce 并重试。v0.2 的远程终止接口已移除，进程生命周期由 Compose 或操作系统管理。
+
+应用不保存用户会话和任务历史。每个实例最多同时处理两个转换请求，超限返回 503。先限制并发再读取正文，最多 24 MiB，接收超时 90 秒。JSON 解析和树遍历在阻塞线程池执行。网关关闭访问日志与代理缓冲。部署者还需检查外部代理、系统和浏览器的日志与下载目录。
+
+## 导出与恢复
+
+1. 页面扫描使用正反两个独立日志，以稳定消息 ID、页面编号、相邻关系和顺序定位。共有 ID 单调时线性合并，其他情况使用 Hirschberg 对齐。最坏时间随两轮消息数的乘积增长。遇到空白、缺号、折叠或内容差异时最多定点补查 55 个位置。
+2. 手动断点保存普通扫描前缀，格式为 ThreadPick/2，最多 100,000 条。导入时校验网址、字段、位置与重复标识。扫描中导入会先注销旧监听器。恢复后由新慢扫逐条确认原前缀，分支变化触发回退。
+3. 备份以对象自身的 ID 匹配会话。主线从 current_node 回溯再逆序排列，过滤隐藏、工具和非面向用户的消息。可选附录按时间列出其他分支。相同 ID 对应不同快照时停止合并。
+4. 网页 Markdown 末行 HTML 注释含会话 ID、消息 ID、角色、正文区间和警告数。位置按 LF 换行后的 UTF-16 代码单元计算。核对时从实际文件读取各区间。索引用于分段与截断检测，不提供文件真实性证明。DOM、备份均有各自的覆盖边界。

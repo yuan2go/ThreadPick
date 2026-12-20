@@ -1,11 +1,12 @@
 [package]
 name = "threadpick"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 publish = false
 
 [dependencies]
-tiny_http = "0.12"
+axum = {version = "0.8", default-features = false, features = ["json","http1","tokio","original-uri"]}
+tokio = {version = "1", features = ["rt-multi-thread","macros","net","time","sync"]}
 serde_json = "1.0"
 getrandom = "0.3"
 chrono = { version = "0.4", default-features = false, features = ["std"] }

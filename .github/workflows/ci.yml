@@ -1,4 +1,4 @@
-name: Build and test
+name: Web, API and extension
 on:
   push:
     branches: [main]
@@ -7,8 +7,8 @@ on:
 permissions:
   contents: read
 jobs:
-  native:
-    name: Test and package (${{ matrix.os }})
+  test:
+    name: API and scanner (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     strategy:
@@ -22,25 +22,56 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: '24'
-      - name: Rust stable
-        run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
+      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
       - run: rustup default stable
       - run: cargo fmt --all --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
+      - run: cargo build --locked --release
       - run: npm ci --ignore-scripts --no-audit --no-fund
       - run: npm test
-      - run: cargo build --locked --release
-      - run: node tests/smoke.mjs
-      - run: node tests/ui.mjs
-      - name: Package
-        shell: bash
-        run: python3 tools/package.py
+      - run: npm run smoke
+      - run: npm --prefix frontend ci --ignore-scripts --no-audit --no-fund
+      - run: npm --prefix frontend run build
+      - if: matrix.os == 'ubuntu-24.04'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ThreadPick-Web
+          path: frontend/dist/
+          if-no-files-found: error
+  compose:
+    name: Docker Compose + Chromium + MV3
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      THREADPICK_BASE_URL: http://127.0.0.1:8080/
+      EXTENSION_DIR: /tmp/threadpick-extension
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - run: docker compose config --quiet
+      - run: docker compose up --build -d --wait --wait-timeout 120
+      - run: docker compose ps
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: npm run smoke
+      - name: Check served extension matches the source
+        run: |
+          curl -fsS "${THREADPICK_BASE_URL}threadpick-extension.zip" -o /tmp/extension.zip
+          unzip -q /tmp/extension.zip -d "$EXTENSION_DIR"
+          diff -r extension "$EXTENSION_DIR"
+          curl -fsS "${THREADPICK_BASE_URL}bookmark.js" | cmp - extension/scan.js
+      - run: npx --no-install playwright-core install chromium --no-shell
+      - run: npm run ui
       - uses: actions/upload-artifact@v7
         with:
-          name: ThreadPick-${{ matrix.os }}
-          path: |
-            dist/*.zip
-            dist/*.tar.gz
+          name: ThreadPick-Extension
+          path: /tmp/threadpick-extension/
           if-no-files-found: error
-          retention-days: 14
+      - if: failure()
+        run: docker compose logs --tail 100
+      - if: always()
+        run: docker compose down --remove-orphans

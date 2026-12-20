@@ -218,3 +218,36 @@ test('a page switch cancels without downloading into the next conversation',asyn
   assert.equal(s.blobs.length,0);
   assert(!s.panel.host.isConnected);
 });
+test('importing a checkpoint while a scan is active cancels the old observer and downloads once',async t=>{
+  const input={format:'ThreadPick/2',url:algorithm.canonical,complete:true,rows:make(22)};
+  let imported=false;
+  const s=await page({event:(session,ms)=>{
+    if(!imported&&ms===100){
+      imported=true;
+      const field=session.panel.querySelector('input');
+      Object.defineProperty(field,'files',{value:[new Blob([JSON.stringify(input)])]});
+      field.onchange();
+    }
+  }});
+  t.after(()=>s.window.close());
+  assert(imported);
+  assert.equal(s.blobs.length,1);
+  const md=await s.blobs[0].text();
+  assert.match(md,/断点记录恢复/);
+  assert(verifyExport(md,{id,rows:s.rows,issues:0}).consistent);
+});
+test('v0.2 synthetic files remain readable and an old checkpoint passes fresh reverse validation',()=>{
+  const demo=JSON.parse(readFileSync('frontend/sample.json','utf8'));
+  const old=JSON.parse(readFileSync('tests/fixtures/checkpoint-v02.json','utf8'));
+  const previous=algorithm.canonical;
+  const rows=['question','answer'].map((mid,i)=>{
+    const message=demo.mapping[mid].message;
+    return {mid,uid:mid,num:i+1,role:message.author.role,text:message.content.parts[0],explicit:true,flags:[]};
+  });
+  try{
+    algorithm.canonical='https://chatgpt.com/c/'+demo.id;
+    assert(algorithm.prefixMatches(algorithm.readCheckpoint(old),rows));
+  }finally{algorithm.canonical=previous}
+  const md=readFileSync('tests/fixtures/web-v02.md','utf8');
+  assert(verifyExport(md,{id:demo.id,rows,issues:0}).consistent);
+});

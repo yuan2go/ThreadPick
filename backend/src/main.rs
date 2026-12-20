@@ -1,190 +1,236 @@
-//! Loopback-only API + embedded front end. No server-side archive or history.
+//! Stateless conversation API. The UI and the extension ship separately.
+use axum::{
+    body::{to_bytes, Body},
+    extract::{Path, Request, State},
+    http::{header, HeaderMap, HeaderValue, StatusCode, Uri},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+    Json, Router,
+};
 use serde_json::json;
 use std::{
     env,
-    io::{self, Read},
-    process::Command,
+    io::{self, BufRead, Write},
+    net::{SocketAddr, TcpStream},
+    sync::Arc,
+    time::Duration,
 };
 use threadpick::{valid_id, Conversation};
-use tiny_http::{Header, Method, Request, Response, Server};
+use tokio::sync::Semaphore;
 
 const LIMIT: usize = 24 * 1024 * 1024;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-fn header(req: &Request, field: &'static str) -> Option<String> {
-    req.headers()
-        .iter()
-        .find(|h| h.field.equiv(field))
-        .map(|h| h.value.as_str().to_owned())
+#[derive(Clone)]
+struct Api {
+    nonce: String,
+    public_origin: Option<String>,
+    slots: Arc<Semaphore>,
 }
-fn reply(req: Request, code: u16, kind: &str, data: impl Into<Vec<u8>>) {
-    let mut r = Response::from_data(data.into()).with_status_code(code);
-    for (k,v) in [
-        ("Content-Type",kind),("Cache-Control","no-store"),("X-Content-Type-Options","nosniff"),
-        ("Referrer-Policy","no-referrer"),("Cross-Origin-Resource-Policy","same-origin"),
-        ("Content-Security-Policy","default-src 'self'; script-src 'self'; connect-src 'self'; style-src 'self'; worker-src 'self'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'; form-action 'none'; object-src 'none'")
-    ]{r.add_header(Header::from_bytes(k.as_bytes(),v.as_bytes()).unwrap());}
-    let _ = req.respond(r);
+
+fn header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers.get(name)?.to_str().ok()
 }
-fn error(req: Request, status: u16, message: &str) -> bool {
-    reply(
-        req,
-        status,
-        "application/json",
-        json!({"error":message}).to_string(),
-    );
-    false
+
+fn error(code: StatusCode, msg: &str) -> Response {
+    (code, Json(json!({"error":msg}))).into_response()
 }
-fn asset(route: &str) -> Option<(&'static str, &'static [u8])> {
-    let js = "text/javascript; charset=utf-8";
-    Some(match route {
-        "/" | "/index.html" => (
-            "text/html; charset=utf-8",
-            include_bytes!("../../frontend/index.html"),
-        ),
-        "/styles.css" => (
-            "text/css; charset=utf-8",
-            include_bytes!("../../frontend/styles.css"),
-        ),
-        "/app.js" => (js, include_bytes!("../../frontend/app.js")),
-        "/archive-worker.js" => (js, include_bytes!("../../frontend/archive-worker.js")),
-        "/logic.js" => (js, include_bytes!("../../frontend/logic.js")),
-        "/sample.json" => (
-            "application/json",
-            include_bytes!("../../frontend/sample.json"),
-        ),
-        "/bookmark.js" => (js, include_bytes!("../../extension/scan.js")),
-        "/logo.svg" => ("image/svg+xml", include_bytes!("../../frontend/logo.svg")),
-        _ => return None,
-    })
-}
-fn handle(mut req: Request, authority: &str, nonce: &str) -> bool {
-    if header(&req, "Host").as_deref() != Some(authority)
-        || header(&req, "Origin").is_some_and(|s| s != format!("http://{authority}"))
-        || header(&req, "Sec-Fetch-Site").is_some_and(|s| s == "cross-site")
-    {
-        return error(req, 403, "仅接受本机同源请求。");
-    }
-    let route = req.url().split('?').next().unwrap_or("").to_owned();
-    if req.method() == &Method::Get {
-        if route == "/api/v1/status" {
-            reply(
-                req,
-                200,
-                "application/json",
-                json!({"name":"ThreadPick","version":VERSION,"nonce":nonce,"maxBytes":LIMIT})
-                    .to_string(),
-            );
-        } else if let Some((kind, data)) = asset(&route) {
-            reply(req, 200, kind, data);
-        } else {
-            return error(req, 404, "未找到资源。");
-        }
+
+// Both Nginx and the Vite proxy preserve the browser's original Host.
+fn same_site(headers: &HeaderMap, public: Option<&str>) -> bool {
+    let Some(host) = header(headers, "host") else {
+        return false;
+    };
+    let Ok(authority) = host.parse::<axum::http::uri::Authority>() else {
+        return false;
+    };
+    if host.contains('@') || header(headers, "sec-fetch-site") == Some("cross-site") {
         return false;
     }
-    if req.method() != &Method::Post {
-        return error(req, 405, "不支持此方法。");
+    let local = matches!(authority.host(), "127.0.0.1" | "localhost" | "[::1]");
+    let http = format!("http://{host}");
+    let https = format!("https://{host}");
+    let extra = public.filter(|v| *v == http || *v == https);
+    if !local && extra.is_none() {
+        return false;
     }
-    if header(&req, "X-ThreadPick").as_deref() != Some(nonce) {
-        return error(req, 403, "本机服务已更换，请刷新页面。");
-    }
-    if route == "/api/v1/stop" {
-        reply(req, 200, "application/json", r#"{"stopped":true}"#);
+    if !headers.contains_key("origin") {
         return true;
     }
-    let Some((id, cmd)) = route
-        .strip_prefix("/api/v1/conversations/")
-        .and_then(|r| r.split_once('/'))
-        .filter(|(i, c)| valid_id(i) && matches!(*c, "preview" | "markdown" | "reference"))
-    else {
-        return error(req, 404, "未找到接口。");
-    };
-    if !header(&req, "Content-Type")
-        .unwrap_or_default()
-        .split(';')
-        .next()
-        .unwrap_or_default()
-        .trim()
-        .eq_ignore_ascii_case("application/json")
-    {
-        return error(req, 415, "只接收单条会话 JSON。");
-    }
-    if req.body_length().is_some_and(|n| n > LIMIT) {
-        return error(req, 413, "单会话超过 24 MiB。");
-    }
-    let mut bytes = Vec::new();
-    if req
-        .as_reader()
-        .take((LIMIT + 1) as u64)
-        .read_to_end(&mut bytes)
-        .is_err()
-    {
-        return error(req, 400, "读取会话失败。");
-    }
-    if bytes.len() > LIMIT {
-        return error(req, 413, "单会话超过 24 MiB。");
-    }
-    let gap = header(&req, "X-Archive-Gap").as_deref() == Some("1");
-    let branches = header(&req, "X-Include-Branches").as_deref() != Some("0");
-    let chat = match Conversation::parse(id, &bytes, gap) {
-        Ok(c) => c,
-        Err(e) => return error(req, 422, e),
-    };
-    if cmd == "reference" {
-        reply(req, 200, "application/json", chat.reference().to_string());
-    } else if cmd == "preview" {
-        reply(req, 200, "application/json", chat.preview().to_string());
+    header(headers, "origin")
+        .is_some_and(|s| (local && (s == http || s == https)) || Some(s) == extra)
+}
+
+async fn guard(State(api): State<Api>, req: Request, next: Next) -> Response {
+    let mut response = if same_site(req.headers(), api.public_origin.as_deref()) {
+        next.run(req).await
     } else {
-        reply(
-            req,
-            200,
-            "text/markdown; charset=utf-8",
-            chat.markdown(branches),
-        );
-    }
-    false
+        error(StatusCode::FORBIDDEN, "请通过同源 Web 入口访问。")
+    };
+    let headers = response.headers_mut();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        "cross-origin-resource-policy",
+        HeaderValue::from_static("same-origin"),
+    );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("default-src 'none'; frame-ancestors 'none'"),
+    );
+    response
 }
 
-fn open(url: &str) {
-    #[cfg(target_os = "macos")]
-    let r = Command::new("open").arg(url).spawn();
-    #[cfg(target_os = "windows")]
-    let r = Command::new("rundll32.exe")
-        .args(["url.dll,FileProtocolHandler", url])
-        .spawn();
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    let r = Command::new("xdg-open").arg(url).spawn();
-    if r.is_err() {
-        eprintln!("Open the local URL printed above in your browser.");
+async fn status(State(api): State<Api>) -> Json<serde_json::Value> {
+    Json(json!({"name":"ThreadPick","version":VERSION,"maxBytes":LIMIT,"nonce":api.nonce}))
+}
+async fn convert(
+    State(api): State<Api>,
+    Path((id, cmd)): Path<(String, String)>,
+    req: Request<Body>,
+) -> Response {
+    let headers = req.headers();
+    if header(headers, "x-threadpick") != Some(api.nonce.as_str()) {
+        return error(StatusCode::FORBIDDEN, "服务已重启，请重试。");
     }
+    if !valid_id(&id) || !matches!(cmd.as_str(), "preview" | "reference" | "markdown") {
+        return error(StatusCode::NOT_FOUND, "无效的会话或操作。");
+    }
+    if !header(headers, "content-type")
+        .and_then(|s| s.split(';').next())
+        .is_some_and(|t| t.trim().eq_ignore_ascii_case("application/json"))
+    {
+        return error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "只接收单条会话 JSON。");
+    }
+    let gap = header(headers, "x-archive-gap") == Some("1");
+    let branches = header(headers, "x-include-branches") != Some("0");
+    // Bound memory before buffering, and do not block the async worker on JSON parsing.
+    let Ok(permit) = api.slots.try_acquire_owned() else {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "服务繁忙，请稍后重试。");
+    };
+    let body = match tokio::time::timeout(Duration::from_secs(90), to_bytes(req.into_body(), LIMIT))
+        .await
+    {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(_)) => {
+            return error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "请求体读取失败或超过 24 MiB。",
+            )
+        }
+        Err(_) => return error(StatusCode::REQUEST_TIMEOUT, "接收超时。"),
+    };
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let chat = match Conversation::parse(&id, &body, gap) {
+            Ok(chat) => chat,
+            Err(msg) => return error(StatusCode::UNPROCESSABLE_ENTITY, msg),
+        };
+        match cmd.as_str() {
+            "preview" => Json(chat.preview()).into_response(),
+            "reference" => Json(chat.reference()).into_response(),
+            _ => (
+                [(header::CONTENT_TYPE, "text/markdown; charset=utf-8")],
+                chat.markdown(branches),
+            )
+                .into_response(),
+        }
+    })
+    .await
+    .unwrap_or_else(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "会话转换失败。"))
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let mut port = 0u16;
-    let mut launch = true;
-    for arg in env::args().skip(1) {
-        if arg == "--no-open" {
-            launch = false;
-        } else if let Some(n) = arg.strip_prefix("--port=") {
-            port = n.parse()?;
-        } else {
-            return Err("Use --no-open or --port=PORT".into());
-        }
-    }
-    let server = Server::http(("127.0.0.1", port))?;
-    let authority = server.server_addr().to_ip().unwrap().to_string();
-    let mut random = [0u8; 24];
-    getrandom::fill(&mut random).map_err(|_| io::Error::other("No OS randomness"))?;
-    let nonce: String = random.iter().map(|b| format!("{b:02x}")).collect();
-    let url = format!("http://{authority}/");
-    println!("ThreadPick {VERSION} | {url}");
-    if launch {
-        open(&url);
-    }
-    for req in server.incoming_requests() {
-        if handle(req, &authority, &nonce) {
-            break;
-        }
+fn router(api: Api) -> Router {
+    Router::new()
+        .route("/api/v1/status", get(status))
+        .route(
+            "/api/v1/openapi.json",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "application/json")],
+                    include_str!("../openapi.json"),
+                )
+            }),
+        )
+        .route("/api/v1/conversations/{id}/{cmd}", post(convert))
+        .fallback(|| async { error(StatusCode::NOT_FOUND, "未找到接口。") })
+        .layer(middleware::from_fn_with_state(api.clone(), guard))
+        .route("/healthz", get(|| async { "ok" }))
+        .with_state(api)
+}
+
+fn probe(port: u16) -> io::Result<()> {
+    let timeout = Duration::from_secs(2);
+    let mut conn = TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], port)), timeout)?;
+    conn.set_read_timeout(Some(timeout))?;
+    conn.write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
+    let mut first = String::new();
+    io::BufReader::new(conn).read_line(&mut first)?;
+    if !first.starts_with("HTTP/1.1 200 ") {
+        return Err(io::Error::other("unhealthy"));
     }
     Ok(())
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let addr: SocketAddr = env::var("THREADPICK_ADDR")
+        .unwrap_or_else(|_| "127.0.0.1:8787".into())
+        .parse()?;
+    if env::args().nth(1).as_deref() == Some("--healthcheck") {
+        return Ok(probe(addr.port())?);
+    }
+    let public_origin = env::var("THREADPICK_PUBLIC_ORIGIN")
+        .ok()
+        .filter(|s| !s.is_empty());
+    if let Some(s) = &public_origin {
+        let uri: Uri = s.parse()?;
+        if !matches!(uri.scheme_str(), Some("https" | "http"))
+            || uri.authority().is_none()
+            || s.contains('@')
+            || uri.path() != "/"
+            || uri.query().is_some()
+            || s.ends_with('/')
+        {
+            return Err("Use an exact http(s) origin without a trailing slash".into());
+        }
+    }
+    let mut buf = [0u8; 24];
+    getrandom::fill(&mut buf).map_err(|_| io::Error::other("No OS randomness"))?;
+    let api = Api {
+        nonce: buf.iter().map(|b| format!("{b:02x}")).collect(),
+        public_origin,
+        slots: Arc::new(Semaphore::new(2)),
+    };
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    println!(
+        "ThreadPick API {VERSION} | http://{}/",
+        listener.local_addr()?
+    );
+    axum::serve(listener, router(api)).await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn restrict_external_hosts_and_mismatched_origins() {
+        let mut h = HeaderMap::new();
+        h.insert(header::HOST, "localhost:8080".parse().unwrap());
+        h.insert(header::ORIGIN, "http://localhost:8080".parse().unwrap());
+        assert!(same_site(&h, None));
+        h.insert(header::ORIGIN, "http://localhost:9000".parse().unwrap());
+        assert!(!same_site(&h, None));
+        h.insert(header::HOST, "example.test".parse().unwrap());
+        h.insert(header::ORIGIN, "https://example.test".parse().unwrap());
+        assert!(!same_site(&h, None));
+        assert!(same_site(&h, Some("https://example.test")));
+        h.insert("sec-fetch-site", "cross-site".parse().unwrap());
+        assert!(!same_site(&h, Some("https://example.test")));
+    }
 }

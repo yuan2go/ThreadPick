@@ -21,3 +21,7 @@ chat.html
 *_未完成.md
 ThreadPick-scan.json
 ThreadPick-report.json
+
+/frontend/node_modules/
+/frontend/dist/
+/*.png

@@ -30,6 +30,7 @@ test('link validation and file name',()=>{
   assert.equal(targetOf('https://chatgpt.com.example.org/c/a-b'),null);
   assert.equal(targetOf('https://chatgpt.com/share/share-id').share,true);
   assert.equal(targetOf('user:pass@host'),null);
+ assert.equal(targetOf('https://chatgpt.com:8080/c/demo'),null);
   assert.equal(basename('a:/b',id),'a__b_demo-thr');
 });
 test('same titles and embedded links do not change identity',async()=>{

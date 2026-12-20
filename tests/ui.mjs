@@ -1,80 +1,141 @@
-import {JSDOM} from 'jsdom';
-import {readFileSync} from 'node:fs';
-import {spawn} from 'node:child_process';
-import {once} from 'node:events';
+// Run against a built Vite preview or the live Compose stack, using only synthetic inputs.
+import { chromium } from 'playwright-core';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
-const program=spawn('target/release/threadpick'+(process.platform==='win32'?'.exe':''),['--no-open']);
-const [line]=await once(program.stdout,'data');
-const root=line.toString().match(/http:\/\/127\.0\.0\.1:\d+\//)[0];
-const realFetch=globalThis.fetch;
-const response=await realFetch(root);
-const html=await response.text();
-const {window}=new JSDOM(html,{url:root});
-globalThis.window=window;
-globalThis.document=window.document;
-const downloads=[];
-window.HTMLAnchorElement.prototype.click=function(){downloads.push(this.download)};
-globalThis.fetch=(url,opts)=>realFetch(new URL(url,root),opts);
-class LocalWorker{
-  constructor(path){
-    const context={self:{postMessage:msg=>queueMicrotask(()=>{if(!this.dead)this.onmessage({data:msg})})},
-      File,Blob,TextDecoder,DecompressionStream,Uint8Array,DataView,performance};
-    this.ctx=context;
-    vm.runInNewContext(readFileSync('frontend'+path,'utf8'),context);
-  }
-  postMessage(data){this.ctx.self.onmessage({data})}
-  terminate(){this.dead=true}
-}
-globalThis.Worker=LocalWorker;
-const el=id=>document.getElementById(id);
-async function until(fn){for(let i=0;i<200;i++){if(fn())return;await new Promise(r=>setTimeout(r,15))}throw Error(el('message').textContent+' / '+el('service').textContent)}
-try {
-  await import('../frontend/app.js');
-  await until(()=>el('bookmark').href);
-  assert(el('bookmark').href.startsWith('javascript:'));
-  el('target').value='https://chatgpt.com/c/demo-123?junk=yes';el('target').oninput();
-  assert.equal(el('open').href,'https://chatgpt.com/c/demo-123');
-  el('demo').click();
-  await until(()=>!el('result').hidden);
-  assert.equal(el('branchCount').textContent,'1');
-  assert.equal(el('userCount').textContent,'1');
-  el('save').click();
-  await until(()=>downloads.length===1);
-  assert(downloads[0].endsWith('.md'));
-  el('raw').click();assert(downloads[1].endsWith('.json'));
-  el('clear').click();el('scan').click();
-  await until(()=>!el('browse').hidden);
-  el('list').children[0].click();
-  await until(()=>!el('result').hidden);
-  assert.equal(el('identity').textContent,'demo-thread-01');
-  const source=readFileSync('extension/scan.js','utf8');
-  const doc=JSON.parse(readFileSync('frontend/sample.json','utf8'));
-  const scan={id:doc.id,canonical:'https://chatgpt.com/c/'+doc.id,
-    nameOf:r=>r==='user'?'用户':'助手',escapeTag:s=>s};
-  vm.runInNewContext(source.slice(source.indexOf('  const soft='),source.indexOf('  function createPanel()')),scan);
-  const rows=['question','answer'].map((mid,i)=>{
-    const msg=doc.mapping[mid].message;
-    return {mid,uid:mid,num:i+1,role:msg.author.role,text:msg.content.parts[0],explicit:true,flags:[]};
+
+const root = process.env.THREADPICK_BASE_URL || 'http://127.0.0.1:4173/';
+const doc = JSON.parse(readFileSync('frontend/sample.json', 'utf8'));
+function makeExport() {
+  const source = readFileSync('extension/scan.js', 'utf8');
+  const scan = {
+    id: doc.id,
+    canonical: 'https://chatgpt.com/c/' + doc.id,
+    nameOf: (r) => (r === 'user' ? '用户' : '助手'),
+    escapeTag: (s) => s,
+  };
+  vm.runInNewContext(
+    source.slice(source.indexOf('  const soft='), source.indexOf('  function createPanel()')),
+    scan,
+  );
+  const rows = ['question', 'answer'].map((mid, i) => {
+    const msg = doc.mapping[mid].message;
+    return {
+      mid,
+      uid: mid,
+      num: i + 1,
+      role: msg.author.role,
+      text: msg.content.parts[0],
+      explicit: true,
+      flags: [],
+    };
   });
-  const log={rows,notes:[]};
-  const result=scan.reconcile(log,log);
-  const md=scan.exportText(doc.title,{...result,counts:[2,2],initial:result.stat,tries:0});
-  async function compare(text){
-    await el('markdown').onchange({target:{files:[new File([text],'web.md')]}});
-    return el('comparison').textContent;
-  }
-  assert.match(await compare(md),/当前分支一致/);
-  el('report').click();
-  assert.equal(downloads.at(-1),'ThreadPick-report.json');
-  assert.match(await compare(md.replace('10 cm','11 cm')),/正文不同 1 条/);
-  assert.match(await compare(md.slice(0,-8)),/截断/);
-  assert(el('report').hidden);
-  el('exit').click();await until(()=>document.body.textContent.includes('已退出'));
-  console.log('Local UI connected to Rust: URL, demo, index select, preview, MD, JSON, comparison, stop OK');
-} finally {
-  program.kill();
-  window.close();
+  const log = { rows, notes: [] };
+  const result = scan.reconcile(log, log);
+  return scan.exportText(doc.title, { ...result, counts: [2, 2], initial: result.stat, tries: 0 });
 }
-// Downloads keep delayed object URL cleanup timers alive for 60 seconds.
-process.exit(0);
+const md = makeExport();
+const file = (text) => ({ name: 'web.md', mimeType: 'text/markdown', buffer: Buffer.from(text) });
+const executablePath = process.env.CHROMIUM_PATH;
+const launch = executablePath ? { executablePath } : { channel: 'chromium' };
+const browser = await chromium.launch({ ...launch, headless: true });
+try {
+  const errors = [],
+    sent = [];
+  const page = await browser.newPage({ viewport: { width: 1280, height: 830 } });
+  page.setDefaultTimeout(12000);
+  page.on('pageerror', (e) => errors.push(e.message));
+  page.on('request', (req) => {
+    if (req.method() === 'POST') sent.push(req.postData() || '');
+    if (req.url().startsWith('http') && new URL(req.url()).origin !== new URL(root).origin)
+      errors.push('Unexpected origin');
+  });
+  const click = (label) => page.getByText(label, { exact: true }).first().click();
+  const download = async (label) => {
+    const [d] = await Promise.all([page.waitForEvent('download'), click(label)]);
+    return [d.suggestedFilename(), readFileSync(await d.path())];
+  };
+  await page.goto(root);
+  await page.getByText('服务已连接').waitFor();
+  await page.fill('#target', 'https://example.org/c/demo');
+  await click('打开会话');
+  await page.getByRole('alert').waitFor();
+  const [, zip] = await download('下载扩展');
+  assert.equal(zip.toString('ascii', 0, 2), 'PK');
+  await click('试用示例');
+  const [name, body] = await download('下载 Markdown');
+  assert(name.endsWith('.md') && body.toString().includes('上接 M1'));
+  await page.getByRole('checkbox').uncheck();
+  assert(!(await download('下载 Markdown'))[1].toString().includes('上接 M1'));
+  assert.equal(JSON.parse((await download('保存单会话 JSON'))[1]).id, doc.id);
+  await click('核对网页文件');
+  const compare = async (text, expected) => {
+    await page.locator('#markdown').setInputFiles(file(text));
+    await page.getByText(expected, { exact: false }).first().waitFor();
+  };
+  await compare(md, '与备份当前分支一致');
+  const [, report] = await download('保存核对报告');
+  assert.equal(JSON.parse(report).matchedIds, 2);
+  assert(!report.toString().includes('薄荷'));
+  await compare(md.replace('10 cm', '11 cm'), '作者或正文不同 1 条');
+  await compare(md.slice(0, -9), '截断');
+  assert(!(await page.getByText('保存核对报告').count()));
+  await click('清空');
+  await page.setInputFiles('#files', {
+    name: 'batch.json',
+    mimeType: 'application/json',
+    buffer: Buffer.from(JSON.stringify([doc, { ...doc, title: 'private-other', id: 'other' }])),
+  });
+  await click('读取备份');
+  await page.getByText('找到 2 条会话').waitFor();
+  await page.getByLabel('按标题或 ID 搜索').fill('薄荷');
+  await page.locator('.choices button').first().click();
+  await page.getByText('选择网页 Markdown').waitFor();
+  assert(
+    sent.length >= 7 &&
+      sent.every((s) => !s.includes('private-other') && !s.includes('<!-- ThreadPick')),
+  );
+  await click('浏览器扩展');
+  await page.waitForFunction(() =>
+    document.querySelector('.box a[draggable]')?.getAttribute('href')?.startsWith('javascript:'),
+  );
+  await page.setViewportSize({ width: 375, height: 750 });
+  for (const hash of ['live', 'verify', 'backup', 'extension', 'guide']) {
+    await page.goto(new URL('#' + hash, root).href);
+    await page.waitForSelector('nav a[aria-current][href="#' + hash + '"]', { state: 'attached' });
+    assert(
+      await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
+      hash + ' overflows',
+    );
+  }
+  assert.deepEqual(errors, []);
+  console.log(
+    'PASS React: Worker, archive selection, isolated requests, export, comparison, extension, mobile',
+  );
+} finally {
+  await browser.close();
+}
+
+// Chromium with unpacked MV3. Never visits an account or an external page.
+if (!executablePath || process.env.TEST_MV3) {
+  const path = resolve(process.env.EXTENSION_DIR || 'extension');
+  const ctx = await chromium.launchPersistentContext('', {
+    ...launch,
+    headless: true,
+    args: ['--disable-extensions-except=' + path, '--load-extension=' + path],
+  });
+  try {
+    const worker =
+      ctx.serviceWorkers()[0] || (await ctx.waitForEvent('serviceworker', { timeout: 15000 }));
+    const page = await ctx.newPage();
+    await page.goto('chrome-extension://' + new URL(worker.url()).host + '/inspect.html');
+    await page.setInputFiles('#input', file(md));
+    await page.getByText('已读取网页索引').waitFor();
+    await page.setInputFiles('#input', file(md.slice(0, -20)));
+    await page.getByText('截断').waitFor();
+    console.log('PASS MV3: service worker and offline file inspector');
+  } finally {
+    await ctx.close();
+  }
+}
