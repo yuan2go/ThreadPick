@@ -63,3 +63,31 @@ output {
   white-space: pre-wrap;
   margin: 18px 0;
 }
+textarea {
+  display: block;
+  box-sizing: border-box;
+  padding: 12px;
+  width: 100%;
+  min-height: 340px;
+  margin: 8px 0 16px;
+  border: 1px solid #bed5cf;
+  border-radius: 8px;
+  resize: vertical;
+  font: 14px/1.65 monospace;
+  color: inherit;
+}
+button {
+  background: #09674f;
+  color: white;
+  border: none;
+  border-radius: 8px;
+  padding: 10px 14px;
+  cursor: pointer;
+  margin: 4px 8px 4px 0;
+}
+button:disabled {
+  opacity: 0.6;
+}
+input {
+  max-width: 100%;
+}

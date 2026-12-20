@@ -11,6 +11,8 @@ function downloads(): Plugin {
     'action.js',
     'scan.js',
     'reader.js',
+    'handoff.js',
+    'handoff-worker.js',
     'inspect.html',
     'inspect.css',
     'inspect.js',

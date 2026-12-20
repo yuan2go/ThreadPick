@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1" />
-    <title>ThreadPick · 文件检查</title>
+    <title>ThreadPick · 会话接力与文件检查</title>
     <link rel="stylesheet" href="inspect.css" />
     <script type="module" src="inspect.js"></script>
   </head>
@@ -12,19 +12,30 @@
       <header><b>ThreadPick</b>　浏览器扩展</header>
       <h1>导出当前会话</h1>
       <p>
-        打开已登录的 ChatGPT 会话，点击工具栏中的拾谈图标，或使用 <kbd>Alt + Shift + Y</kbd>（Mac 使用
-        Option）。扫描期间可以暂停、保存或导入断点。
+        打开已登录的 ChatGPT 会话，点击工具栏中的拾谈图标，或使用 <kbd>Alt + Shift + Y</kbd>（Mac
+        使用 Option）。扫描期间可以暂停、保存或导入断点。
       </p>
       <a href="https://chatgpt.com/" target="_blank" rel="noreferrer">打开 ChatGPT ↗</a>
       <section>
-        <h2>检查本地文件</h2>
+        <h2>会话接力与文件检查</h2>
         <p>
-          选择网页导出的 Markdown
-          或断点。文件只在此页读取。此处检查文件结构和消息数量，逐条核对备份请使用 Web 应用。
+          选择拾谈导出的网页 Markdown，自动在本地生成交接稿。也可以检查扫描断点。逐条核对备份请使用
+          Web 应用。
         </p>
         <label>选择文件<input type="file" id="input" accept=".json,.md,.markdown" /></label>
         <output id="result" aria-live="polite"></output>
         <a id="resume" target="_blank" rel="noreferrer" hidden>打开原会话 ↗</a>
+      </section>
+      <section id="relay" hidden>
+        <h2>上下文交接文档</h2>
+        <p>
+          按原消息序号核对摘录，删去隐私和过时决定，再粘贴到新聊天。重新选文件或关页会清除编辑。
+        </p>
+        <label for="draft">编辑 Markdown</label>
+        <textarea id="draft" spellcheck="false"></textarea>
+        <button id="copy">复制交接稿</button>
+        <button id="save">下载交接文档</button>
+        <output id="notice" aria-live="polite"></output>
       </section>
     </main>
   </body>

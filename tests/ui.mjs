@@ -69,6 +69,33 @@ try {
   await page.getByRole('checkbox').uncheck();
   assert(!(await download('下载 Markdown'))[1].toString().includes('上接 M1'));
   assert.equal(JSON.parse((await download('保存单会话 JSON'))[1]).id, doc.id);
+  await click('生成交接文档');
+  const editor = page.locator('#handoff-text');
+  await editor.waitFor();
+  const fromArchive = await editor.inputValue();
+  assert(fromArchive.includes('备份 · 会话 ID') && fromArchive.includes('怎样记录一盆薄荷'));
+  assert(!fromArchive.includes('拍一张照片'));
+  const before = sent.length;
+  await page.setInputFiles('#handoff-file', file(md));
+  await page.waitForFunction(() =>
+    document.querySelector('#handoff-text')?.value.includes('网页导出 · 会话 ID'),
+  );
+  const edited = (await editor.inputValue()) + '\n手工补充的任务';
+  await editor.fill(edited);
+  await page
+    .context()
+    .grantPermissions(['clipboard-read', 'clipboard-write'], { origin: new URL(root).origin });
+  await click('复制交接稿');
+  await page.getByText('已复制，粘贴到新聊天即可继续。').waitFor();
+  assert.equal(await page.evaluate(() => navigator.clipboard.readText()), edited);
+  const [handoffName, handoff] = await download('下载交接文档');
+  assert(handoffName.endsWith('-HANDOFF.md'));
+  assert.equal(handoff.toString(), edited);
+  await page.setInputFiles('#handoff-file', file(md.slice(0, -9)));
+  await page.getByRole('alert').waitFor();
+  assert.equal(await editor.count(), 0);
+  assert.equal(sent.length, before, 'web handoff must never post its input or draft');
+  await click('备份导出');
   await click('核对网页文件');
   const compare = async (text, expected) => {
     await page.locator('#markdown').setInputFiles(file(text));
@@ -101,7 +128,7 @@ try {
     document.querySelector('.box a[draggable]')?.getAttribute('href')?.startsWith('javascript:'),
   );
   await page.setViewportSize({ width: 375, height: 750 });
-  for (const hash of ['live', 'verify', 'backup', 'extension', 'guide']) {
+  for (const hash of ['live', 'verify', 'backup', 'handoff', 'extension', 'guide']) {
     await page.goto(new URL('#' + hash, root).href);
     await page.waitForSelector('nav a[aria-current][href="#' + hash + '"]', { state: 'attached' });
     assert(
@@ -111,7 +138,7 @@ try {
   }
   assert.deepEqual(errors, []);
   console.log(
-    'PASS React: Worker, archive selection, isolated requests, export, comparison, extension, mobile',
+    'PASS React: Worker, archive selection, isolated requests, export, handoff, comparison, extension, mobile',
   );
 } finally {
   await browser.close();
@@ -132,9 +159,20 @@ if (!executablePath || process.env.TEST_MV3) {
     await page.goto('chrome-extension://' + new URL(worker.url()).host + '/inspect.html');
     await page.setInputFiles('#input', file(md));
     await page.getByText('已读取网页索引').waitFor();
+    const editor = page.locator('#draft');
+    await editor.waitFor();
+    assert((await editor.inputValue()).includes('怎样记录一盆薄荷'));
+    await editor.fill('仅导出手工核对后的内容');
+    const [download] = await Promise.all([page.waitForEvent('download'), page.click('#save')]);
+    assert.equal(readFileSync(await download.path(), 'utf8'), '仅导出手工核对后的内容');
     await page.setInputFiles('#input', file(md.slice(0, -20)));
     await page.getByText('截断').waitFor();
-    console.log('PASS MV3: service worker and offline file inspector');
+    assert(!(await editor.isVisible()));
+    assert.equal(await editor.inputValue(), '');
+    await page.setInputFiles('#input', 'tests/fixtures/checkpoint-v02.json');
+    await page.locator('#resume').waitFor();
+    assert(!(await editor.isVisible()));
+    console.log('PASS MV3: offline inspection, handoff, download, stale data and checkpoint');
   } finally {
     await ctx.close();
   }

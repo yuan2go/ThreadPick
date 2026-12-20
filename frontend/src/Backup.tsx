@@ -3,6 +3,7 @@ import Checkbox from 'antd/es/checkbox';
 import Progress from 'antd/es/progress';
 import {
   ArrowDownToLine,
+  BookCopy,
   ChevronRight,
   CircleAlert,
   CircleCheck,
@@ -18,7 +19,7 @@ import {
   X,
 } from 'lucide-react';
 import { basename } from '../logic.js';
-import { jsonFile, save, type Verification } from './api';
+import { jsonFile, save, type Selected, type Verification } from './api';
 import type { useArchive } from './useArchive';
 type ArchiveState = ReturnType<typeof useArchive>;
 function Report({ data: r }: { data: Verification }) {
@@ -49,8 +50,8 @@ function Report({ data: r }: { data: Verification }) {
         (k) =>
           r[k].length > 0 && (
             <p key={k}>
-              {labels[k]} {r[k].length} 条（{k === 'extra' || k === 'duplicate' ? '网页' : '备份'}序号{' '}
-              {r[k].slice(0, 12).join('、')}
+              {labels[k]} {r[k].length} 条（{k === 'extra' || k === 'duplicate' ? '网页' : '备份'}
+              序号 {r[k].slice(0, 12).join('、')}
               {r[k].length > 12 ? '…' : ''}）
             </p>
           ),
@@ -62,7 +63,15 @@ function Report({ data: r }: { data: Verification }) {
     </section>
   );
 }
-export function Backup({ a, verify }: { a: ArchiveState; verify: boolean }) {
+export function Backup({
+  a,
+  verify,
+  onHandoff,
+}: {
+  a: ArchiveState;
+  verify: boolean;
+  onHandoff: (record: Selected) => void;
+}) {
   const [search, setSearch] = useState('');
   const [page, setPage] = useState(40);
   const [drag, setDrag] = useState(false);
@@ -155,7 +164,9 @@ export function Backup({ a, verify }: { a: ArchiveState; verify: boolean }) {
             </button>
           )}
         </div>
-        {a.progress !== undefined && <Progress percent={Math.round(a.progress * 100)} size="small" />}
+        {a.progress !== undefined && (
+          <Progress percent={Math.round(a.progress * 100)} size="small" />
+        )}
         {a.busy && <p role="status">{a.busy}</p>}
         {a.error && (
           <p className="warn" role="alert">
@@ -184,7 +195,9 @@ export function Backup({ a, verify }: { a: ArchiveState; verify: boolean }) {
                   <small>{v.id}</small>
                 </button>
               ))}
-              {filtered.length > page && <button onClick={() => setPage(page + 40)}>显示更多</button>}
+              {filtered.length > page && (
+                <button onClick={() => setPage(page + 40)}>显示更多</button>
+              )}
             </div>
           </>
         )}
@@ -197,7 +210,7 @@ export function Backup({ a, verify }: { a: ArchiveState; verify: boolean }) {
             <h3>{verify ? '先定位备份中的会话' : '等待选择会话'}</h3>
             <p>
               {verify
-                ? '然后选取扩展导出的原始 .md 文件。支持 v0.2 和 v0.3 网页索引。'
+                ? '然后选取扩展导出的原始 .md 文件。支持 v0.2 起的网页索引。'
                 : '读取备份后，可核对消息数量、首尾内容和其他分支。'}
             </p>
             <button className="link" disabled={busy} onClick={a.demo}>
@@ -267,6 +280,14 @@ export function Backup({ a, verify }: { a: ArchiveState; verify: boolean }) {
                       <button className="primary" disabled={busy} onClick={() => a.generate()}>
                         <ArrowDownToLine />
                         下载 Markdown
+                      </button>
+                      <button
+                        className="secondary"
+                        disabled={busy}
+                        onClick={() => onHandoff(record)}
+                      >
+                        <BookCopy />
+                        生成交接文档
                       </button>
                       <a href="#verify" className="link">
                         核对网页文件

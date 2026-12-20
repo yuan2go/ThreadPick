@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "ThreadPick · 拾谈",
-  "description": "一键扫描当前 ChatGPT 会话并导出 Markdown，支持断点恢复和本地文件检查。",
-  "version": "0.3.0",
+  "description": "一键扫描当前 ChatGPT 会话并导出 Markdown，支持断点恢复、文件检查和离线会话接力。",
+  "version": "0.4.0",
   "permissions": [
     "activeTab",
     "scripting"

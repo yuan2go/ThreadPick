@@ -3,6 +3,7 @@ import { useEffect, useState } from 'react';
 import ConfigProvider from 'antd/es/config-provider';
 import {
   Archive,
+  BookCopy,
   ArrowUpRight,
   BookOpen,
   ChevronRight,
@@ -16,6 +17,7 @@ import {
 } from 'lucide-react';
 import { connect } from './api';
 import { useArchive } from './useArchive';
+import { Handoff, useHandoff } from './Handoff';
 import { Backup } from './Backup';
 import { Live, Extension, Guide } from './Pages';
 import mark from '../logo.svg';
@@ -33,6 +35,12 @@ const routes = {
     icon: Archive,
     title: '从备份导出',
     detail: '在浏览器中检索备份，只将选中的会话发送给当前部署的 Rust 服务。',
+  },
+  handoff: {
+    name: '会话接力',
+    icon: BookCopy,
+    title: '会话接力',
+    detail: '从历史会话提取最新进展，核对后复制到新聊天，或下载交接文档。',
   },
   verify: {
     name: '完整性校验',
@@ -63,6 +71,7 @@ function App() {
     [menu, setMenu] = useState(false);
   const [status, setStatus] = useState('连接中');
   const a = useArchive();
+  const relay = useHandoff();
   const check = () =>
     connect()
       .then(() => setStatus('服务已连接'))
@@ -97,7 +106,11 @@ function App() {
     );
   };
   return (
-    <div className="layout" onDragOver={(e) => e.preventDefault()} onDrop={(e) => e.preventDefault()}>
+    <div
+      className="layout"
+      onDragOver={(e) => e.preventDefault()}
+      onDrop={(e) => e.preventDefault()}
+    >
       {menu && <button aria-label="关闭导航" className="scrim" onClick={() => setMenu(false)} />}
       <aside className={menu ? 'show' : ''}>
         <a className="brand" href="#live">
@@ -108,6 +121,7 @@ function App() {
           <h4>工作区</h4>
           {nav('live')}
           {nav('backup')}
+          {nav('handoff')}
           {nav('verify')}
           <h4>工具与帮助</h4>
           {nav('extension')}
@@ -115,7 +129,7 @@ function App() {
         </nav>
         <div className="version">
           <Monitor size={16} />
-          ThreadPick <span>v0.3.0</span>
+          ThreadPick <span>v0.4.0</span>
         </div>
       </aside>
       <main>
@@ -162,12 +176,21 @@ function App() {
           </div>
           {page === 'live' ? (
             <Live />
+          ) : page === 'handoff' ? (
+            <Handoff state={relay} record={a.result?.meta ? a.result.record : undefined} />
           ) : page === 'extension' ? (
             <Extension />
           ) : page === 'guide' ? (
             <Guide />
           ) : (
-            <Backup a={a} verify={page === 'verify'} />
+            <Backup
+              a={a}
+              verify={page === 'verify'}
+              onHandoff={(record) => {
+                location.hash = 'handoff';
+                relay.start(record);
+              }}
+            />
           )}
         </div>
       </main>

@@ -1,4 +1,4 @@
-/* ThreadPick 0.3 · ChatGPT 对话导出 | 按当前打开的一个会话导出 Markdown。
+/* ThreadPick 0.4 · ChatGPT 对话导出 | 按当前打开的一个会话导出 Markdown。
    仅处理网页渲染的内容。无网络接口调用、无第三方脚本、无凭据读取。
    普通扫描 → 反向慢扫 → 顺序比对 → 定点补扫 → 下载一份文件。 */
 void (function localChatMarkdown() {
@@ -870,7 +870,7 @@ void (function localChatMarkdown() {
     return {host,close,state,details,tip,stop,again,manual,download,progress,diagText,caption,pause,resume,checkpoint,restore,file,message,summary};
   }
   function diagnostics(){
-    return 'ThreadPick 0.3  范围 '+diag.scopes+'  滚动高度 '+diag.height+'\n标记 '+diag.markers+'  语义容器 '+diag.articles+'  正文样式 '+diag.prose+'  操作区 '+diag.buttons+'\n单次最多识别 '+diag.blocks+' 个区块\n'+[...diag.strategy].join(' / ');
+    return 'ThreadPick 0.4  范围 '+diag.scopes+'  滚动高度 '+diag.height+'\n标记 '+diag.markers+'  语义容器 '+diag.articles+'  正文样式 '+diag.prose+'  操作区 '+diag.buttons+'\n单次最多识别 '+diag.blocks+' 个区块\n'+[...diag.strategy].join(' / ');
   }
   const ui=createPanel();
   let running=false,cancel=false,closed=false,paused=false,pending=null;
@@ -1026,7 +1026,7 @@ void (function localChatMarkdown() {
     function offerSummary(report){
       const rows=report?.rows||[];
       const counts=report?.counts||[normal.records.length,slow.records.length];
-      const summary={version:'0.3.0',state:!report?'interrupted':report.findings.length?'review':'scanned',
+      const summary={version:'0.4.0',state:!report?'interrupted':report.findings.length?'review':'scanned',
         phase,forward:counts[0],reverse:counts[1],checkedPositions:report?.tries||0,
         firstComparison:report?.initial||null,blocks:rows.length,
         users:rows.filter(r=>r.role==='user').length,assistants:rows.filter(r=>r.role==='assistant').length,
@@ -1050,7 +1050,7 @@ void (function localChatMarkdown() {
       ui.details.textContent=[describe(report),'普通 '+report.counts[0]+'　慢扫 '+report.counts[1]+'　补扫 '+report.tries+' 处',
         '首条　'+preview(rows[0]),'末条　'+preview(rows.at(-1),true),...findings.slice(0,4).map(x=>'⚠ '+x)].join('\n\n');
       ui.progress.style.width='100%';ui.details.scrollTop=0;
-      ui.tip.textContent='请查看下载列表。若浏览器未自动保存，可点「再次保存」。核对信息在同一个 Markdown 文件中。';
+      ui.tip.textContent='请查看下载列表。若浏览器未自动保存，可点「再次保存」。将原稿放入扩展选项页或拾谈「会话接力」，即可生成交接文档。';
       ui.manual.hidden=!findings.length;ui.download.hidden=false;ui.download.onclick=()=>{if(!running)save(title,report)};
       ui.again.textContent='重新扫描';
     }

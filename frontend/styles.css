@@ -703,3 +703,25 @@ summary {
     margin-top: 28px;
   }
 }
+.relay {
+  grid-template-columns: minmax(290px, 2fr) minmax(0, 3fr);
+}
+.relay textarea {
+  display: block;
+  margin-top: 9px;
+  width: 100%;
+  min-height: 280px;
+  height: 40vh;
+  padding: 15px;
+  border: 1px solid var(--edge);
+  border-radius: 10px;
+  background: #fafcfb;
+  font: 14px/1.75 ui-monospace, monospace;
+  color: inherit;
+  resize: vertical;
+}
+@media (max-width: 990px) {
+  .relay {
+    grid-template-columns: 1fr;
+  }
+}
