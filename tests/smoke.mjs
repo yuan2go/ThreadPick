@@ -26,6 +26,9 @@ try {
  assert.equal((await send(base+'preview',{body:'invalid'})).status,422);
  const p=await (await send(base+'preview')).json();
  assert.equal(p.users,1);assert.equal(p.assistants,1);assert.equal(p.other,1);
+ const ref=await (await send(base+'reference')).json();
+ assert.deepEqual(ref.rows.map(r=>r.mid),['question','answer']);
+ assert.equal(ref.issues,0);
  const md=await (await send(base+'markdown')).text();
  assert(md.includes('上接 M1')&&md.includes('10 cm'));
  const current=await (await send(base+'markdown',{headers:{...headers,'X-Include-Branches':'0'}})).text();

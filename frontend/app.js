@@ -1,4 +1,4 @@
-import {targetOf,basename} from './logic.js';
+import {targetOf,basename,verifyExport} from './logic.js';
 
 const $=id=>document.getElementById(id);
 let server, files=[], selected, worker, index=[], page=40, revision=0, busy=false;
@@ -11,7 +11,7 @@ function info(message='',error=false) {
 }
 function lock(value) {
   busy=value;
-  for(const id of ['files','target','scan','demo','save','branches','liveTab','fileTab','clear','raw','exit','search','more'])$(id).disabled=value;
+  for(const id of ['files','target','scan','demo','save','branches','liveTab','fileTab','clear','raw','exit','search','more','verify','report'])$(id).disabled=value;
   $('cancel').hidden=!value;
   $('progress').hidden=!value||!worker;
 }
@@ -72,10 +72,12 @@ async function api(cmd,record,branches=true) {
     body:blob
   });
   if(!r.ok)throw Error((await r.json()).error||'本机转换失败');
-  return cmd==='preview'?r.json():r.blob();
+  return cmd==='markdown'?r.blob():r.json();
 }
 function show(record,meta) {
   selected={...record,meta};
+  $('verifyPanel').hidden=!meta;$('report').hidden=true;$('report').onclick=null;
+  $('comparison').textContent='选择 v0.2 网页导出的原始 .md，与当前备份主线逐条比对。';
   $('empty').hidden=true;$('result').hidden=false;
   $('previewTitle').textContent='核对会话';
   $('name').textContent=record.title||'未命名会话';
@@ -144,6 +146,35 @@ $('save').onclick=async()=>{
     const blob=await api('markdown',record,$('branches').checked);
     if(rev===revision)save(blob,basename(record.title,record.id)+(record.meta.warnings.length?'_待核对':'')+'.md');
   }catch(e){info(e.message,true)}finally{if(rev===revision)lock(false)}
+};
+function displayComparison(r){
+  const lines=[
+    r.consistent?'与这份备份的当前分支一致。':'仍需核对。网页渲染、版本或分支差异也可能造成不匹配。',
+    '备份 '+r.backup+' 条，网页 '+r.web+' 条，匹配消息 ID '+r.matchedIds+' 条。'
+  ];
+  if(r.partial)lines.push('这是中断时保存的部分稿。');
+  if(r.webWarnings||r.backupWarnings)lines.push('网页警告 '+r.webWarnings+' 项，备份警告 '+r.backupWarnings+' 项。');
+  for(const [key,label] of Object.entries({missing:'未匹配',different:'作者或正文不同',reordered:'顺序有变',weak:'仅按正文匹配',extra:'网页多出',duplicate:'重复标识'})){
+    const arr=r[key];
+    if(arr.length)lines.push(label+' '+arr.length+' 条（'+(['extra','duplicate'].includes(key)?'网页':'备份')+'序号 '+arr.slice(0,12).join('、')+(arr.length>12?'…':'')+'）。');
+  }
+  $('comparison').textContent=lines.join('\n');
+  $('report').hidden=false;
+  $('report').onclick=()=>save(new Blob([JSON.stringify(r,null,2)],{type:'application/json'}),'ThreadPick-report.json');
+}
+$('verify').onclick=()=>$('markdown').click();
+$('markdown').onchange=async e=>{
+  const file=e.target.files[0];e.target.value='';
+  if(!file||busy||!selected?.meta)return;
+  const rev=revision,record=selected;
+  lock(true);$('cancel').hidden=true;$('report').hidden=true;
+  $('comparison').textContent='正在对照备份主线…';
+  try{
+    if(file.size>64*1024*1024)throw Error('网页文件超过 64 MiB。');
+    const [text,reference]=await Promise.all([file.text(),api('reference',record)]);
+    if(rev===revision&&record===selected)displayComparison(verifyExport(text,reference));
+  }catch(err){if(rev===revision)$('comparison').textContent=err.message}
+  finally{if(rev===revision)lock(false)}
 };
 $('raw').onclick=()=>{if(selected)save(new Blob([selected.raw],{type:'application/json'}),basename(selected.title,selected.id)+'.json')};
 $('demo').onclick=async()=>{

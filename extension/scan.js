@@ -1,4 +1,4 @@
-/* ChatGPT 对话导出 v2.0 | 按当前打开的一个会话导出 Markdown。
+/* ThreadPick 0.2 · ChatGPT 对话导出 | 按当前打开的一个会话导出 Markdown。
    仅处理网页渲染的内容。无网络接口调用、无第三方脚本、无凭据读取。
    普通扫描 → 反向慢扫 → 顺序比对 → 定点补扫 → 下载一份文件。 */
 void (function localChatMarkdown() {
@@ -321,13 +321,15 @@ void (function localChatMarkdown() {
     }
     return null;
   }
-  function readId(el,role) {
-    const inside=q(el,roles+',[data-message-id]');
-    const value=attr(el,'data-message-id') || attr(inside,'data-message-id') || attr(el,'data-turn-id') || attr(el,'data-item-id');
+  function readId(el) {
+    // A turn ID may wrap multiple messages. Never compare it to a backup message ID.
+    const nested=qa(el,'[data-message-id]').filter(e=>!e.closest('pre,code,[hidden],[aria-hidden="true"]'));
+    const mid=attr(el,'data-message-id') || (nested.length===1?attr(nested[0],'data-message-id'):'');
+    const value=mid || attr(el,'data-turn-id') || attr(el,'data-item-id');
     const test=attr(el,'data-testid').match(/^(?:conversation-turn|message|chat-message)-(\d+)$/);
     const n=test?.[1] ?? (attr(el,'data-item-index')||attr(el,'data-index')||attr(el,'aria-posinset'));
     const num=/^\d{1,8}$/.test(n)?Number(n):null;
-    return {uid:value||'',num};
+    return {uid:value||'',mid,num};
   }
   function getRows(zone,manual=false) {
     const typed=asList(zone,markerSel).filter(e=>!e.closest('pre,code,table,header,footer') && isShown(e));
@@ -354,7 +356,11 @@ void (function localChatMarkdown() {
       chosen.set(el,mode);
       for(let p=el.parentElement;p && p!==zone;p=p.parentElement)ancestors.add(p);
     }
-    for(const e of distinct)add(e,'消息标记');
+    for(const e of distinct){
+      const parts=outer(qa(e,'[data-message-id]').filter(t=>!t.closest(ignore+',pre,code') && roleOf(t,false) && isShown(t)));
+      if(parts.length>1)for(const part of parts)add(part,'消息标记');
+      else add(e,'消息标记');
+    }
     for(const e of outer(boxes.filter(el=>!covered(el)&&!ancestors.has(el)))){
       const count=qa(e,uiSel).filter(b=>!b.closest('pre,code,table')).length;
       if(count>1 || (q(e,'[class*="user-message" i],[class*="userBubble" i]') && q(e,rendered)))continue;
@@ -412,7 +418,7 @@ void (function localChatMarkdown() {
       }
       if(!role && mode==='未分类正文' && el.matches('p,table,ul,ol,pre,blockquote,h1,h2,h3,h4'))role='assistant';
       const box=el.getBoundingClientRect();
-      result.push({el,role,explicit,mode,...readId(el,role),top:box.top,bottom:box.bottom});
+      result.push({el,role,explicit,mode,...readId(el),top:box.top,bottom:box.bottom});
       diag.strategy.add(mode);
     }
     diag.blocks=Math.max(diag.blocks,result.length);
@@ -436,10 +442,27 @@ void (function localChatMarkdown() {
   const bodyCopy=r=>({text:r.text,flags:r.flags,conflict:r.conflict});
   const int=n=>Number.isInteger(n);
   const unique=values=>Array.from(new Set(values));
-  function createLog(){
+  function createLog(seed){
     const records=[], ids=new Map(), indexed=new Map(), elements=new WeakMap(),variants=new Map();
     const links=new Map(),warnings=new Set();
     let top=null,end=null,active=0,heads=0;
+    // Only a validated, ordered forward prefix may be restored. Reverse scans always start fresh.
+    if(seed){
+      for(const item of seed.rows){
+        const rec={...item,serial:records.length};
+        if(records.length)links.get(records.at(-1)).add(rec);
+        records.push(rec);links.set(rec,new Set());
+        if(rec.uid)ids.set(rec.uid+'|'+rec.role,rec);
+        if(!rec.uid&&!int(rec.num)){
+          const key=rec.role+'|'+rec.text;
+          if(!variants.has(key))variants.set(key,[]);
+          variants.get(key).push(rec);
+        }
+        if(int(rec.num))indexed.set(rec.num,rec);
+      }
+      top=records[0];
+      if(seed.complete)end=records.at(-1);
+    }
     function add(rows,frame,full=false) {
       const out=[], seen=new Set();
       for(const row of rows) {
@@ -469,7 +492,7 @@ void (function localChatMarkdown() {
           const current=read();
           const previous=elements.get(el);
           if(previous && !seen.has(previous) && previous.role===role &&
-             (previous.text===current.text || Math.abs(previous.y-y)<6))rec=previous;
+             Math.abs(previous.y-y)<6)rec=previous;
           if(!rec && current.text){
             const candidates=variants.get(role+'|'+current.text)||[];
             let dist=Infinity;
@@ -485,6 +508,7 @@ void (function localChatMarkdown() {
           records.push(rec);links.set(rec,new Set());
         }
         if(!rec.uid && uid)rec.uid=uid;
+        if(row.mid)rec.mid=row.mid;
         if(!rec.role && role)rec.role=role;
         if(int(num) && int(rec.num) && num!==rec.num)warnings.add('同一条消息的页面编号发生变化');
         if(int(num))rec.num=num;
@@ -536,6 +560,9 @@ void (function localChatMarkdown() {
     return {add,boundary,ordered,records,warnings};
   }
   // 两次扫描分开记账。以消息标识优先，按顺序对齐无标识的重复文本。
+  function sameRecord(r,v){
+    return !!v && r.role===v.role && r.uid===v.uid && r.num===v.num && r.text===v.text;
+  }
   function pairScore(a,b) {
     if(a.role && b.role && a.role!==b.role)return -1;
     if(a.uid&&b.uid)return a.uid===b.uid?80:-1;
@@ -549,6 +576,36 @@ void (function localChatMarkdown() {
     const n=A.length,m=B.length;
     if(n===m && A.every((r,i)=>pairScore(r,B[i])>0))return A.map((r,i)=>[r,B[i]]);
     if(!n||!m)return [...A.map(a=>[a,null]),...B.map(b=>[null,b])];
+    // Missing chunks in an otherwise monotonic ID stream do not need quadratic alignment.
+    const key=A.every(r=>r.uid)&&B.every(r=>r.uid)?r=>r.uid:r=>int(r.num)?r.num:null;
+    const keyed=rows=>rows.every(r=>key(r)!==null) && new Set(rows.map(key)).size===rows.length;
+    if(keyed(A)&&keyed(B)){
+      const byId=new Map(B.map((r,i)=>[key(r),i])),pairs=[];
+      let j=0,ordered=true;
+      for(const a of A){
+        const k=byId.get(key(a));
+        if(k===undefined){pairs.push([a,null]);continue}
+        if(k<j||pairScore(a,B[k])<0){ordered=false;break}
+        while(j<k)pairs.push([null,B[j++]]);
+        pairs.push([a,B[j++]]);
+      }
+      if(ordered){
+        while(j<m)pairs.push([null,B[j++]]);
+        return pairs;
+      }
+    }
+    // Trim matching ends before quadratic work, particularly when no stable ID is available.
+    if(n*m>2000000){
+      let head=0,tail=0;
+      const identical=(r,v)=>r.role===v.role&&r.text===v.text&&pairScore(r,v)>0;
+      while(head<Math.min(m,n)&&identical(A[head],B[head]))head++;
+      while(tail<Math.min(m,n)-head&&identical(A[n-1-tail],B[m-1-tail]))tail++;
+      if(head||tail){
+        const middle=align(A.slice(head,n-tail),B.slice(head,m-tail));
+        return A.slice(0,head).map((r,i)=>[r,B[i]]).concat(middle,
+          A.slice(n-tail).map((r,i)=>[r,B[m-tail+i]]));
+      }
+    }
     // Hirschberg 分治对齐，动态规划行仅占线性内存。
     function scores(a,b,reverse){
       let x=new Float64Array(b.length+1),y=new Float64Array(b.length+1);
@@ -582,31 +639,34 @@ void (function localChatMarkdown() {
     }
     return split(A,B);
   }
-  function reconcile(a,b) {
+  function reconcile(a,b,repairs=[]) {
+    const confirmed=new Map(repairs.filter(r=>r.uid&&r.text&&!r.conflict&&!soft(r)).map(r=>[r.uid,r]));
     const pairs=align(a.rows,b.rows), rows=[], notes=[], targets=[], findings=[];
-    const stat={both:0,first:0,second:0,different:0,extended:0};
-    const chosen=new Set();
+    const stat={both:0,first:0,second:0,different:0,extended:0,confirmed:0};
+    const chosen=new Map();
     function place(r) {
       const key=r.uid && r.uid+'|'+r.role;
       if(key && chosen.has(key)){
-        const old=rows.find(x=>x.uid===r.uid && x.role===r.role);
+        const old=chosen.get(key);
         Object.assign(old,mergeBody(bodyCopy(old),bodyCopy(r)));
         findings.push('两次扫描中相同 ID 的次序不同');
         return;
       }
-      if(key)chosen.add(key);
+      if(key)chosen.set(key,r);
       rows.push(r);
     }
     for(let k=0;k<pairs.length;){
       const [x,y]=pairs[k];
       if(x&&y) {
         stat.both++;
-        const rec={...y,uid:y.uid||x.uid,num:y.num??x.num,role:y.role||x.role,explicit:y.explicit||x.explicit,...mergeBody(bodyCopy(x),bodyCopy(y))};
+        const rec={...y,mid:y.mid||x.mid,uid:y.uid||x.uid,num:y.num??x.num,role:y.role||x.role,explicit:y.explicit||x.explicit,...mergeBody(bodyCopy(x),bodyCopy(y))};
+        if(int(x.num)&&int(y.num)&&x.num!==y.num)findings.push('双轮同一消息的页面编号不同，请核对顺序');
         if(x.text!==y.text){
           stat.different++;targets.push(y);
           if(!rec.conflict)stat.extended++;
         }
-        if(x.text===y.text && x.text)rec.conflict=x.conflict||y.conflict||null;
+        rec.conflict=rec.conflict||x.conflict||y.conflict||null;
+        if(clean(rec.conflict||'')===clean(rec.text))rec.conflict=null;
         place(rec);k++;continue;
       }
       const gap=[],left=[],right=[];
@@ -626,7 +686,12 @@ void (function localChatMarkdown() {
           continue;
         }else{gap.sort((a,b)=>a.y-b.y);findings.push('部分消息只在单次扫描出现，先后关系不确定')}
       }
-      for(const r of gap)place(r);
+      for(const r of gap){
+        if(r.uid && sameRecord(r,confirmed.get(r.uid))){
+          delete r.only;stat.confirmed++;
+        }
+        place(r);
+      }
     }
     if(rows.some(r=>r.conflict))findings.push('部分正文不能自动判定，另一个版本保留于文末');
     const numbered=rows.length>0 && rows.every(r=>int(r.num));
@@ -655,22 +720,25 @@ void (function localChatMarkdown() {
     if(indices.same.length)findings.push('相邻内容作者相同，请检查是否分段或缺少中间消息，后项序号 '+brief(indices.same));
     if(indices.incomplete.length)findings.push('存在折叠、未加载完或格式疑点，序号 '+brief(indices.incomplete));
     if(indices.unknown.length)findings.push('作者无法确认，序号 '+brief(indices.unknown));
+    if(stat.confirmed)notes.push('定点补扫独立确认了 '+stat.confirmed+' 条只在一轮出现的消息。');
     if(indices.single.length){
       const detail='仅在一次扫描取到，已按顺序补入，序号 '+brief(indices.single);
-      if(contiguous && rows.every(r=>r.uid || int(r.num)))notes.push(detail);else findings.push(detail);
+      findings.push(detail);
     }
     if(!a.rows.length||!b.rows.length)findings.push('有一轮未取得有效消息');
     if(numbered && rows[0].num>1){findings.push('首条页面编号为 '+rows[0].num+'，可能缺少更早消息');targets.push({ratio:0})}
     if(rows[0]?.role==='assistant'){findings.push('开头为助手消息，请核对首问');targets.push({ratio:0})}
     if(rows.at(-1)?.role==='user'){findings.push('末尾为用户消息，请核对是否应有回复');targets.push({ratio:1})}
     if(rows.some(r=>!r.explicit&&r.role) && !rows.some(r=>r.role==='user'))findings.push('没有可靠定位到用户提问，请对照首尾和问题数');
-    if(!numbered)notes.push('缺少可连续核对的页面编号，文内序号是导出时生成的。');
+    if(!numbered)findings.push('页面编号不全，无法排除两轮同时漏掉整组问答。文内序号由导出生成。');
+    if(rows.some(r=>!r.explicit&&r.role))findings.push('部分作者仅由样式推定，请核对提问和回复数量。');
+    const stable=rows.filter(r=>r.uid).map(r=>r.uid);
+    if(new Set(stable).size!==stable.length)findings.push('消息标识重复或对应不同作者，请检查页面分支。');
     if(rows.some(r=>!r.explicit&&r.role))notes.push('带“推定”的作者来自页面样式，未发现明确作者标记。');
     if(rows.some(r=>r.mode==='未分类正文'))findings.push('部分内容按可见正文块收录，分段及作者需要核对');
     if(rows.some(r=>!r.uid&&!int(r.num)))notes.push('部分消息缺少稳定标识，已依据正文、相邻位置和顺序比对。');
     for(const s of unique([...a.notes,...b.notes])){
-      if(a.notes.includes(s)&&b.notes.includes(s)||s.includes('冲突')||s.includes('停止')||s.includes('异常')||s.includes('超时'))findings.push(s);
-      else notes.push('单轮提示 · '+s);
+      findings.push(a.notes.includes(s)&&b.notes.includes(s)?s:'单轮提示 · '+s);
     }
     if(a.notes.length||b.notes.length)targets.push({ratio:0},{ratio:1});
     return {rows,targets,stat,findings:unique(findings),notes:unique(notes),numbered,contiguous};
@@ -693,7 +761,9 @@ void (function localChatMarkdown() {
     if(r.contiguous)out.push('- 页面区块编号 '+rows[0].num+' 至 '+rows.at(-1).num+' 连续。');
     for(const s of findings)out.push('- **请核对**　'+s);
     for(const s of notes)out.push('- '+s);
-    const appendix=[];
+    // UTF-16 offsets into the LF-normalized Markdown. A heading inside code is ordinary text.
+    const appendix=[],index=[];
+    let cursor=0,offset=0;
     rows.forEach((item,i)=>{
       out.push('','---','','## '+serial(i)+' · '+nameOf(item.role)+(!item.explicit&&item.role?'（推定）':''),'');
       const flags=item.flags.slice();
@@ -703,18 +773,66 @@ void (function localChatMarkdown() {
         appendix.push('','### 序号 '+serial(i)+' 的另一个版本','',item.conflict);
       }
       if(flags.length)out.push('> '+unique(flags).join('、'),'');
-      out.push(item.text||'〔未读取到该区块的正文〕');
+      while(cursor<out.length)offset+=out[cursor++].length+1;
+      const body=item.text||'〔未读取到该区块的正文〕';
+      const mid=/^[a-zA-Z0-9_-]{1,150}$/.test(item.mid||'')?item.mid:'';
+      index.push([offset,body.length,item.role||'',mid]);
+      out.push(body);
     });
     if(appendix.length)out.push('','---','','## 差异附录','', '以下文本来自同一位置的不同扫描版本，无法自动判断的部分已保留。',...appendix);
-    return out.join('\n')+'\n';
+    const md=out.join('\n')+'\n';
+    const manifest={v:2,id,size:md.length,partial:!!r.partial,issues:findings.length,rows:index};
+    return md+'<!-- ThreadPick '+JSON.stringify(manifest).replace(/-/g,'\\u002d')+' -->\n';
   }
   function save(title,report) {
     if(!onTarget())return;
     const blob=new Blob([exportText(title,report)],{type:'text/markdown;charset=utf-8'});
+    const suffix=report.partial?'_未完成':report.findings.length?'_待核对':'';
+    downloadBlob(blob,safeFilename(title)+'_'+id.slice(0,8)+suffix+'.md');
+  }
+  function downloadBlob(blob,name){
+    if(!onTarget())return;
     const a=document.createElement('a'),u=URL.createObjectURL(blob);
-    a.href=u;
-    a.download=safeFilename(title)+'_'+id.slice(0,8)+(report.findings.length?'_待核对':'')+'.md';
+    a.href=u;a.download=name;
     document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(u),60000);
+  }
+  const maxCheckpoint=64*1024*1024;
+  function checkpoint(log,complete){
+    const {rows,notes}=log.ordered();
+    if(!rows.length || notes.some(n=>n!=='未确认页面底端') || (complete && notes.length))
+      throw Error('普通扫描尚未确认连续前缀。请稍后保存断点，停止后也能保存部分稿。');
+    return {format:'ThreadPick/2',url:canonical,complete,rows};
+  }
+  function readCheckpoint(data){
+    if(data?.format!=='ThreadPick/2'||data.url!==canonical)
+      throw Error('断点版本或会话地址不符，已拒绝合并。');
+    const {rows,complete}=data;
+    const invalid=()=>{throw Error('断点内容不完整，已拒绝合并。')};
+    if(typeof complete!=='boolean'||!Array.isArray(rows)||!rows.length||rows.length>100000)invalid();
+    const ids=new Set(),numbers=new Set();
+    const safe=rows.map((r,i)=>{
+      if(!r || typeof r.text!=='string'||typeof r.uid!=='string'||r.uid.length>300||
+         !['','user','assistant'].includes(r.role)||typeof r.explicit!=='boolean'||
+         (r.mid!=null && r.mid!=='' && r.mid!==r.uid)||typeof r.mode!=='string'||
+         (r.num!==null&&(!int(r.num)||r.num<0||r.num>99999999))||
+         !Number.isFinite(r.ratio)||r.ratio<0||r.ratio>1||!Number.isFinite(r.y)||
+         !Array.isArray(r.flags)||r.flags.some(f=>typeof f!=='string'||f.length>128||/[\r\n]/.test(f))||
+         (r.conflict!=null && typeof r.conflict!=='string')||
+         ids.has(r.uid)||numbers.has(r.num))invalid();
+      if(r.uid)ids.add(r.uid);
+      if(int(r.num))numbers.add(r.num);
+      const {uid,mid,num,role,mode,explicit,text,flags,y,ratio,conflict}=r;
+      return {uid,mid,num,role,mode,explicit,text,flags,y,ratio,conflict,serial:i};
+    });
+    return {rows:safe,complete};
+  }
+  function prefixMatches(seed,reverse){
+    return (!seed.complete||seed.rows.length===reverse.length) &&
+      seed.rows.every((r,i)=>{
+        const v=reverse[i];
+        return sameRecord(r,v) && (r.mid||'')===(v.mid||'') && r.explicit===v.explicit &&
+          (r.conflict||'')===(v.conflict||'') && JSON.stringify(r.flags)===JSON.stringify(v.flags);
+      });
   }
   function createPanel() {
     const host=document.createElement('div');host.id=panelId;
@@ -737,24 +855,44 @@ void (function localChatMarkdown() {
     const bar=make(box,'div','',flex);
     const button=(s,primary)=>make(bar,'button',s,'border:1px solid #a3beb9;border-radius:9px;padding:7px 10px;cursor:pointer;font-weight:600;background:'+(primary?'#046b5b;color:white':'white;color:#184842'));
     const stop=button('停止'),again=button('重试'),manual=button('按选区定位'),download=button('再次保存',true);
-    again.hidden=manual.hidden=download.hidden=true;
+    const pause=button('暂停'),resume=button('从断点继续',true);
+    const checkpoint=button('保存断点'),restore=button('导入断点'),summary=button('保存诊断');
+    summary.hidden=true;
+    const file=make(box,'input','');file.type='file';file.accept='.json';file.hidden=true;
+    const message=make(box,'div','','color:#904719;font-size:12px;margin-top:6px');
+    message.setAttribute('role','status');
+    again.hidden=manual.hidden=download.hidden=resume.hidden=restore.hidden=true;
     manual.onmousedown=e=>e.preventDefault();
     const info=make(box,'details','','margin-top:10px;font-size:12px;color:#53706e');
     make(info,'summary','结构诊断 · 不含正文','cursor:pointer');
     const diagText=make(info,'div','','white-space:pre-wrap;user-select:text;margin:5px 0');
     document.body.appendChild(host);
-    return {host,close,state,details,tip,stop,again,manual,download,progress,diagText,caption};
+    return {host,close,state,details,tip,stop,again,manual,download,progress,diagText,caption,pause,resume,checkpoint,restore,file,message,summary};
   }
   function diagnostics(){
-    return 'v2.0  范围 '+diag.scopes+'  滚动高度 '+diag.height+'\n标记 '+diag.markers+'  语义容器 '+diag.articles+'  正文样式 '+diag.prose+'  操作区 '+diag.buttons+'\n单次最多识别 '+diag.blocks+' 个区块\n'+[...diag.strategy].join(' / ');
+    return 'ThreadPick 0.2  范围 '+diag.scopes+'  滚动高度 '+diag.height+'\n标记 '+diag.markers+'  语义容器 '+diag.articles+'  正文样式 '+diag.prose+'  操作区 '+diag.buttons+'\n单次最多识别 '+diag.blocks+' 个区块\n'+[...diag.strategy].join(' / ');
   }
   const ui=createPanel();
-  let running=false,cancel=false,closed=false;
-  const idleTip='运行期间请勿手动滚动、发消息或切换分支。结束后自动保存一个文件。';
+  let running=false,cancel=false,closed=false,paused=false;
+  const idleTip='请勿滚动或切换分支。断点含明文，仅手动保存。要导入断点，请先停止。';
   ui.close.onclick=()=>{closed=cancel=true;ui.host.remove();ui.download.onclick=null};
   const watch=setInterval(()=>{
     if(!ui.host.isConnected||!onTarget()){clearInterval(watch);ui.close.onclick()}
   },700);
+  ui.pause.onclick=()=>{
+    paused=!paused;ui.pause.textContent=paused?'继续':'暂停';
+    ui.tip.textContent=paused?'已暂停。可保存断点，或点「继续」原地恢复。':idleTip;
+  };
+  ui.restore.onclick=()=>ui.file.click();
+  ui.file.onchange=async()=>{
+    const file=ui.file.files[0];ui.file.value='';
+    if(!file||running||closed||!onTarget())return;
+    try{
+      if(file.size>maxCheckpoint)throw Error('断点文件超过 64 MiB。');
+      const seed=readCheckpoint(JSON.parse(await file.text()));
+      if(!running&&!closed&&onTarget())run(null,seed);
+    }catch(e){ui.message.textContent=e instanceof SyntaxError?'断点文件无法解析。':e.message}
+  };
   ui.stop.onclick=()=>{cancel=true;ui.state.textContent='正在停止…'};
   ui.again.onclick=()=>{if(!running && onTarget())run()};
   ui.manual.onclick=()=>{
@@ -766,21 +904,42 @@ void (function localChatMarkdown() {
     }
     if(!running && onTarget())run(el);
   };
-  async function run(manual) {
-    cancel=false;running=true;
+  async function run(manual,seed=null) {
+    cancel=false;paused=false;running=true;
+    ui.pause.textContent='暂停';ui.pause.hidden=ui.checkpoint.hidden=false;
+    ui.resume.hidden=ui.restore.hidden=true;ui.message.textContent='';
+    ui.summary.hidden=true;ui.summary.onclick=null;
+    ui.resume.onclick=null;ui.download.textContent='再次保存';
     ui.state.style.color='#066c5b';ui.stop.hidden=false;ui.again.hidden=ui.manual.hidden=ui.download.hidden=true;
     ui.download.onclick=null;ui.tip.textContent=idleTip;ui.details.textContent='';
     ui.state.textContent='正在定位当前会话…';ui.progress.style.width='1%';
-    const normal=createLog(),slow=createLog();
+    let normal=createLog(seed),recovery='';
+    const slow=createLog();
+    ui.checkpoint.onclick=()=>{
+      try{
+        const data=checkpoint(normal,phase>=2||!!seed?.complete);
+        const blob=new Blob([JSON.stringify(data)],{type:'application/json'});
+        if(blob.size>maxCheckpoint)throw Error('断点超过 64 MiB，请使用部分稿。');
+        downloadBlob(blob,safeFilename(title)+'_'+id.slice(0,8)+'.threadpick.json');
+        ui.message.textContent='已请求保存普通扫描的 '+data.rows.length+' 条记录。断点含正文，请勿分享。';
+      }catch(e){ui.message.textContent=e.message}
+    };
     let region,sc,startY,nearEnd,observer,stale=true,cached=[],phase=0,title=getTitle();
     function guard() {
       if(!onTarget()||closed||!ui.host.isConnected)throw Error('会话已切换');
       if(cancel)throw Error('已停止扫描，未触发下载');
       if(sc && !sc.isConnected)throw Error('会话区域重新加载，请重新运行');
     }
+    let pausedMs=0;
+    const scanTime=()=>performance.now()-pausedMs;
     async function delay(ms) {
       guard();await wait(ms);guard();
-      while(document.hidden){ui.tip.textContent='页面位于后台。返回本标签页后继续。';await wait(600);guard()}
+      const hold=performance.now();
+      while(paused||document.hidden){
+        if(document.hidden)ui.tip.textContent='页面位于后台。返回本标签页后继续。';
+        await wait(350);guard();
+      }
+      pausedMs+=performance.now()-hold;
       ui.tip.textContent=idleTip;
     }
     const maximum=()=>Math.max(0,sc.scrollHeight-sc.clientHeight);
@@ -803,7 +962,7 @@ void (function localChatMarkdown() {
     }
     const collect=(log,full=false,force=false)=>log.add(view(force),frame(),full);
     async function edge(log,top,isSlow) {
-      let same=performance.now(),prev='',list=[],start=same;
+      let same=scanTime(),prev='',list=[],start=same;
       const point=top?0:1;
       for(let attempt=0;attempt<260;attempt++) {
         const before=maximum();
@@ -814,19 +973,19 @@ void (function localChatMarkdown() {
         const sig=[Math.round(maximum()),list.length,sample?.uid,sample?.text.length,sample?.num].join('|');
         status((isSlow?'2 / 4  反向慢扫':'1 / 4  普通扫描')+' · '+(top?'核对顶部':'核对末尾'),
           isSlow ? .35+.50*(1-point) : .04+.30*point);
-        if(sig!==prev || Math.abs(delta)>4 || !list.length){same=performance.now();prev=sig}
-        else if(performance.now()-same>(isSlow?2600:1500)){
+        if(sig!==prev || Math.abs(delta)>4 || !list.length){same=scanTime();prev=sig}
+        else if(scanTime()-same>(isSlow?2600:1500)){
           list=collect(log,false,true);
           log.boundary(top,list);return;
         }
-        if(!list.length && performance.now()-start>5200 || performance.now()-start>105000)break;
+        if(!list.length && scanTime()-start>5200 || scanTime()-start>105000)break;
       }
       log.warnings.add((top?'顶部':'底部')+'稳定性检查超时');
     }
-    async function sweep(log,back) {
-      await edge(log,!back,back);
+    async function sweep(log,back,continuing=false) {
+      if(!continuing)await edge(log,!back,back);
       let frozen=0,empty=0;
-      const start=performance.now();
+      const start=scanTime();
       for(let i=0;i<28000;i++) {
         guard();
         const max=maximum(), y=sc.scrollTop, fraction=max?Math.max(0,Math.min(1,y/max)):1;
@@ -844,7 +1003,7 @@ void (function localChatMarkdown() {
           await delay(back?560:250);list=collect(log,false,true);
           if(!list.length && ++empty>10){log.warnings.add('多屏没有识别到正文');empty=0}
         }else empty=0;
-        if(performance.now()-start>2700000 || i===27999){log.warnings.add('本轮扫描超时');break}
+        if(scanTime()-start>2700000 || i===27999){log.warnings.add('本轮扫描超时');break}
       }
       await edge(log,back,back);
     }
@@ -859,7 +1018,23 @@ void (function localChatMarkdown() {
       }
       return chosen;
     }
+    // Positive allowlist only. Never include titles, URLs, messages, errors or DOM attributes.
+    function offerSummary(report){
+      const rows=report?.rows||[];
+      const counts=report?.counts||[normal.records.length,slow.records.length];
+      const summary={version:'0.2.0',state:!report?'interrupted':report.findings.length?'review':'scanned',
+        phase,forward:counts[0],reverse:counts[1],checkedPositions:report?.tries||0,
+        firstComparison:report?.initial||null,blocks:rows.length,
+        users:rows.filter(r=>r.role==='user').length,assistants:rows.filter(r=>r.role==='assistant').length,
+        messageIds:rows.filter(r=>r.mid).length,empty:rows.filter(r=>!r.text).length,
+        conflicts:rows.filter(r=>r.conflict).length,single:rows.filter(r=>r.only).length,
+        contiguous:!!report?.contiguous,warnings:report?.findings.length??null,
+        markers:diag.markers,prose:diag.prose,articles:diag.articles,buttons:diag.buttons};
+      ui.summary.hidden=false;
+      ui.summary.onclick=()=>downloadBlob(new Blob([JSON.stringify(summary,null,2)],{type:'application/json'}),'ThreadPick-scan.json');
+    }
     function finish(report) {
+      offerSummary(report);
       const {rows,findings}=report;
       const preview=(v,tail=false)=>{
         const s=compact(v?.text);
@@ -892,47 +1067,86 @@ void (function localChatMarkdown() {
         });
         observer.observe(region.zone,{childList:true,subtree:true,attributes:true,attributeFilter:['data-message-id','data-turn-id','data-index','hidden','aria-hidden']});
       }
-      collect(normal);
-      phase=1;await sweep(normal,false);
+      phase=1;
+      if(seed){
+        const anchor=seed.rows.at(-1);
+        status('重新定位断点 · 核对消息',.03);
+        move((seed.complete?1:anchor.ratio)*maximum());await delay(650);
+        const live=collect(createLog(),false,true);
+        if(!live.some(v=>sameRecord(anchor,v)) || !anchor.text){
+          seed=null;normal=createLog();
+          recovery='断点位置或消息已变化，已放弃旧记录并重新双扫。';
+        }else{
+          recovery='从普通扫描的 '+seed.rows.length+' 条断点记录恢复，并重新反向验证。';
+        }
+        ui.message.textContent=recovery;
+      }
+      if(seed&&!seed.complete)collect(normal,false,true);
+      if(!seed?.complete)await sweep(normal,false,!!seed);
       phase=2;await sweep(slow,true);
+      // A URL can survive edits and branch switches. Never silently union stale records.
+      if(seed && !prefixMatches(seed,slow.ordered().rows)){
+        phase=1;seed=null;normal=createLog();
+        recovery='断点与当前分支不一致，已抛弃旧记录并重新普通扫描。';
+        ui.message.textContent=recovery;await sweep(normal,false);
+      }
       phase=3;status('3 / 4  对齐消息并检查差异',.86);
       await delay(35);
       const a=normal.ordered(),b=slow.ordered(),initial=reconcile(a,b);
       const counts=[a.rows.length,b.rows.length];
-      const spots=positions(initial.targets);
+      const spots=positions(initial.targets),repairs=createLog();
+      const originalIds=new Set(b.rows.map(r=>r.uid));
       phase=4;
       for(let i=0;i<spots.length;i++){
         status('4 / 4  定点补扫 '+(i+1)+' / '+spots.length,.87+.12*(i+1)/spots.length,'两轮正文差异 '+initial.stat.different+' 个');
         const base=spots[i]*maximum();
         for(const shift of unique([-.32,0,.32].map(n=>Math.round(Math.max(0,Math.min(maximum(),base+sc.clientHeight*n)))))){
           move(shift);await delay(shift===Math.round(base)?550:280);
-          collect(slow,false,true);
+          const seen=collect(slow,false,true);
+          // Re-read as an independent witness. The slow log may already contain these rows.
+          if(seen.length)collect(repairs);
         }
       }
       status('4 / 4  合并正文并生成 Markdown',.99);
-      const report=spots.length?reconcile(a,slow.ordered()):initial;
+      const report=spots.length?reconcile(a,slow.ordered(),repairs.records.filter(r=>originalIds.has(r.uid))):initial;
       Object.assign(report,{counts,initial:{...initial.stat},tries:spots.length});
       guard();
       if(!report.rows.some(r=>r.text))throw Error('只找到空白占位区块，没有生成空文件。请选中一小段正文后再试。');
-      if(phase===4 && spots.length===55 && slow.warnings.has('疑点跨越超过 55 个位置，补扫覆盖受限'))report.findings.push('疑点位置过多，补扫覆盖受限。');
+      if(recovery)report.notes.push(recovery);
       if(sc.clientHeight<80)report.findings.push('滚动区域高度异常');
-      if(phase===4 && spots.length>0) {
+      if(spots.length>0) {
         const repaired=report.rows.length-initial.rows.length;
         if(repaired>0)report.notes.push('定点补扫额外找回 '+repaired+' 个区块。');
       }
       finish(report);save(title,report);
     }catch(e){
       if(closed || !onTarget())return;
+      offerSummary(null);
       ui.state.style.color='#974715';ui.state.textContent=cancel?'已停止':'导出未完成';
       ui.details.textContent=cut(String(e.message||'未能识别页面布局'),240);
       ui.tip.textContent='可在原会话选中正文后点「按选区定位」。结构诊断只显示数量，不显示聊天内容。';
       ui.manual.hidden=false;
+      if(normal.records.length||slow.records.length){
+        ui.download.hidden=false;ui.download.textContent='保存部分稿';
+        ui.download.onclick=()=>{
+          try{
+            const a=normal.ordered(),b=slow.ordered(),r=reconcile(a,b);
+            r.findings.unshift('扫描中断，仅保存已读取的片段。此文件不能用作完整导出。');
+            save(title,{...r,partial:true,counts:[a.rows.length,b.rows.length],initial:r.stat,tries:0});
+          }catch{ui.message.textContent='部分稿生成失败。请尝试保存断点。'}
+        };
+        ui.tip.textContent='可保存部分稿或普通扫描断点。关闭面板会清除内存中的进度。';
+        try{
+          const next=checkpoint(normal,phase>=2||!!seed?.complete);
+          ui.resume.hidden=false;ui.resume.onclick=()=>{if(!running&&onTarget())run(null,next)};
+        }catch{ui.checkpoint.hidden=true}
+      }else ui.checkpoint.hidden=true;
     }finally{
       observer?.disconnect();running=false;
       if(!closed && onTarget() && sc?.isConnected && startY!==undefined){
         try{sc.scrollTo({top:nearEnd?maximum():Math.min(startY,maximum()),behavior:'instant'})}catch{}
       }
-      ui.stop.hidden=true;ui.again.hidden=false;ui.diagText.textContent=diagnostics();
+      ui.stop.hidden=ui.pause.hidden=true;ui.again.hidden=ui.restore.hidden=false;ui.diagText.textContent=diagnostics();
       if(!onTarget())ui.close.onclick();
     }
   }

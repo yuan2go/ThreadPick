@@ -25,7 +25,7 @@ if system=="macOS":
         "CFBundleName":"ThreadPick", "CFBundleDisplayName":"ThreadPick",
         "CFBundleIdentifier":"io.github.yuan2go.threadpick",
         "CFBundleExecutable":"ThreadPick", "CFBundlePackageType":"APPL",
-        "CFBundleVersion":"1","CFBundleShortVersionString":"0.1.0"
+        "CFBundleVersion":"2","CFBundleShortVersionString":"0.2.0"
     }))
 shutil.copy2(program,binary)
 binary.chmod(0o755)

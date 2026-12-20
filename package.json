@@ -1,10 +1,13 @@
 {
   "name": "threadpick",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node --test tests/web.test.mjs",
+    "test": "node --test tests/web.test.mjs tests/scan.test.mjs",
     "smoke": "node tests/smoke.mjs"
+  },
+  "devDependencies": {
+    "jsdom": "26.1.0"
   }
 }

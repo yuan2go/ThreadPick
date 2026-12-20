@@ -15,3 +15,9 @@ Thumbs.db
 conversations*.json
 conversations*.jsonl
 chat.html
+
+*.threadpick.json
+*_待核对.md
+*_未完成.md
+ThreadPick-scan.json
+ThreadPick-report.json

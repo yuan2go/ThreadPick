@@ -96,3 +96,20 @@ fn long_path_is_not_recursive() {
     s["current_node"] = json!(parent);
     assert_eq!(load(&s).unwrap().preview()["assistants"], 5001);
 }
+
+#[test]
+fn reference_uses_message_identity_and_current_branch_only() {
+    let mut doc = sample();
+    doc["mapping"]["answer"]["message"]["id"] = json!("message-a");
+    let reference = load(&doc).unwrap().reference();
+    let rows = reference["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["mid"], "question");
+    assert_eq!(rows[1]["mid"], "message-a");
+    assert_eq!(rows[1]["role"], "assistant");
+    assert!(rows[1]["text"].as_str().unwrap().contains("10 cm"));
+    assert_eq!(reference["issues"], 0);
+    doc["mapping"]["question"]["children"] = json!(["alternate"]);
+    doc["mapping"]["question"]["message"]["id"] = json!("message-a");
+    assert_eq!(load(&doc).unwrap().reference()["issues"], 2);
+}

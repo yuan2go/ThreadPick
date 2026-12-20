@@ -78,3 +78,5 @@ progress{width:100%;height:9px}
 footer{color:#677875;font-size:13px;padding:24px 0 40px;flex-wrap:wrap}
 @media(max-width:830px){.grid{grid-template-columns:1fr}.panel{padding:22px}.intro{padding:27px 0 18px;flex-wrap:wrap}.top{height:67px}.brand span{display:none}.status{gap:10px}main,.top{max-width:590px}.art{height:155px}.grid{gap:15px}}
 @media(max-width:410px){.panel{padding:17px}.status{font-size:12px}.brand{font-size:18px}#exit{padding-left:8px}.check{font-size:13px}}
+
+#comparison {white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.7}

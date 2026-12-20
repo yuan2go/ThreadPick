@@ -95,7 +95,7 @@ fn handle(mut req: Request, authority: &str, nonce: &str) -> bool {
     let Some((id, cmd)) = route
         .strip_prefix("/api/v1/conversations/")
         .and_then(|r| r.split_once('/'))
-        .filter(|(i, c)| valid_id(i) && matches!(*c, "preview" | "markdown"))
+        .filter(|(i, c)| valid_id(i) && matches!(*c, "preview" | "markdown" | "reference"))
     else {
         return error(req, 404, "未找到接口。");
     };
@@ -130,7 +130,9 @@ fn handle(mut req: Request, authority: &str, nonce: &str) -> bool {
         Ok(c) => c,
         Err(e) => return error(req, 422, e),
     };
-    if cmd == "preview" {
+    if cmd == "reference" {
+        reply(req, 200, "application/json", chat.reference().to_string());
+    } else if cmd == "preview" {
         reply(req, 200, "application/json", chat.preview().to_string());
     } else {
         reply(

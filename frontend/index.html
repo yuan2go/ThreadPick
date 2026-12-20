@@ -68,9 +68,14 @@
         <div id="warnings"></div>
         <label class="check"><input type="checkbox" id="branches" checked>把其他分支作为附录</label>
         <div class="actions"><button class="primary" id="save">下载 Markdown</button><button id="raw">保存单会话 JSON</button></div>
+        <div id="verifyPanel">
+          <div class="actions"><button id="verify">核对网页 Markdown</button><button id="report" hidden>保存核对报告</button></div>
+          <input type="file" hidden accept=".md,.markdown" id="markdown">
+          <p class="minor" role="status" id="comparison"></p>
+        </div>
         <p class="minor">原始 JSON 含备份中的完整会话对象及相关元数据。请妥善保管。</p>
       </div>
     </section>
   </div>
-  <footer><span>ThreadPick　0.1.0</span><span>每次处理一条会话 · 附件仅保留引用</span></footer>
+  <footer><span>ThreadPick　0.2.0</span><span>每次处理一条会话 · 附件仅保留引用</span></footer>
 </main></body></html>

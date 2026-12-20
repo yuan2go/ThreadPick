@@ -9,6 +9,7 @@ type Issues = BTreeSet<&'static str>;
 #[derive(Debug)]
 struct Message {
     node: String,
+    message_id: String,
     role: &'static str,
     body: String,
     stamp: i64,
@@ -111,6 +112,11 @@ fn visible(key: &str, m: &Value, issues: &mut Issues) -> Option<Message> {
     };
     Some(Message {
         node: key.to_owned(),
+        message_id: m["id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .unwrap_or(key)
+            .to_owned(),
         role,
         body,
         stamp,
@@ -148,6 +154,7 @@ impl Conversation {
         }
         let mut parents = HashMap::new();
         let mut roots = 0;
+        let mut listed = HashSet::new();
         for (key, node) in nodes {
             let p = text(&node["parent"]);
             if key.is_empty() || !node.is_object() || node["id"].as_str().is_some_and(|x| x != key)
@@ -160,6 +167,11 @@ impl Conversation {
                 issues.insert("有消息找不到父节点。");
             }
             if let Some(children) = node["children"].as_array() {
+                for child in children {
+                    if !listed.insert((key.as_str(), text(child))) {
+                        issues.insert("子节点列表中存在重复记录。");
+                    }
+                }
                 if children.iter().any(|c| {
                     nodes
                         .get(text(c))
@@ -169,6 +181,14 @@ impl Conversation {
                 }
             }
             parents.insert(key.clone(), p.to_owned());
+        }
+        for (key, parent) in &parents {
+            if !parent.is_empty()
+                && nodes.get(parent).is_some_and(|n| n["children"].is_array())
+                && !listed.contains(&(parent.as_str(), key.as_str()))
+            {
+                issues.insert("父节点的子列表缺少对应消息，请核对消息树。");
+            }
         }
         if roots != 1 {
             issues.insert("消息树根节点数量异常，可能有分离的分支。");
@@ -215,6 +235,10 @@ impl Conversation {
             cursor = &parents[cursor];
         }
         main.reverse();
+        let mut ids = HashSet::new();
+        if main.iter().any(|m| !ids.insert(m.message_id.as_str())) {
+            issues.insert("当前路径存在重复的消息 ID，无法唯一核对。");
+        }
         for (key, node) in nodes {
             if active.contains(key.as_str()) {
                 continue;
@@ -252,6 +276,14 @@ impl Conversation {
             "other":self.other.len(),"skipped":self.skipped,"nodes":self.parents.len(),
             "warnings":self.issues,"first":excerpt(&self.main[0].body,false),
             "last":excerpt(&self.main.last().unwrap().body,true)})
+    }
+
+    /// Compare only the selected branch. Neither hidden nodes nor alternatives are references.
+    pub fn reference(&self) -> Value {
+        let rows:Vec<_>=self.main.iter().map(|m|json!({
+            "mid":m.message_id, "role":if m.role=="用户" {"user"} else {"assistant"}, "text":m.body
+        })).collect();
+        json!({"id":self.id,"rows":rows,"issues":self.issues.len()})
     }
 
     pub fn markdown(&self, branches: bool) -> String {
