@@ -1,0 +1,17 @@
+/target/
+/dist/
+/private/
+/exports/
+/node_modules/
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.log
+*.zip
+*.tar.gz
+.env
+.env.*
+conversations*.json
+conversations*.jsonl
+chat.html
