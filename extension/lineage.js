@@ -154,6 +154,14 @@ export function selectLayer(id, input, point) {
     .replace(/[\r\n<>]/g, ' ')
     .slice(0, 350);
   const edge = relation(source, dom?.markers || []);
+  if (
+    !edge.id &&
+    !edge.error &&
+    (dom?.markers?.length === 0 || !dom?.markers) &&
+    !branchTitle.test(title) &&
+    !source
+  )
+    warnings.push('没有更早的来源标记，无法确认是否到达最初会话。');
   if (edge.error) warnings.push(edge.error);
   else if (!edge.id && branchTitle.test(title)) warnings.push('该分支没有可验证的上游标记。');
   metrics.selected = rows.length;
@@ -275,7 +283,12 @@ export async function trace(leaf, load, progress = () => {}) {
       }
       rows = merged;
     }
-    if (!point) extra.push(...layer.extra);
+    // An unplaced fragment from a parent may belong to its later, unrelated path.
+    if (id === leaf) extra.push(...layer.extra);
+    else if (layer.extra.length) {
+      layer.metrics.unplacedExcluded = layer.extra.length;
+      warnings.push('第 ' + visited.size + ' 层未定位片段无法确认在分叉点以前，未并入。');
+    }
     if (layer.edge.error || (!layer.edge.id && branchTitle.test(layer.title))) stopped = true;
     point = layer.edge.point;
     id = layer.edge.id;

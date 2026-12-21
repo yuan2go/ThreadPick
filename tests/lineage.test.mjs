@@ -159,3 +159,27 @@ test('mapping recovers an omitted long middle and reports exact unobserved posit
   assert.equal(res.report.state, 'review');
   assert.equal((await exportTrace(res)).report.checkedMarkdownRows, 10000);
 });
+
+test('unplaced upstream variants never leak beyond the selected fork', async () => {
+  const data = {
+    leaf: {
+      dom: {
+        id: 'leaf',
+        rows: [row(3), row(4), row(5)],
+        markers: [{ id: 'parent' }],
+        extra: [{ text: 'leaf appendix' }],
+      },
+    },
+    parent: {
+      dom: {
+        id: 'parent',
+        rows: [row(1), row(2), row(3), row(4), row(7)],
+        extra: [{ text: 'unrelated variant' }],
+      },
+    },
+  };
+  const { md, html, report } = await exportTrace(await trace('leaf', async (id) => data[id]));
+  assert.equal(report.layers[1].unplacedExcluded, 1);
+  assert(!html.includes('unrelated variant'));
+  assert(md.includes('leaf appendix'));
+});

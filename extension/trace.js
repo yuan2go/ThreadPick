@@ -61,11 +61,12 @@ async function load(id) {
     for (let i = 0; i < 120; i++) {
       guard();
       const t = await chrome.tabs.get(tabId);
-      if (t.status === 'complete' && !t.pendingUrl && isTarget(t.url, id)) {
+      if (t.status === 'complete' && !t.pendingUrl && isTarget(t.url, id) && (id === leaf || i > 0)) {
         ready = true;
         break;
       }
       if (
+        i > 3 &&
         t.status === 'complete' &&
         t.url &&
         t.url !== 'about:blank' &&
@@ -89,7 +90,7 @@ async function load(id) {
         if (document.getElementById('local-chat-export-v2') || globalThis.threadPickTraceData) return -2;
         const job = (globalThis.threadPickTraceData = { here });
         // A closed controller must not leave raw data attached to a long-lived SPA.
-        setTimeout(
+        job.ttl = setTimeout(
           () => {
             if (globalThis.threadPickTraceData === job) {
               globalThis.threadPickTraceStop?.();
@@ -161,18 +162,22 @@ async function load(id) {
     if (!sizes) abort();
     async function read(key) {
       const parts = [];
-      for (let offset = 0; offset < sizes[key]; offset += 512 * 1024) {
+      for (let offset = 0; offset < sizes[key]; ) {
         guard();
         const { result } = await inject(
           target,
           (key, start) => {
             const job = globalThis.threadPickTraceData;
-            return job?.here === location.pathname ? job[key].slice(start, start + 512 * 1024) : null;
+            if (job?.here !== location.pathname) return null;
+            const chunk = job[key].slice(start, start + 512 * 1024);
+            // Never send an unpaired UTF-16 surrogate over the extension boundary.
+            return /[\uD800-\uDBFF]$/.test(chunk) ? chunk.slice(0, -1) : chunk;
           },
           key,
           offset,
         );
-        if (typeof result !== 'string') abort();
+        if (typeof result !== 'string' || !result.length) abort();
+        offset += result.length;
         parts.push(result);
       }
       return parts.length ? JSON.parse(parts.join('')) : null;
@@ -186,6 +191,12 @@ async function load(id) {
     if (active)
       await inject(active, () => {
         globalThis.threadPickTraceStop?.();
+        const job = globalThis.threadPickTraceData;
+        if (job) {
+          clearTimeout(job.ttl);
+          delete job.raw;
+          delete job.dom;
+        }
         delete globalThis.threadPickTraceData;
         delete globalThis.threadPickCapture;
         delete globalThis.threadPickTraceStop;

@@ -1,5 +1,6 @@
 // The test copy is restricted to a synthetic loopback server. Never use a login or a user profile.
 import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
 import { chromium } from 'playwright-core';
 import { cpSync, mkdtempSync, rmSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -10,7 +11,7 @@ export async function traceBrowser(source, launch) {
   const temp = mkdtempSync(join(tmpdir(), 'threadpick-lineage-'));
   const path = join(temp, 'extension'),
     site = 'http://127.0.0.1:18736';
-  let ctx;
+  let ctx, server;
   try {
     cpSync(source, path, { recursive: true });
     const read = (file) => readFileSync(join(path, file), 'utf8');
@@ -23,6 +24,10 @@ export async function traceBrowser(source, launch) {
       'trace.js',
       read('trace.js')
         .replaceAll('https://chatgpt.com', site)
+        .replace(
+          'async function load(id) {',
+          'async function load(id) {try{return await readPage(id)}catch(e){console.error(id,e.message);throw e}} async function readPage(id){',
+        )
         .replace("site+'/*'", "'http://127.0.0.1/*'")
         .replace("site + '/*'", "'http://127.0.0.1/*'"),
     );
@@ -45,10 +50,14 @@ export async function traceBrowser(source, launch) {
       bodies = { leaf: [5, 6, 7, 8], middle: [3, 4, 5, 6, 11], root: [1, 2, 3, 4, 9] };
     const name = (i) => (i % 2 ? 'user' : 'assistant'),
       text = (i) => (i % 2 ? 'repeat' : 'answer ' + i);
-    await ctx.route(site + '/**', async (route) => {
-      const path = new URL(route.request().url()).pathname;
+    // New tabs can issue their first navigation before Playwright attaches.
+    // Use an actual loopback listener for both document and data reads.
+    const requests = [];
+    server = createServer((req, res) => {
+      const path = new URL(req.url, site).pathname;
+      requests.push(path);
       const id = path.split('/').at(-1);
-      if (!Object.hasOwn(bodies, id)) return route.abort();
+      if (!Object.hasOwn(bodies, id)) return res.writeHead(404).end();
       if (path.startsWith('/backend-api/conversation/')) {
         calls.push(id);
         const mapping = { root: { parent: null, message: null } };
@@ -60,16 +69,17 @@ export async function traceBrowser(source, launch) {
           };
           parent = 'm' + i;
         }
-        return route.fulfill({
-          json: {
+        res.setHeader('Content-Type', 'application/json');
+        return res.end(
+          JSON.stringify({
             id,
             mapping,
             current_node: parent,
             ...(id === 'middle'
               ? { parent_conversation_id: 'root', branch_point_message_id: 'm4' }
               : {}),
-          },
-        });
+          }),
+        );
       }
       const banner = id === 'leaf' ? '<div>接续自 <a href="/c/middle">Middle</a></div>' : '';
       const rows = bodies[id]
@@ -88,15 +98,17 @@ export async function traceBrowser(source, launch) {
             '</div></article>',
         )
         .join('');
-      return route.fulfill({
-        contentType: 'text/html;charset=utf-8',
-        body:
-          '<!doctype html><title>Test</title><main style="height:550px;overflow:auto">' +
+      res.setHeader('Content-Type', 'text/html;charset=utf-8');
+      res.end(
+        '<!doctype html><title>Test</title><main style="height:550px;overflow:auto">' +
           rows +
           banner +
           '<nav>接续自 <a href="/c/other">ignored</a></nav></main>',
-      });
+      );
     });
+    await new Promise((resolve, reject) =>
+      server.once('error', reject).listen(18736, '127.0.0.1', resolve),
+    );
     const sourcePage = await ctx.newPage();
     await sourcePage.goto(site + '/c/leaf');
     const tab = await worker.evaluate(
@@ -105,6 +117,7 @@ export async function traceBrowser(source, launch) {
     );
     assert(Number.isInteger(tab));
     const controller = await ctx.newPage();
+    controller.on('console', (msg) => console.log('Trace fixture', msg.text()));
     controller.on('pageerror', (e) => console.error(e.message));
     const dl = controller.waitForEvent('download', { timeout: 105000 });
     await controller.goto(origin + '/trace.html#' + tab + '/leaf');
@@ -112,15 +125,17 @@ export async function traceBrowser(source, launch) {
     try {
       download = await dl;
     } catch (e) {
-      console.error(await controller.locator('body').innerText());
+      console.error(requests, await controller.locator('body').innerText());
       throw e;
     }
-    assert.deepEqual(calls, ['leaf', 'middle', 'root']);
+
     const html = readFileSync(await download.path(), 'utf8');
     const { markdown, report } = JSON.parse(
       html.split('id="payload" type="application/json">')[1].split('</script>')[0],
     );
     const result = readExport(markdown, 'leaf');
+    console.log('Loopback lineage', requests, report.layers, report.warnings);
+    assert.deepEqual(calls, ['leaf', 'middle', 'root']);
     assert.equal(report.layers.length, 3);
     assert.equal(report.checkedMarkdownRows, 8);
     assert.deepEqual(
@@ -134,6 +149,7 @@ export async function traceBrowser(source, launch) {
     );
   } finally {
     await ctx?.close();
+    server?.close();
     rmSync(temp, { force: true, recursive: true });
   }
 }

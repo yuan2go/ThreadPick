@@ -998,9 +998,9 @@ void (function localChatMarkdown() {
     traceButton.onclick=async()=>{
       if(!onTarget()||inAudit)return;
       try{
-        await chrome.runtime.sendMessage({type:'threadpick-trace'});
         ui.close.onclick();
-      }catch{tip.textContent='请按 Alt + Shift + L 启动追溯。'}
+        if(!await chrome.runtime.sendMessage({type:'threadpick-trace'}))throw Error();
+      }catch{alert('请按 Alt + Shift + L 启动追溯。')}
     };
     const batch=button('多分支核对');
     batch.hidden=backup.hidden=!audit;
