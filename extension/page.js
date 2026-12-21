@@ -14,7 +14,7 @@
   function inline(s, depth = 0) {
     if (depth > 3 || s.length > 30000) return text(s);
     const tokens =
-      /(\x60+)([^\n]*?)\1|\[([^\]\n]{1,1000})\]\((https?:\/\/[^\s)]+)\)|\*\*([^\n]+?)\*\*|~~([^\n]+?)~~|\*([^*\n]+)\*|<(sub|sup)>([^<\n]+)<\/\8>|<br\s*\/?>|\$([^\n$]+)\$/gi;
+      /(\x60+)([^\n]*?)\1|\[([^\]\n]{1,1000})\]\((https?:\/\/[^\s)]+)\)|\*\*([^\n]+?)\*\*|~~([^\n]+?)~~|\*([^*\n]+)\*|<(sub|sup)>([^<\n]+)<\/\8>|<br\s*\/?>|\$([^\n$]+)\$|\\\((.+?)\\\)/gi;
     let out = '',
       p = 0;
     for (const m of s.matchAll(tokens)) {
@@ -32,7 +32,7 @@
       else if (m[6]) out += '<del>' + nested(m[6]) + '</del>';
       else if (m[7]) out += '<em>' + nested(m[7]) + '</em>';
       else if (m[8]) out += '<' + m[8] + '>' + text(m[9]) + '</' + m[8] + '>';
-      else if (m[10]) out += '<i class="math">' + text(m[10]) + '</i>';
+      else if (m[10] || m[11]) out += '<i class="math">' + text(m[10] || m[11]) + '</i>';
       else out += '<br>';
       p = m.index + m[0].length;
     }
@@ -52,7 +52,7 @@
     const table = (j) =>
       /^\s*\|/.test(lines[j]) && /^\s*\|(?:\s*:?-+:?\s*\|)+\s*$/.test(lines[j + 1] || '');
     const special = (j) =>
-      /^(?:\x60{3,}|~{3,}|#{1,6}\s|>\s?|---$|\s*[-*+]\s|\s*\d+\.\s|\$\$)/.test(lines[j]) || table(j);
+      /^(?:\x60{3,}|~{3,}|#{1,6}\s|>\s?|---$|\s*[-*+]\s|\s*\d+\.\s|\$\$|\\\[)/.test(lines[j]) || table(j);
     while (i < lines.length) {
       const line = lines[i++];
       if (!line.trim()) continue;
@@ -106,13 +106,14 @@
           out.push('<li>' + inline(m[1]) + '</li>');
         }
         out.push('</' + tag + '>');
-      } else if (line.startsWith('$$')) {
+      } else if (line.startsWith('$$') || line.startsWith('\\[')) {
+        const end=line.startsWith('$$')?'$$':'\\]';
         const formula = [line];
-        while (!formula.at(-1).trim().endsWith('$$') || (formula.length === 1 && line.trim() === '$$')) {
+        while (!formula.at(-1).trim().endsWith(end) || (formula.length === 1 && line.trim().length === 2)) {
           if (i >= lines.length || !lines[i].trim()) break;
           formula.push(lines[i++]);
         }
-        out.push('<pre class="math">' + text(formula.join('\n').replace(/^\$\$|\$\$$/g, '')) + '</pre>');
+        out.push('<pre class="math">' + text(formula.join('\n').replace(/^\$\$|\$\$$|^\\\[|\\\]$/g, '')) + '</pre>');
       } else {
         const block = [line];
         while (i < lines.length && lines[i].trim() && !special(i)) block.push(lines[i++]);

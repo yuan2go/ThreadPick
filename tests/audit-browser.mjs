@@ -21,7 +21,7 @@ export async function auditBrowser(source, launch) {
     manifest.content_scripts = [
       {
         matches: ['http://127.0.0.1/c/*'],
-        js: ['page.js','audit.js', 'interrupt.js', 'start-audit.js', 'scan.js'],
+        js: ['page.js', 'audit.js', 'interrupt.js', 'start-audit.js', 'scan.js'],
       },
     ];
     write('manifest.json', JSON.stringify(manifest));
@@ -75,7 +75,13 @@ export async function auditBrowser(source, launch) {
         (i % 2 ? 'markdown' : 'whitespace-pre-wrap') +
         '">synthetic line ' +
         i +
-        '</div></article>',
+        '</div>' +
+        (i === 3
+          ? '<div class="katex-display"><span data-latex="x^2"></span></div>'
+          : i === 21
+            ? '<span data-tex="a_i"></span>'
+            : '') +
+        '</article>',
     );
     await page.route('**/*', (route) =>
       route.request().url() === url
@@ -104,8 +110,32 @@ export async function auditBrowser(source, launch) {
     assert.equal(report.checkpoint.status, 'verified');
     assert.deepEqual(
       readExport(md, 'synthetic').rows.map((r) => r.text),
-      rows.map((_, i) => 'synthetic line ' + i),
+      rows.map(
+        (_, i) => 'synthetic line ' + i + (i === 3 ? '\n\n$$\nx^2\n$$' : i === 21 ? '\n\n$a_i$' : ''),
+      ),
     );
+    assert.equal(report.coverage.formulas.display, 1);
+    assert.equal(report.coverage.formulas.inline, 1);
+    const options = await ctx.newPage();
+    await options.goto('chrome-extension://' + new URL(ready.url()).host + '/inspect.html#branches');
+    await options.fill('#focus', '8,9');
+    await options.setInputFiles('#branch-files', {
+      name: 'from-scan.zip',
+      mimeType: 'application/zip',
+      buffer: readFileSync(await download.path()),
+    });
+    await options.locator('#branch-save').waitFor({ timeout: 12000 });
+    const status = await options.locator('#branch-result').innerText();
+    assert(
+      status.includes('8、9') &&
+        status.includes('恢复 通过') &&
+        status.includes('行内公式 1') &&
+        status.includes('独立公式 1'),
+      status,
+    );
+    const [batch] = await Promise.all([options.waitForEvent('download'), options.click('#branch-save')]);
+    assert(readFileSync(await batch.path()).includes('branch-1/ThreadPick.md'));
+    console.log('PASS MV3 branch import: exported ZIP, focus, formulas and download');
     console.log(
       'PASS MV3 audit: 24 rows, IndexedDB commit, forced reload, resume, verified output, cleanup',
     );

@@ -1,10 +1,10 @@
 {
   "name": "threadpick",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node --test tests/web.test.mjs tests/scan.test.mjs tests/handoff.test.mjs",
+    "test": "node --test tests/web.test.mjs tests/scan.test.mjs tests/handoff.test.mjs tests/branches.test.mjs",
     "smoke": "node tests/smoke.mjs",
     "ui": "node tests/ui.mjs"
   },

@@ -50,13 +50,17 @@ chrome.commands?.onCommand.addListener((command, tab) => {
 // A local extension page owns the file input. Never send backup data to a website.
 chrome.runtime?.onMessage?.addListener((message, sender) => {
   if (
-    message?.type !== 'threadpick-recover' ||
+    !['threadpick-recover', 'threadpick-branches'].includes(message?.type) ||
     sender.id !== chrome.runtime.id ||
     sender.frameId !== 0 ||
     !sender.tab ||
     !allowed(sender.url)
   )
     return;
+  if (message.type === 'threadpick-branches') {
+    chrome.tabs.create({ url: chrome.runtime.getURL('inspect.html#branches') });
+    return;
+  }
   const id = new URL(sender.url).pathname.split('/').filter(Boolean).at(-1);
   chrome.tabs.create({ url: chrome.runtime.getURL('inspect.html#recover=' + id) });
 });

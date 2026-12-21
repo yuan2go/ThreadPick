@@ -12,6 +12,7 @@ function downloads(): Plugin {
     'audit.js',
     'page.js',
     'archive-worker.js',
+    'branches.js',
     'recovery.js',
     'checkpoints.js',
     'start-audit.js',

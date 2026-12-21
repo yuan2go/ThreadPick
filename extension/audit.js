@@ -291,22 +291,124 @@
     }
     return index.rows.length;
   }
+  // These are textual clues, never evidence that an entire reply is present.
+  function coverage(rows, focus = []) {
+    const hits = new Map(),
+      mentions = new Set(),
+      prompts = [],
+      degraded = [],
+      warnings = [];
+    let inline = 0,
+      display = 0;
+    const equation = /^(?:\${1,2}|\\[\[(]|\\(?:begin|frac|sum|sqrt)\b|.{1,90}[=≈≡≤≥∑])/;
+    for (const [i, row] of rows.entries()) {
+      let fence = '',
+        math = '';
+      const lines = [];
+      for (const raw of (row.text || '').split('\n')) {
+        const line = raw.trim();
+        if (!line) continue;
+        if (fence) {
+          if (line.startsWith(fence) && !line.slice(fence.length).replaceAll(fence[0], '').trim())
+            fence = '';
+          continue;
+        }
+        const start = line.match(/^(\x60{3,}|~{3,})/);
+        if (start) {
+          fence = start[1];
+          lines.push('code');
+          continue;
+        }
+        if (math) {
+          if (line.endsWith(math)) math = '';
+          continue;
+        }
+        lines.push(line);
+        if (line.startsWith('$$') || line.startsWith('\\[')) {
+          const end = line.startsWith('$$') ? '$$' : '\\]';
+          if (line.length === 2 || !line.endsWith(end)) math = end;
+          display++;
+          continue;
+        }
+        const readable = line.replace(/\x60[^\x60]*\x60/g, '');
+        inline += (readable.match(/(?<![\\$])\$(?!\$)[^$\n]+\$(?!\$)|\\\(.+?\\\)/g) || []).length;
+        if (row.role === 'user') continue;
+        for (const m of readable.matchAll(/第\s*(\d{1,5})\s*轮|\bR(\d{1,5})(?!\d)/gi))
+          mentions.add(Number(m[1] || m[2]));
+        const m = readable.match(
+          /^(?:#{1,6}\s+)?(?:\*\*)?(?:第\s*(\d{1,5})\s*轮|R(\d{1,5})(?!\d))\s*(?:研究|实验|验证)?\s*(?:已经|已)?完成(?=$|[，。！：:,.!\s*])/i,
+        );
+        if (m && row.role === 'assistant') {
+          const n = Number(m[1] || m[2]);
+          if (!hits.has(n)) hits.set(n, new Set());
+          hits.get(n).add(i + 1);
+        }
+      }
+      if (
+        math ||
+        row.flags?.some((f) => f.includes('公式')) ||
+        row.text?.includes('〔公式缺少 TeX 原文〕')
+      )
+        degraded.push(i + 1);
+      if (
+        row.role !== 'user' &&
+        lines.some((line, j) => {
+          if (!/(?:目标函数|定义为|表示为|公式(?:为|如下)?|计算式为)[：:](?:\*\*)?$/.test(line))
+            return false;
+          const next =
+            lines[j + 1] ??
+            (rows[i + 1]?.role === 'assistant' && !row.mid ? rows[i + 1].text.trim() : '');
+          return !equation.test(next);
+        })
+      )
+        prompts.push(i + 1);
+    }
+    const completed = [...hits.keys()].sort((a, b) => a - b),
+      gaps = [],
+      wide = [];
+    for (let i = 1; i < completed.length; i++) {
+      const a = completed[i - 1],
+        b = completed[i];
+      if (b - a > 101) wide.push([a, b]);
+      else for (let n = a + 1; n < b; n++) gaps.push(n);
+    }
+    const brief = (xs) => xs.slice(0, 20).join('、') + (xs.length > 20 ? ' 等' : '');
+    const missing = focus.filter((n) => !hits.has(n));
+    if (gaps.length) warnings.push('未识别到连续的完成段，待核对轮次 ' + brief(gaps) + '。');
+    if (wide.length) warnings.push('完成段编号跨度过大，请复核。');
+    if (missing.length) warnings.push('指定轮次未找到完成段 ' + brief(missing) + '。');
+    if (prompts.length) warnings.push('公式引导语后未识别到算式，区块 ' + brief(prompts) + '。');
+    if (degraded.length) warnings.push('公式原文缺失或定界符不完整，区块 ' + brief(degraded) + '。');
+    return {
+      completed,
+      positions: completed.map((n) => ({ round: n, rows: [...hits.get(n)] })),
+      gaps,
+      wide,
+      missing,
+      mentionedOnly: [...new Set([...gaps, ...focus])].filter((n) => !hits.has(n) && mentions.has(n)),
+      formulas: { inline, display, prompts, degraded },
+      warnings,
+    };
+  }
   // Write UTF-8 entries as a single ZIP (stored). This avoids a second download prompt.
   const crcTable = Uint32Array.from({ length: 256 }, (_, i) => {
     for (let j = 0; j < 8; j++) i = (i >>> 1) ^ (i & 1 ? 0xedb88320 : 0);
     return i >>> 0;
   });
   function archive(md, report, html) {
+    return pack([
+      ['ThreadPick.html', html],
+      ['ThreadPick.md', md],
+      ['ThreadPick-audit.json', JSON.stringify(report, null, 2)],
+    ]);
+  }
+  function pack(files) {
     const enc = new TextEncoder(),
       local = [],
       central = [];
     let offset = 0,
       dirSize = 0;
-    for (const [file, text] of [
-      ['ThreadPick.html', html],
-      ['ThreadPick.md', md],
-      ['ThreadPick-audit.json', JSON.stringify(report, null, 2)],
-    ]) {
+    for (const [file, text] of files) {
       const name = enc.encode(file),
         bytes = enc.encode(text);
       let crc = 0xffffffff;
@@ -332,8 +434,8 @@
     }
     const end = new DataView(new ArrayBuffer(22));
     end.setUint32(0, 0x06054b50, true);
-    end.setUint16(8, central.length/2, true);
-    end.setUint16(10, central.length/2, true);
+    end.setUint16(8, central.length / 2, true);
+    end.setUint16(10, central.length / 2, true);
     end.setUint32(12, dirSize, true);
     end.setUint32(16, offset, true);
     return new Blob([...local, ...central, end], { type: 'application/zip' });
@@ -347,6 +449,8 @@
     diff,
     repair,
     checkOutput,
+    coverage,
+    pack,
     archive,
   };
 })();

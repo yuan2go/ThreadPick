@@ -22,6 +22,15 @@
         临时断点含明文。完成后自动删除，写入后中断可在原会话继续或清除。两次一致仍可能共同漏读。
       </p>
       <a href="https://chatgpt.com/" target="_blank" rel="noreferrer">打开 ChatGPT ↗</a>
+      <section id="branches">
+        <h2>多分支核对</h2>
+        <p>在每个需要的会话按 Alt + Shift + U，再一次选入所有验收 ZIP 或带索引的 Markdown。原对话、各层分支和同级分支分别保留，不按标题合并。</p>
+        <label>重点轮次（可选）<input id="focus" placeholder="用逗号分隔" maxlength="600" /></label>
+        <label>选择分支文件<input id="branch-files" type="file" accept=".md,.markdown,.zip" multiple /></label>
+        <p>仅在本机处理。按接续标记推断来源，轮次和公式仅供定位。下载后完整解压，打开 index.html。归档含会话 ID 和明文。</p>
+        <output id="branch-result" aria-live="polite"></output>
+        <button id="branch-save" hidden>下载多分支归档</button>
+      </section>
       <section id="recover">
         <h2>从官方备份恢复</h2>
         <p>网页缺少早期记录或出现重复段落时，选择自己的官方 ZIP 或同一批次的对话 JSON 分卷。仅在本机处理，按 ID 读取备份当时的当前分支。请核对首尾和备份日期。</p>

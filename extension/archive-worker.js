@@ -172,3 +172,34 @@ self.onmessage=async({data:{files,id}})=>{
     self.postMessage({error:e instanceof TypeError?'无法读取压缩包或编码。请先解压并选择 JSON。':e.message});
   }
 };
+
+// The branch worker reads only the indexed transcript and companion report.
+// Ignore embedded HTML, paths from the archive and unrelated members.
+self.readThreadPickFile = async function (file, remaining) {
+  const read = async (entry,limit) => {
+    insist(entry.size<=limit,'所选分支文件过大，请分批核对。');
+    const decoder=new TextDecoder('utf-8',{fatal:true});
+    let text='';
+    for await(const bytes of readChunks(entry))text+=decoder.decode(bytes,{stream:true});
+    return text+decoder.decode();
+  };
+  if(/\.(?:md|markdown)$/i.test(file.name)){
+    return {md:await read({size:file.size,open:()=>file.stream()},remaining),size:file.size};
+  }
+  insist(/\.zip$/i.test(file.name),'请选择拾谈验收 ZIP 或原始 Markdown。');
+  const entries=await zipList(file);
+  const one=name=>{
+    const matches=entries.filter(e=>e.name===name);
+    insist(matches.length===1,'验收 ZIP 需要唯一的 '+name+'。');
+    return matches[0];
+  };
+  const entry=one('ThreadPick.md');
+  const md=await read(entry,remaining);
+  const raw=await read(one('ThreadPick-audit.json'),8*MiB);
+  const report=JSON.parse(raw);
+  const hash=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(md));
+  const hex=Array.from(new Uint8Array(hash),n=>n.toString(16).padStart(2,'0')).join('');
+  insist(['ThreadPickAuditReport/1','ThreadPickBackupReport/1'].includes(report?.format)
+    && report.markdownSha256===hex,'验收报告与 Markdown 不配套，已停止。');
+  return {md,raw,size:entry.size+raw.length,report};
+};

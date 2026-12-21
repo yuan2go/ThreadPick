@@ -197,6 +197,9 @@ archive.onchange = () => {
       if (data.error) throw Error(data.error);
       const { md, report, rows } = recover(JSON.parse(data.result.selected.raw), id, data.result.gap);
       const api = globalThis.threadPickAudit;
+      report.coverage = api.coverage(rows);
+      report.warnings.push(...report.coverage.warnings);
+      if (report.warnings.length) report.state = 'review';
       report.checkedMarkdownRows = api.checkOutput(md, id, rows);
       const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(md));
       if (token !== serial) return;
@@ -242,3 +245,47 @@ archive.onchange = () => {
   };
   scan.postMessage({ files, id });
 };
+
+const branchFiles = document.querySelector('#branch-files');
+const focusInput = document.querySelector('#focus');
+const branchResult = document.querySelector('#branch-result');
+const branchSave = document.querySelector('#branch-save');
+let batch, timer;
+function inspectBranches() {
+  clearTimeout(timer);
+  batch?.terminate();
+  batch = null;
+  branchSave.hidden = true;
+  branchSave.onclick = null;
+  branchResult.textContent = '';
+  const files = Array.from(branchFiles.files);
+  if (!files.length) return;
+  branchResult.textContent = '正在本机核对 ' + files.length + ' 份文件…';
+  timer = setTimeout(() => {
+    const task = (batch = new Worker('branches.js', { type: 'module' }));
+    task.onerror = () => {
+      if (batch !== task) return;
+      task.terminate();
+      branchResult.textContent = '读取失败，请确认扩展版本和文件大小。';
+    };
+    task.onmessage = ({ data }) => {
+      if (batch !== task) return;
+      task.terminate();
+      if (data.error) {
+        branchResult.textContent = data.error;
+        return;
+      }
+      branchResult.textContent = data.summary;
+      branchSave.hidden = false;
+      branchSave.onclick = () => {
+        const a = document.createElement('a');
+        a.download = 'ThreadPick-branches.zip';
+        a.href = URL.createObjectURL(data.blob);
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+      };
+    };
+    task.postMessage({ files, focus: focusInput.value });
+  }, 350);
+}
+branchFiles.onchange = focusInput.oninput = inspectBranches;
