@@ -5,8 +5,26 @@ import { chromium } from 'playwright-core';
 import { cpSync, mkdtempSync, rmSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { crc32 } from 'node:zlib';
 import { readExport } from '../extension/reader.js';
 
+function entries(bytes) {
+  let pos = 0;
+  const files = new Map();
+  while (bytes.readUInt32LE(pos) === 0x04034b50) {
+    const size = bytes.readUInt32LE(pos + 18),
+      nameLen = bytes.readUInt16LE(pos + 26);
+    const start = pos + 30 + nameLen,
+      name = bytes.toString('utf8', pos + 30, start),
+      body = bytes.subarray(start, start + size);
+    assert.equal(crc32(body), bytes.readUInt32LE(pos + 14));
+    assert(!files.has(name));
+    files.set(name, body);
+    pos = start + size;
+  }
+  assert.equal(bytes.readUInt32LE(pos), 0x02014b50);
+  return files;
+}
 export async function traceBrowser(source, launch) {
   const temp = mkdtempSync(join(tmpdir(), 'threadpick-lineage-'));
   const path = join(temp, 'extension'),
@@ -52,14 +70,20 @@ export async function traceBrowser(source, launch) {
       text = (i) => (i % 2 ? 'repeat' : 'answer ' + i);
     // New tabs can issue their first navigation before Playwright attaches.
     // Use an actual loopback listener for both document and data reads.
+    let fallback = false;
     const requests = [];
     server = createServer((req, res) => {
       const path = new URL(req.url, site).pathname;
       requests.push(path);
+      if (path === '/backend-api/files/content') {
+        res.setHeader('Content-Type', 'application/octet-stream');
+        return res.end(Buffer.alloc(210000, 241));
+      }
       const id = path.split('/').at(-1);
       if (!Object.hasOwn(bodies, id)) return res.writeHead(404).end();
       if (path.startsWith('/backend-api/conversation/')) {
         calls.push(id);
+        if (fallback) return res.writeHead(404).end();
         const mapping = { root: { parent: null, message: null } };
         let parent = 'root';
         for (const i of bodies[id]) {
@@ -81,7 +105,12 @@ export async function traceBrowser(source, launch) {
           }),
         );
       }
-      const banner = id === 'leaf' ? '<div>接续自 <a href="/c/middle">Middle</a></div>' : '';
+      const banner =
+        id === 'leaf'
+          ? '<div>接续自 <a href="/c/middle">Middle</a></div>'
+          : fallback && id === 'middle'
+            ? '<div>接续自 <a href="/c/root">Root</a></div>'
+            : '';
       const rows = bodies[id]
         .map(
           (i, k) =>
@@ -95,14 +124,17 @@ export async function traceBrowser(source, launch) {
             (i % 2 ? 'whitespace-pre-wrap' : 'markdown') +
             '">' +
             text(i) +
-            '</div></article>',
+            (i === 8
+              ? '<a download="plain.bin" href="/backend-api/files/content?id=synthetic&amp;sig=do-not-save">plain.bin</a><span class="katex-display"><math><semantics><mfrac><mi>x</mi><mi>y</mi></mfrac><annotation encoding="application/x-tex">x/y</annotation></semantics></math></span>'
+              : '') +
+            '</div></article>' +
+            ((id === 'leaf' && i === 6) || (id === 'middle' && i === 4) ? banner : ''),
         )
         .join('');
       res.setHeader('Content-Type', 'text/html;charset=utf-8');
       res.end(
         '<!doctype html><title>Test</title><main style="height:550px;overflow:auto">' +
           rows +
-          banner +
           '<nav>接续自 <a href="/c/other">ignored</a></nav></main>',
       );
     });
@@ -129,7 +161,18 @@ export async function traceBrowser(source, launch) {
       throw e;
     }
 
-    const html = readFileSync(await download.path(), 'utf8');
+    const zip = readFileSync(await download.path());
+    const files = entries(zip);
+    assert(!zip.includes('do-not-save'));
+    assert.deepEqual(files.get('files/1/plain.bin'), Buffer.alloc(210000, 241));
+    assert(files.has('layers/03/ThreadPick.html'));
+    const html = files.get('ThreadPick.html').toString();
+    const pageHtml = files.get('layers/01/page.html').toString();
+    const pageData = JSON.parse(
+      pageHtml.split('id="payload" type="application/json">')[1].split('</script>')[0],
+    );
+    assert.equal(pageData.math[0][0], 'x/y');
+    assert(pageData.markdown.includes('x/y'));
     const { markdown, report } = JSON.parse(
       html.split('id="payload" type="application/json">')[1].split('</script>')[0],
     );
@@ -156,9 +199,22 @@ export async function traceBrowser(source, launch) {
     assert.match(await controller.locator('#trace-result').innerText(), /第 8 轮/);
     assert.equal(sourcePage.url(), site + '/c/leaf');
     assert(!ctx.pages().some((p) => [site + '/c/root', site + '/c/middle'].includes(p.url())));
-    console.log(
-      'PASS MV3 lineage: three tabs, UI and mapping edges, no tail, 8 rows, one HTML, cleanup',
-    );
+    console.log('PASS MV3 lineage: three tabs, UI and mapping, no tail, binary file, math, ZIP');
+    fallback = true;
+    calls.length = 0;
+    const retry = controller.waitForEvent('download', { timeout: 105000 });
+    await controller.goto(origin + '/trace.html#' + tab + '/leaf');
+    const fallbackZip = entries(readFileSync(await (await retry).path()));
+    const fallbackReport = JSON.parse(fallbackZip.get('lineage.json'));
+    assert.deepEqual(calls, ['leaf']);
+    assert.equal(fallbackReport.layers[0].http, 404);
+    assert.equal(fallbackReport.mergedLayers, 3);
+    assert.equal(fallbackReport.final, 8);
+    assert.equal(fallbackReport.live.mathML, 1);
+    assert.deepEqual(JSON.parse(fallbackZip.get('files.json')).references[0].rows, [4]);
+    assert.deepEqual(fallbackZip.get('files/1/plain.bin'), Buffer.alloc(210000, 241));
+    assert(!ctx.pages().some((p) => [site + '/c/root', site + '/c/middle'].includes(p.url())));
+    console.log('PASS MV3 404 fallback: one probe, three DOM layers, original bytes');
   } finally {
     await ctx?.close();
     server?.close();

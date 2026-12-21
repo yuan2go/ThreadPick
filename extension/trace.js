@@ -1,4 +1,4 @@
-import { trace, exportTrace } from './lineage.js';
+import { liveArchive, validateRoute } from './live.js';
 
 const site = 'https://chatgpt.com';
 const access = { origins: [site + '/*'] };
@@ -7,6 +7,13 @@ const args = location.hash.match(/^#(\d+)\/([\w-]{1,150})$/);
 const source = Number(args?.[1]),
   leaf = args?.[2];
 const own = await chrome.tabs.getCurrent();
+const defaults = await (await fetch(new URL('./route.json', import.meta.url))).json();
+const storedPlan = JSON.parse(localStorage.getItem('threadpick.route') || 'null');
+const plan =
+  storedPlan?.ids?.[0] === leaf ? storedPlan : defaults.ids?.[0] === leaf ? defaults : { ids: [] };
+const route = validateRoute(plan);
+let remaining = 256 * 1024 * 1024;
+let reason = '';
 let stopped = false,
   active = null,
   temp = null,
@@ -43,7 +50,11 @@ const inject = async (target, func, ...args) => {
 };
 async function stopScan() {
   stopped = true;
-  if (active) await inject(active, () => globalThis.threadPickTraceStop?.()).catch(() => {});
+  if (active)
+    await inject(active, () => {
+      globalThis.threadPickTraceData?.media?.stop();
+      globalThis.threadPickTraceStop?.();
+    }).catch(() => {});
   await release();
 }
 q('cancel').onclick = stopScan;
@@ -82,13 +93,14 @@ async function load(id) {
     const target = { tabId, documentIds: [probe.documentId] };
     // The isolated world may make one ordinary same-origin request for THIS
     // conversation. No auth extraction, network interception or redirect following.
+    const pageReason = reason;
     const { result: status } = await inject(
       target,
-      async (id, site, skip) => {
+      async (id, site, skip, remaining) => {
         const here = location.pathname;
         if (location.origin !== site || !here.replace(/\/$/, '').endsWith('/c/' + id)) return -1;
         if (document.getElementById('local-chat-export-v2') || globalThis.threadPickTraceData) return -2;
-        const job = (globalThis.threadPickTraceData = { here });
+        const job = (globalThis.threadPickTraceData = { here, remaining });
         // A closed controller must not leave raw data attached to a long-lived SPA.
         job.ttl = setTimeout(
           () => {
@@ -134,10 +146,14 @@ async function load(id) {
       id,
       site,
       skipHTTP,
+      remaining,
     );
     if (status < 0) throw Error(status === -2 ? '请先关闭当前页面上的旧扫描面板。' : '原会话已切换。');
     active = target;
-    if ([401, 403, 429].includes(status)) skipHTTP = true;
+    if ([401, 403, 404, 429].includes(status)) {
+      skipHTTP = true;
+      reason = 'HTTP ' + status;
+    }
     guard();
     const init = await inject(target, () => {
       const job = globalThis.threadPickTraceData;
@@ -156,7 +172,7 @@ async function load(id) {
     });
     if (!init.result) abort();
     guard();
-    await chrome.scripting.executeScript({ target, files: ['audit.js', 'scan.js'] });
+    await chrome.scripting.executeScript({ target, files: ['audit.js', 'media.js', 'scan.js'] });
     const { result: sizes } = await inject(target, () => globalThis.threadPickTraceData?.result);
     guard();
     if (!sizes) abort();
@@ -186,13 +202,53 @@ async function load(id) {
     if (dom?.cancelled) abort();
     const doc = await read('raw');
     if (!doc && dom?.error) throw Error(dom.error);
-    return { doc, dom: dom?.error ? null : dom, status };
+    for (const ref of dom?.assets?.refs || []) {
+      if (ref.state !== 'saved') continue;
+      try {
+        if (
+          !Number.isSafeInteger(ref.size) ||
+          ref.size < 1 ||
+          ref.size > remaining ||
+          ref.size > 64 * 1024 * 1024
+        )
+          throw Error();
+        const bytes = new Uint8Array(ref.size);
+        for (let start = 0; start < bytes.length; start += 192 * 1024) {
+          guard();
+          const { result: chunk } = await inject(
+            target,
+            (slot, start) => {
+              const job = globalThis.threadPickTraceData;
+              if (job?.here !== location.pathname) return null;
+              const bytes = job.payloads[slot].subarray(start, start + 192 * 1024);
+              let raw = '';
+              for (let i = 0; i < bytes.length; i += 8192)
+                raw += String.fromCharCode(...bytes.subarray(i, i + 8192));
+              return btoa(raw);
+            },
+            ref.slot,
+            start,
+          );
+          if (typeof chunk !== 'string') throw Error();
+          const binary = atob(chunk);
+          if (binary.length !== Math.min(192 * 1024, bytes.length - start)) throw Error();
+          for (let i = 0; i < binary.length; i++) bytes[start + i] = binary.charCodeAt(i);
+        }
+        ref.bytes = bytes;
+        remaining -= bytes.length;
+      } catch (e) {
+        guard();
+        ref.state = 'transfer_error';
+      }
+    }
+    return { doc, dom: dom?.error ? null : dom, status, pageReason };
   } finally {
     if (active)
       await inject(active, () => {
         globalThis.threadPickTraceStop?.();
         const job = globalThis.threadPickTraceData;
         if (job) {
+          job.media?.stop();
           clearTimeout(job.ttl);
           delete job.raw;
           delete job.dom;
@@ -214,54 +270,56 @@ function download(name, content, mime) {
 }
 async function run() {
   stopped = false;
-  skipHTTP = false;
-  q('grant').hidden = q('again').hidden = q('save').hidden = q('report').hidden = true;
+  skipHTTP = route.pageOnly;
+  reason = route.pageOnly ? 'page_only' : '';
+  remaining = 256 * 1024 * 1024;
+  q('html').hidden =
+    q('grant').hidden =
+    q('again').hidden =
+    q('save').hidden =
+    q('report').hidden =
+      true;
   q('cancel').hidden = false;
   q('result').textContent = '';
   try {
-    const result = await trace(
+    const { html, report, summary, blob } = await liveArchive({
       leaf,
       load,
-      (id, n) => {
+      route,
+      guard,
+      cached: plan.cached || [],
+      progress: (id, n) => {
         q('stage').textContent = '正在核对第 ' + n + ' 层';
         q('result').textContent += '第 ' + n + ' 层 · ' + id + '\n';
       },
-      async (from, to, row) => {
+      confirm: async (from, to, row) => {
         guard();
         await chrome.tabs.update(own.id, { active: true });
         guard();
         return window.confirm(
           '区块 ' +
             row +
-            ' 有独立的接续链接，但页面未确认其来源。请仅在确认是上游时继续。\\n当前会话 ' +
+            ' 有独立接续链接，请核对上游。\n当前 ' +
             from +
-            '\\n拟读取 ' +
+            '\n拟读取 ' +
             site +
             '/c/' +
             to +
-            '\\n取消将保留现有内容并标记追溯中断。',
+            '\n取消将保留现有内容并标记中断。',
         );
       },
-    );
-    guard();
-    const { html, report } = await exportTrace(result);
+    });
     guard();
     const review = report.state === 'review';
     const base = 'ThreadPick-' + leaf.slice(0, 8) + '-追溯' + (review ? '_待核对' : '');
     q('stage').textContent = review ? '已生成待核对稿' : '已核对可见路径';
-    q('info').textContent =
-      '读取 ' +
-      report.layers.length +
-      ' 层，合并 ' +
-      report.mergedLayers +
-      ' 层，共 ' +
-      report.final +
-      ' 个区块。打开 HTML 阅读，可另存 Markdown 和核对报告。';
+    q('info').textContent = summary.status + ' 解压 ZIP 后打开 index.html。';
     q('result').textContent += report.warnings.join('\n');
-    q('report').hidden = q('save').hidden = false;
+    q('html').hidden = q('report').hidden = q('save').hidden = false;
     q('report').onclick = () =>
       download(base + '.json', JSON.stringify(report, null, 2), 'application/json');
-    q('save').onclick = () => download(base + '.html', html, 'text/html');
+    q('html').onclick = () => download(base + '.html', html, 'text/html');
+    q('save').onclick = () => download(base + '.zip', blob, 'application/zip');
     await chrome.tabs.update(own.id, { active: true });
     q('save').onclick();
   } catch (e) {
@@ -280,7 +338,8 @@ q('grant').onclick = async () => {
 };
 if (!args) q('stage').textContent = '请在原会话按 Alt + Shift + L';
 else {
-  q('target-id').textContent = '起点 · ' + leaf;
+  q('target-id').textContent =
+    '起点 · ' + leaf + (route.ids.length ? ' · 已配置 ' + route.ids.length + ' 层' : ' · 自动识别');
   if (await chrome.permissions.contains(access)) run();
   else {
     q('stage').textContent = '首次追溯需要网站权限';

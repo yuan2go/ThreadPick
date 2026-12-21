@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "ThreadPick · 拾谈",
-  "description": "将 ChatGPT 会话和可验证的上游历史导出为一份离线网页，支持 Markdown、断点验收及公式核对。",
-  "version": "0.6.2",
+  "description": "从当前 ChatGPT 会话追溯上游，打包离线网页、Markdown 和可读取的文件，支持断点验收及公式核对。",
+  "version": "0.7.0",
   "permissions": [
     "activeTab",
     "scripting"
@@ -33,7 +33,7 @@
         "default": "Alt+Shift+L",
         "mac": "Alt+Shift+L"
       },
-      "description": "追溯当前会话的上游分支并导出单份离线网页"
+      "description": "追溯当前会话的上游分支，导出多层会话与文件 ZIP"
     }
   },
   "optional_host_permissions": [

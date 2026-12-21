@@ -347,3 +347,16 @@ bundleField('save').onclick=()=>{
   a.click();
   setTimeout(()=>URL.revokeObjectURL(a.href),60000);
 };
+
+import {parseRoute} from './live.js';
+const routeInput=document.querySelector('#live-plan');
+const routeState=document.querySelector('#live-state');
+routeInput.value=JSON.parse(localStorage.getItem('threadpick.route')||'null')?.ids.join('\n')||'';
+document.querySelector('#live-save').onclick=()=>{
+  try{
+    const plan=parseRoute(routeInput.value);
+    if(plan.ids.length)localStorage.setItem('threadpick.route',JSON.stringify(plan));
+    else localStorage.removeItem('threadpick.route');
+    routeState.textContent=plan.ids.length?'已保存 '+plan.ids.length+' 层。请在第一条会话按 Alt + Shift + L。':'已清除本机设置。';
+  }catch(e){routeState.textContent=e.message;}
+};

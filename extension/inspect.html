@@ -22,9 +22,12 @@
         临时断点含明文。完成后自动删除，写入后中断可在原会话继续或清除。两次一致仍可能共同漏读。
       </p>
       <a href="https://chatgpt.com/" target="_blank" rel="noreferrer">打开 ChatGPT ↗</a>
-      <section>
+      <section id="live">
         <h2>一键追溯上游</h2>
-        <p>在 chatgpt.com 的当前会话按 <kbd>Alt + Shift + L</kbd>（Mac 使用 Option），首次使用按提示授权。扩展自动在前台逐层核对来源，下载单份离线 HTML，可另存 Markdown 和报告。无法确认分叉点会标记待核对。</p>
+        <p>在 chatgpt.com 的当前会话按 <kbd>Alt + Shift + L</kbd>（Mac 使用 Option），首次使用按提示授权。扩展自动在前台逐层核对来源，下载含合并稿、分层网页、文件和清单的 ZIP。解压打开 index.html。无法确认分叉点会标记待核对。</p>
+        <p>可选。每行一个会话网址或 ID，从当前分支到原会话。保存后从首条会话启动会直接扫描这些页面，跳过结构化请求。留空保存可清除本机设置。</p>
+        <textarea id="live-plan" aria-label="指定追溯顺序" placeholder="当前分支&#10;父分支&#10;原会话"></textarea>
+        <button id="live-save">保存追溯顺序</button><output id="live-state"></output>
       </section>
       <section>
         <h2>复查追溯 HTML</h2>

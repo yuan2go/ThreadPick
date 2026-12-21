@@ -1,4 +1,4 @@
-/* ThreadPick 0.6.2 · ChatGPT 对话导出 | 按当前打开的一个会话导出 Markdown。
+/* ThreadPick 0.7.0 · ChatGPT 对话导出 | 按当前打开的一个会话导出 Markdown。
    仅处理网页渲染的内容。无网络接口调用、无第三方脚本、无凭据读取。
    普通扫描 → 反向慢扫 → 顺序比对 → 定点补扫 → 下载一份文件。 */
 void (function localChatMarkdown() {
@@ -13,6 +13,7 @@ void (function localChatMarkdown() {
   const audit=typeof chrome!=='undefined' && chrome.runtime?.id && globalThis.threadPickAudit;
   const capture=audit && globalThis.threadPickCapture;
   if(capture)delete globalThis.threadPickCapture;
+  const media=capture&&globalThis.threadPickTraceData?.media;
   const direct=audit?.start;
   if(audit)audit.start=false;
   if(document.getElementById(panelId)){
@@ -50,6 +51,8 @@ void (function localChatMarkdown() {
     if (!raw || /^#/.test(raw)) return '';
     try {
       const u = new URL(raw, canonical);
+      if ((u.origin===origin&&/^\/(?:backend-api\/(?:estuary|files)|files)\//.test(u.pathname)) ||
+          /(^|\.)oaiusercontent\.com$/i.test(u.hostname) || (a.hasAttribute('download')&&u.search))return '';
       if (!['http:', 'https:', 'mailto:', 'sandbox:'].includes(u.protocol) || u.username || u.password) return '';
       if (/^(?:files\.oaiusercontent\.com|.*\.blob\.core\.windows\.net)$/.test(u.hostname) ||
           /(?:[?&])(?:sig|signature|token|access_token|x-amz-signature|x-goog-signature)=/i.test(u.search)) {
@@ -105,6 +108,7 @@ void (function localChatMarkdown() {
         for(const [a,b] of [['$$','$$'],['\\[','\\]'],['\\(','\\)'],['$','$']]){
           if(tex.startsWith(a)&&tex.endsWith(b)){tex=tex.slice(a.length,-b.length).trim();break}
         }
+        if(tex&&media)media.collectMath(n,tex);
         if(tex)return big ? block('$$\n'+tex+'\n$$') : '$'+tex+'$';
         flags.add('公式缺少 TeX 原文');
         const alt=attr(n,'aria-label')||compact(txt(q(n,'.katex-html')||n));
@@ -463,6 +467,10 @@ void (function localChatMarkdown() {
       }
     }
     addUncovered(zone);
+    if(media)for(const el of asList(zone,'a[download],a[href^="sandbox:"],[data-testid*="file"],[data-testid*="attachment"],button[aria-label^="下载"]')){
+      if(covered(el)||ancestors.has(el)||el.closest('pre,code,nav,header,footer,[role="toolbar"]')||!isShown(el))continue;
+      if(compact(el.textContent)||attr(el,'download')||attr(el,'aria-label'))add(el,'文件卡片');
+    }
     // 用户明确选中消息定位后，可在该栏内按可见文字的父级补充非标准标签。
     if(manual && document.createTreeWalker){
       const tw=document.createTreeWalker(zone,4);
@@ -571,7 +579,9 @@ void (function localChatMarkdown() {
         if(!bodies.has(row)){
           try{
             const value=extract(row.el,row.role,['未分类正文','正文样式','连续正文'].includes(row.mode));
-            bodies.set(row,{...value,text:clean(value.text)});
+            const text=clean(value.text);
+            bodies.set(row,{...value,text});
+            if(media)try{media.inspect(row.el,row.role,text)}catch{value.flags.push('文件标记读取失败')}
           }catch{bodies.set(row,{text:'',flags:['正文转换失败']})}
         }
         return bodies.get(row);
@@ -1016,7 +1026,7 @@ void (function localChatMarkdown() {
     const top=make(box,'div','',flex);
     const caption=make(top,'strong',cut(getTitle(),20),'font-size:15px');
     const close=make(top,'button','关闭','border:0;background:none;color:#435e5e;cursor:pointer;font-size:13px;padding:4px');
-    make(box,'div','v0.6.2 · 当前会话 '+id,'font:12px/1.6 monospace;color:#506565;margin:6px 0;user-select:all');
+    make(box,'div','v0.7.0 · 当前会话 '+id,'font:12px/1.6 monospace;color:#506565;margin:6px 0;user-select:all');
     const line=make(box,'div','','background:#e7eeed;height:5px;border-radius:6px;margin:10px 0');
     const progress=make(line,'div','','height:5px;background:#007762;border-radius:6px;width:1%;transition:width .15s');
     const state=make(box,'div','','margin:6px 0;color:#066c5b;font-weight:650');
@@ -1066,7 +1076,7 @@ void (function localChatMarkdown() {
     return {host,close,state,details,tip,stop,again,manual,download,progress,diagText,caption,pause,resume,checkpoint,restore,file,message,summary,oneClick,discard,bundle,auditFile};
   }
   function diagnostics(){
-    return 'ThreadPick 0.6.2  范围 '+diag.scopes+'  滚动高度 '+diag.height+'\n标记 '+diag.markers+'  语义容器 '+diag.articles+'  正文样式 '+diag.prose+'  操作区 '+diag.buttons+'\n单次最多识别 '+diag.blocks+' 个区块\n'+[...diag.strategy].join(' / ');
+    return 'ThreadPick 0.7.0  范围 '+diag.scopes+'  滚动高度 '+diag.height+'\n标记 '+diag.markers+'  语义容器 '+diag.articles+'  正文样式 '+diag.prose+'  操作区 '+diag.buttons+'\n单次最多识别 '+diag.blocks+' 个区块\n'+[...diag.strategy].join(' / ');
   }
   const ui=createPanel();
   let running=false,cancel=false,closed=false,paused=false,pending=null;
@@ -1312,7 +1322,7 @@ void (function localChatMarkdown() {
     function offerSummary(report){
       const rows=report?.rows||[];
       const counts=report?.counts||[normal.records.length,slow.records.length];
-      const summary={version:'0.6.2',state:!report?'interrupted':report.findings.length?'review':'scanned',
+      const summary={version:'0.7.0',state:!report?'interrupted':report.findings.length?'review':'scanned',
         phase,forward:counts[0],reverse:counts[1],checkedPositions:report?.tries||0,
         firstComparison:report?.initial||null,blocks:rows.length,
         users:rows.filter(r=>r.role==='user').length,assistants:rows.filter(r=>r.role==='assistant').length,
@@ -1386,7 +1396,7 @@ void (function localChatMarkdown() {
       report.notes.push('一键验收 · '+conclusion+'。'+overview,scope);
       if(verified)report.notes.push(cpLabel+'。');
       const record={
-        format:'ThreadPickAuditReport/1',version:'0.6.2',state:statusCode,conclusion,scope,independentReference:false,
+        format:'ThreadPickAuditReport/1',version:'0.7.0',state:statusCode,conclusion,scope,independentReference:false,
         checkpoint:{status:cpStatus,reason,detail:cpLabel,reloaded:job.step==='resume',
           count:job.count||0,scrollPercent:job.count?Math.round(job.ratio*100):null,
           matchesA,matchesB,continued:!!seed&&second.forward>job.count},
@@ -1457,7 +1467,7 @@ void (function localChatMarkdown() {
         job.ratio=seed.rows.at(-1).ratio;
       }
       let rows=[];
-      for(let i=0;i<5;i++){
+      for(let i=0;i<(capture?24:5);i++){
         region=locate(manual);sc=region.sc;
         rows=view(true);ui.diagText.textContent=diagnostics();
         if(rows.length)break;
@@ -1550,7 +1560,10 @@ void (function localChatMarkdown() {
           const m=!r.role&&r.text.match(/^(?:接续自|分支自|从以下对话分支|Branched from|Continued from)\s*\[.*?\]\(https?:\/\/[^/]+\/(?:[\w-]+\/)*c\/([\w-]+)\/?(?:[?#][^)]*)?\)$/i);
           return {role:r.role||'',mid:r.mid||'',text:r.text,flags:r.flags,marker:!!m&&links.has(m[1]),markerId:m&&links.has(m[1])?m[1]:null};
         });
-        capture.finish({id,title,rows,extra,issues:report.findings.length,markers:[...links.values()],gapRepairs:fills.map(f=>({after:f.i+1,count:f.chunk.length})),
+        status('正在保存文件和公式',.99);
+        const assets=media?await media.finish(rows):null;
+        guard();
+        capture.finish({id,title,rows,extra,assets,issues:report.findings.length,markers:[...links.values()],gapRepairs:fills.map(f=>({after:f.i+1,count:f.chunk.length})),
           forward:counts[0],reverse:counts[1],repairPositions:spots.length});
         return;
       }

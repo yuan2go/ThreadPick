@@ -15,14 +15,15 @@
       <section>
         <h2 id="stage" role="status">正在准备</h2>
         <p id="info">
-          只追溯本次会话的来源。扩展会在已登录的网站中读取同源会话数据，并打开临时标签页核对可见消息。页面需要保持前台。正文只在本机整理。
+          只追溯本次会话的来源。扩展会打开上游临时标签页，读取各层可见消息和可下载文件，保存到本机 ZIP。独立副本含各层分叉后的回复。页面需要保持前台。正文只在本机整理。
         </p>
         <button id="grant" hidden>允许访问 chatgpt.com 并开始</button>
         <button id="cancel" hidden>停止追溯</button>
         <button id="again" hidden>重新追溯</button>
-        <button id="save" hidden>再次保存网页</button>
+        <button id="save" hidden>再次保存 ZIP</button>
+        <button id="html" hidden>单独保存合并网页</button>
         <button id="report" hidden>保存核对报告</button>
-        <a href="inspect.html#bundle" target="_blank" rel="noreferrer">从备份补全多层会话及原文件</a>
+        <a href="inspect.html#live" target="_blank" rel="noreferrer">设置指定分支顺序</a>
         <output id="result"></output>
       </section>
       <p>

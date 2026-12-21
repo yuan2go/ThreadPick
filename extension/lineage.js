@@ -109,6 +109,7 @@ export function selectLayer(id, input, point) {
     metrics = { id, dom: page.length, structured: null, mode: 'dom', http: input.status ?? null };
   if (dom) {
     metrics.forward = dom.forward;
+    if (input.pageReason) metrics.pageReason = input.pageReason;
     metrics.reverse = dom.reverse;
     metrics.repairPositions = dom.repairPositions;
     metrics.gapRepairs = dom.gapRepairs || [];
@@ -212,7 +213,16 @@ export function selectLayer(id, input, point) {
   const title = String(dom?.title || source?.title || 'ChatGPT')
     .replace(/[\r\n<>]/g, ' ')
     .slice(0, 350);
-  const edge = relation(source, dom?.markers || []);
+  let edge = relation(source, dom?.markers || []);
+  if (Object.hasOwn(input, 'plannedParent')) {
+    const parent = input.plannedParent;
+    if (input.sourceConflict || (edge.id && edge.id !== parent)) {
+      edge = { error: '网页上游与指定顺序冲突，已停止拼接。' };
+    } else if (parent && !edge.error && (!edge.id || dom?.markers?.some((m) => m.planned))) {
+      edge = { id: parent, kind: 'plan', point: null };
+      warnings.push('按本机指定的会话顺序追溯，缺少独立上游标识。');
+    }
+  }
   if (edge.id && dom?.markers?.some((m) => m.id === edge.id && m.confirmed)) {
     edge.kind = 'confirmed';
     warnings.push('接续标记由用户确认，缺少独立的页面来源证据。');
@@ -513,7 +523,7 @@ export async function trace(leaf, load, progress = () => {}, confirm) {
   return { title, leaf, rows, report, extra };
 }
 
-export async function exportTrace({ title, leaf, rows, report, extra }) {
+export async function exportTrace({ title, leaf, rows, report, extra, math, continuous }) {
   const source = 'https://chatgpt.com/c/' + leaf;
   let md = '# ' + title + '\n\n[原会话](' + source + ')\n\n> ' + report.scope + '\n';
   for (const w of report.warnings) md += '\n> ' + w + '\n';
@@ -555,6 +565,8 @@ export async function exportTrace({ title, leaf, rows, report, extra }) {
     rows,
     markdown: md,
     report,
+    math,
+    continuous,
     extra,
     scope:
       '合并 ' +

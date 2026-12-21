@@ -132,6 +132,10 @@ nav{position:fixed;top:64px;bottom:0;left:0;z-index:1;width:272px;flex-direction
 main{max-width:816px;margin:auto;padding:30px 24px 120px;overflow-wrap:anywhere}section{margin-left:272px}body.closed section{margin-left:0}aside{color:var(--muted);font-size:13px;line-height:1.7;margin-bottom:28px}details{border:1px solid var(--line);border-radius:13px;padding:11px 15px}summary{cursor:pointer;font-weight:550}summary span{color:var(--accent)}article{margin:0 0 30px;scroll-margin-top:89px;min-width:0}.user{display:flex;flex-direction:column;align-items:flex-end}.bubble{white-space:pre-wrap;padding:10px 19px;border-radius:23px;background:var(--soft);max-width:81%}
 p,blockquote,ul,ol,.scroll,.code,pre{margin:0 0 17px}h2,h3,h4{line-height:1.45;margin:26px 0 10px;font-weight:650}h2{font-size:22px}h3{font-size:19px}h4{font-size:17px}.answer>:first-child{margin-top:0}.answer>:last-child{margin-bottom:0}blockquote{border-left:3px solid var(--line);padding-left:16px}ul,ol{padding-left:24px}li{margin:4px 0}hr{border:0;border-top:1px solid var(--line);margin:24px 0}.answer a,aside a{color:var(--accent);text-underline-offset:3px}.scroll,pre{overflow:auto;max-width:100%}table{border-collapse:collapse;width:100%;font-size:14.5px;font-variant-numeric:tabular-nums;line-height:1.6}th,td{text-align:left;vertical-align:top;border-bottom:1px solid var(--line);padding:11px 14px 11px 0;min-width:5em;word-break:normal;overflow-wrap:normal}th{font-weight:600;white-space:nowrap}code{font: .9em/1.65 ui-monospace,Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:5px}.code{background:var(--soft);border-radius:15px;overflow:hidden}.bar{justify-content:space-between;font-size:13px;font-weight:600;padding:4px 10px 4px 16px}.bar button{font-size:12px}.bar svg{width:14px}.code pre{padding:10px 17px 18px;margin:0}pre code{padding:0}.math{font-family:Cambria,Georgia,serif;font-size:1.06em;white-space:pre-wrap}.tools{margin:7px -5px 0;color:var(--muted);gap:4px}.tools button{font-size:12px;padding:5px}.tools span,small{font-size:12px;color:var(--muted)}.tools span{visibility:hidden}article:hover .tools span{visibility:visible}.hint{font-size:13px;color:var(--muted);margin:8px 0}#toast{position:fixed;bottom:24px;left:50%;transform:translateX(-50%);background:var(--ink);color:var(--paper);border-radius:16px;padding:7px 20px;font-size:14px;z-index:4}
 @media(max-width:1050px){section{margin:0}nav{box-shadow:8px 8px 40px #0001}}@media(max-width:620px){header{gap:3px;height:55px;padding:0 7px}header strong{font-size:14px}nav{top:55px}header button{font-size:13px;padding:6px}main{padding:18px 16px 60px}.bubble{max-width:91%}table{font-size:14px}.desktop{display:none}}
+.typeset{font:inherit;font-size:1.1em}pre.typeset{padding:12px 0;text-align:center;background:none}
+.continuous article.assistant:has(+article.assistant){margin-bottom:13px}
+.continuous article.assistant:has(+article.assistant)>.tools{display:none}
+.continuous article.assistant:has(+article.assistant):hover>.tools{display:flex}
 @media print{nav,header,.tools,button,#toast{display:none!important}section{margin:0}main{padding:0;max-width:none}.scroll,pre{overflow:visible;white-space:pre-wrap}table{font-size:10pt}tr{break-inside:avoid}}
 `;
   function client() {
@@ -145,6 +149,30 @@ p,blockquote,ul,ol,.scroll,.code,pre{margin:0 0 17px}h2,h3,h4{line-height:1.45;m
     const entries = Array.from(document.querySelectorAll('nav a'));
     const messages = document.querySelectorAll('article');
     const payload = JSON.parse(q('#payload').textContent);
+    // Recreate notation with native MathML. No attributes, scripts or URLs
+    // from the source page are copied. Copy and Markdown keep the original TeX.
+    if(payload.math?.length){
+      const trees=new Map(payload.math);
+      function build(tree,depth=0){
+        if(typeof tree==='string')return document.createTextNode(tree);
+        const [tag,...children]=tree;
+        if(depth>48 || typeof tag!=='string'||!/^(?:math|semantics|mrow|mi|mo|mn|ms|mtext|mfrac|mroot|msqrt|msub|msup|msubsup|mover|munder|munderover|mtable|mtr|mtd|mspace|mpadded|mstyle|mphantom|mmultiscripts|mprescripts|none)$/.test(tag))throw Error();
+        const el=document.createElementNS('http://www.w3.org/1998/Math/MathML',tag);
+        for(const child of children)el.append(build(child,depth+1));
+        return el;
+      }
+      for(const el of document.querySelectorAll('.math')){
+        const tex=el.textContent.trim(),tree=trees.get(tex);
+        if(!tree||tree[0]!=='math')continue;
+        try{
+          const rendered=build(tree);
+          if(el.tagName==='PRE')rendered.setAttribute('display','block');
+          el.title=tex;
+          el.replaceChildren(rendered);
+          el.classList.add('typeset');
+        }catch{ /* Leave the original source in place. */ }
+      }
+    }
     q('#filter').oninput = (e) => {
       const term = e.target.value.trim().toLowerCase();
       for (const a of entries) {
@@ -235,6 +263,8 @@ p,blockquote,ul,ol,.scroll,.code,pre{margin:0 0 17px}h2,h3,h4{line-height:1.45;m
     source = '',
     extra = [],
     report,
+    math,
+    continuous=false,
   }) {
     const safeSource = /^https:\/\/(?:chatgpt\.com|chat\.openai\.com)\/[\w/-]+$/.test(source)
       ? source
@@ -289,7 +319,7 @@ p,blockquote,ul,ol,.scroll,.code,pre{margin:0 0 17px}h2,h3,h4{line-height:1.45;m
           '</a>',
       )
       .join('');
-    const data = JSON.stringify({ texts: rows.map((r) => r.text || ''), markdown, report })
+    const data = JSON.stringify({ texts: rows.map((r) => r.text || ''), markdown, report, math })
       .replace(/</g, '\\u003c')
       .replace(/>/g, '\\u003e')
       .replace(/&/g, '\\u0026');
@@ -299,7 +329,7 @@ p,blockquote,ul,ol,.scroll,.code,pre{margin:0 0 17px}h2,h3,h4{line-height:1.45;m
       esc(title) +
       '</title><style>' +
       css +
-      '</style></head><body>' +
+      '</style></head><body' + (continuous?' class="continuous"':'') + '>' +
       '<header><button id="toc" aria-label="切换目录"><svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="1.5" y="2" width="17" height="16" rx="3"/><path d="M8 2V18"/></svg></button><strong>' +
       esc(title) +
       '</strong><button id="theme" class="right">深色</button>' +
