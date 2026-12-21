@@ -1,4 +1,6 @@
-import { activate, isPro } from './license.js';
+import { activate } from './license.js';
+import { ENTITLEMENT_CONFIG, EXPORT_FEATURES, canUse, getEntitlementState,
+  shouldShowUpgradePrompt, showProBadge } from './entitlements.js';
 import { identify, validate, capture, toHTML, toMarkdown, download, openOutput,
   report, selectMessages, roundCount } from './export.js';
 
@@ -90,7 +92,16 @@ async function start() {
     chrome.storage.local.get(['theme','dockEnabled','license','licenseTestMode','format','thinking','assistant','destination']),
   ]);
   const target = identify(tab?.url);
-  let pro, format, rounds, pendingCopy;
+  let state, format, rounds, pendingCopy;
+  const mode = el('branch-mode'), trace = el('trace-upstream');
+  const toggles = { thinking: 'include_thinking', assistant: 'assistant_filter' };
+  const branchFeature = () => mode.value === 'all' ? 'branch_all_export' :
+    mode.value.startsWith('leaf:') ? 'branch_select' : null;
+  function allowed(...keys) {
+    if (!keys.some(key => key && shouldShowUpgradePrompt(key, state))) return true;
+    showSheet('sheet');
+    return false;
+  }
   const scheme = document.defaultView.matchMedia?.('(prefers-color-scheme: dark)');
   function theme() {
     document.documentElement.dataset.theme = prefs.theme || (scheme?.matches ? 'dark' : 'light');
@@ -114,7 +125,7 @@ async function start() {
   }
   on('settings', () => settings(el('preferences').hidden));
   on('back', () => settings(false));
-  on('upgrade', () => showSheet('sheet'));
+  on('upgrade', () => { if (!el('upgrade').hidden) showSheet('sheet'); });
   on('close', () => closeSheet('sheet'));
   on('enterKey', () => {
     closeSheet('sheet');
@@ -124,13 +135,15 @@ async function start() {
   on('advanced', () => chrome.runtime.openOptionsPage());
   el('dock').checked = prefs.dockEnabled !== false;
   on('dock', () => save({ dockEnabled: el('dock').checked }), 'change');
-  for (const id of ['thinking','assistant']) {
-    el(id).checked = prefs[id] === true;
-    on(id, () => save({ [id]: el(id).checked }), 'change');
+  for (const [id, feature] of Object.entries(toggles)) {
+    on(id, () => {
+      if (el(id).checked && !allowed(feature)) el(id).checked = false;
+      else save({ [id]: el(id).checked });
+    }, 'change');
   }
   if (prefs.destination === 'notion') el('destination').value = 'notion';
   function choose(id) {
-    if (!pro && ['pdf','notes'].includes(id)) return showSheet('sheet');
+    if (!allowed(EXPORT_FEATURES[id])) return;
     format = id;
     for (const name of Object.keys(formats)) el(name).setAttribute('aria-pressed', String(id === name));
     el('destination').hidden = id !== 'notes';
@@ -149,21 +162,37 @@ async function start() {
   }, 'change');
 
   function entitlement() {
-    pro = isPro(prefs);
-    el('plan').textContent = pro ? 'PRO' : 'FREE';
-    el('plan').className = pro ? '' : 'free';
-    el('upgrade').hidden = el('keyRow').hidden = pro;
-    el('key').disabled = pro;
-    el('deactivate').hidden = !pro;
-    el('licenseStatus').textContent = pro ? 'Pro 已激活 · •••• ' + prefs.license.suffix +
+    state = getEntitlementState({ license: prefs.license, licenseTestMode: prefs.licenseTestMode });
+    const { unlockAll, plan, licenseActive } = state;
+    el('plan').hidden = unlockAll && !ENTITLEMENT_CONFIG.showProBadgesWhenUnlocked;
+    el('plan').textContent = plan.toUpperCase();
+    el('plan').className = plan === 'free' ? 'free' : '';
+    el('upgrade').hidden = unlockAll || licenseActive;
+    el('license').hidden = unlockAll;
+    el('keyRow').hidden = el('key').disabled = unlockAll || licenseActive;
+    el('deactivate').hidden = !licenseActive;
+    el('licenseStatus').textContent = licenseActive ? 'Pro 已激活 · •••• ' + prefs.license.suffix +
       (prefs.license.mode === 'test' ? '（本地测试）' : '') : '当前为 Free 版';
-    if (!pro) {
+    for (const badge of document.querySelectorAll('[data-feature]')) {
+      badge.hidden = !showProBadge(badge.dataset.feature, state);
+    }
+    mode.options[1].textContent = '导出全部分支（完整树）' + (showProBadge('branch_all_export', state) ? ' · PRO' : '');
+    for (const [id, feature] of Object.entries(toggles)) {
+      el(id).checked = prefs[id] === true && canUse(feature, state);
+    }
+    if (!canUse('branch_select', state)) mode.length = 2;
+    if (!mode.value || (branchFeature() && !canUse(branchFeature(), state))) mode.value = 'current';
+    if (!canUse('upstream_trace', state)) trace.checked = false;
+    if (!canUse('range_filter', state)) {
       el('range').checked = false;
       el('bounds').hidden = true;
       checkRange();
     }
     const id = prefs.format;
-    choose(Object.hasOwn(formats, id) && (pro || ['md','html'].includes(id)) ? id : 'md');
+    const available = name => canUse(EXPORT_FEATURES[name], state);
+    const initial = Object.hasOwn(formats, id) && available(id) ? id : Object.keys(formats).find(available);
+    if (initial) choose(initial);
+    else { format = 'md'; pendingCopy = null; }
   }
   on('license', async event => {
     event.preventDefault();
@@ -200,14 +229,17 @@ async function start() {
   }
   settings(false);
   entitlement();
-  on('batch', () => pro ? listTabs() : showSheet('sheet'));
+  on('batch', () => { if (allowed('batch_export', EXPORT_FEATURES.md)) return listTabs(); });
   on('batchSheet', event => { if (el('cancel').disabled) event.preventDefault(); }, 'cancel');
   on('cancel', () => closeSheet('batchSheet'));
-  on('confirm', () => batch(el('thinking').checked));
+  on('confirm', () => {
+    if (allowed('batch_export', EXPORT_FEATURES.md, el('thinking').checked && 'include_thinking')) {
+      return batch(el('thinking').checked);
+    }
+  });
   if (!target) return;
   const chat = target.platform === 'chatgpt';
   const api = chat && target.api;
-  const mode = el('branch-mode'), trace = el('trace-upstream');
   el('branches').hidden = !api;
   el('platform').className = target.platform;
   el('platform').textContent = chat ? 'ChatGPT' : 'Gemini';
@@ -243,10 +275,16 @@ async function start() {
     checkRange();
     feedback('');
   }
-  on('branch-mode', resetBranch, 'change');
-  on('trace-upstream', resetBranch, 'change');
+  on('branch-mode', () => {
+    if (!allowed(branchFeature())) mode.value = 'current';
+    resetBranch();
+  }, 'change');
+  on('trace-upstream', () => {
+    if (trace.checked && !allowed('upstream_trace')) trace.checked = false;
+    resetBranch();
+  }, 'change');
   on('inspect', async () => {
-    if (!api) return;
+    if (!api || !allowed('branch_select')) return;
     pendingCopy = null;
     busy(true);
     try {
@@ -293,9 +331,8 @@ async function start() {
   }
 
   on('range', async () => {
-    if (el('range').checked && !pro) {
+    if (el('range').checked && !allowed('range_filter')) {
       el('range').checked = false;
-      showSheet('sheet');
     } else if (el('range').checked) {
       try {
         if (!rounds) {
@@ -317,6 +354,9 @@ async function start() {
   }, 'change');
 
   async function run(kind) {
+    if (!allowed(EXPORT_FEATURES[kind], branchFeature(), trace.checked && 'upstream_trace',
+        el('range').checked && 'range_filter', el('thinking').checked && 'include_thinking',
+        el('assistant').checked && 'assistant_filter')) return;
     if (!checkRange()) return;
     const copying = kind === 'copy' || (kind === 'notes' && el('destination').value === 'notion');
     if (!copying || pendingCopy?.kind !== kind) pendingCopy = null;

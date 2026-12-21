@@ -14,15 +14,15 @@
         <path fill="white" d="M10 7h12q4 0 4 4v8q0 4-4 4h-7l-6 4v-4q-3-1-3-4v-8q0-4 4-4Z"/>
         <path stroke="#0D9488" stroke-width="2" stroke-linecap="round" d="M11 13h10m-10 4h6"/>
       </svg>
-    <strong>ThreadPick</strong><b id="plan">FREE</b>
-    <button id="upgrade">
+    <strong>ThreadPick</strong><b id="plan" hidden>FREE</b>
+    <button id="upgrade" hidden>
       <svg viewBox="0 0 24 24"><path d="m10 4 2.5 7L20 14l-7.5 2.5L10 23l-2.5-6.5L1 14l6.5-3ZM19 2v6m-3-3h6"/></svg>升级 Pro
     </button>
     <button id="theme" title="切换深浅色" aria-label="切换深浅色">
       <svg viewBox="0 0 24 24"><path id="moon" d="M21 14A9 9 0 0 1 10 3a8 8 0 0 0 11 11Z"/>
         <g id="sun"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></g></svg>
     </button>
-    <button id="settings" title="设置与激活" aria-label="设置与激活">
+    <button id="settings" title="设置" aria-label="设置">
       <svg viewBox="0 0 24 24"><path d="M3 7h4m5 0h9M3 17h10m5 0h3"/><circle cx="9.5" cy="7" r="2.5"/><circle cx="15.5" cy="17" r="2.5"/></svg>
     </button>
   </header>
@@ -44,11 +44,11 @@
           <small>带目录搜索，双击即读</small>
         </button>
         <button id="pdf" aria-pressed="false">
-          <span><svg viewBox="0 0 24 24"><path d="M6 8V3h12v5m0 9h4V8H2v9h4m0-4h12v8H6zM18 11h1"/></svg>精美 PDF<b>PRO</b></span>
+          <span><svg viewBox="0 0 24 24"><path d="M6 8V3h12v5m0 9h4V8H2v9h4m0-4h12v8H6zM18 11h1"/></svg>精美 PDF<b data-feature="export_pdf" hidden>PRO</b></span>
           <small>出版级排版、代码不截断</small>
         </button>
         <button id="notes" aria-pressed="false">
-          <span><svg viewBox="0 0 24 24"><path d="m3 10 18-7-7 18-3-8-8-3Zm8 3L21 3"/></svg>同步笔记库<b>PRO</b></span>
+          <span><svg viewBox="0 0 24 24"><path d="m3 10 18-7-7 18-3-8-8-3Zm8 3L21 3"/></svg>同步笔记库<b data-feature="export_notes" hidden>PRO</b></span>
           <small>导出 Obsidian Vault / 复制 Notion 块</small>
         </button>
       </div>
@@ -63,13 +63,13 @@
               <option value="current">仅导出当前分支</option>
               <option value="all">导出全部分支（完整树）</option>
             </select>
-            <button id="inspect">读取分支列表</button>
+            <button id="inspect">读取分支列表<b data-feature="branch_select" hidden>PRO</b></button>
           </div>
-          <label>向上追溯父会话（Branch in new chat）<input id="trace-upstream" type="checkbox"></label>
+          <label>向上追溯父会话（Branch in new chat）<b data-feature="upstream_trace" hidden>PRO</b><input id="trace-upstream" type="checkbox"></label>
         </div>
         <label>包含模型思考过程 (Thinking)<input type="checkbox" id="thinking"></label>
         <label>仅导出助手回复<input type="checkbox" id="assistant"></label>
-        <label>指定轮次范围 <b>PRO</b><input type="checkbox" id="range"></label>
+        <label>指定轮次范围 <b data-feature="range_filter" hidden>PRO</b><input type="checkbox" id="range"></label>
         <div id="bounds" hidden>
           第 <input id="start" aria-label="开始轮次" type="number" min="1" value="1"> 轮 至 第
           <input id="end" aria-label="结束轮次" type="number" min="1" value="1"> 轮
@@ -98,7 +98,7 @@
     <section id="preferences" hidden>
       <div class="row"><strong>设置</strong><button id="back">返回</button></div>
       <label class="card">页内悬浮导出按钮<input type="checkbox" id="dock" checked></label>
-      <form id="license" class="card">
+      <form id="license" class="card" hidden>
         <strong>License Key 激活</strong>
         <p id="licenseStatus" role="status"></p>
         <div class="row" id="keyRow">
@@ -111,12 +111,13 @@
     </section>
   </main>
   <footer>
-    <button id="batch"><svg viewBox="0 0 24 24"><path d="m2 8 10-5 10 5-10 5Zm0 5 10 5 10-5M2 18l10 5 10-5"/></svg>批量导出 <b>PRO</b></button>
+    <button id="batch"><svg viewBox="0 0 24 24"><path d="m2 8 10-5 10 5-10 5Zm0 5 10 5 10-5M2 18l10 5 10-5"/></svg>批量导出 <b data-feature="batch_export" hidden>PRO</b></button>
     <button id="advanced">高级工具 / 交接稿 ↗</button>
   </footer>
   <dialog id="sheet" aria-labelledby="sheetTitle">
     <div class="row"><strong id="sheetTitle">ThreadPick <em>Pro</em></strong><button id="close" aria-label="关闭">×</button></div>
     <ul>
+      <li>选择分支、导出全部分支和追溯上游会话</li>
       <li>打印精美 PDF，长代码自动换行</li>
       <li>保存到 Obsidian 或复制 Notion 块</li>
       <li>指定轮次范围，批量导出多个会话</li>

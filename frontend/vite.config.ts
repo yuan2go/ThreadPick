@@ -15,6 +15,7 @@ function downloads(): Plugin {
     'popup.css',
     'popup.js',
     'license.js',
+    'entitlements.js',
     'export.js',
     'content/floating-dock.js',
     'print.html',

@@ -1,6 +1,6 @@
 import { toHTML } from './popup-html.js';
 import { filename, toMarkdown } from './adapters/schema.js';
-import { isPro } from './license.js';
+import { canUse, readEntitlements, EXPORT_FEATURES } from './entitlements.js';
 import { download } from './export.js';
 
 // Keep the file picker in a standalone page so changing focus cannot destroy the popup mid-save.
@@ -34,7 +34,12 @@ function vault(job) {
 async function show() {
   const job = await chrome.runtime.sendMessage({ type: 'threadpick-take', id: location.hash.slice(1) });
   if (!job) throw Error('导出任务已过期，请重新导出。');
-  if (!isPro(await chrome.storage.local.get(['license','licenseTestMode']))) throw Error('请先激活 Pro。');
+  const state = await readEntitlements();
+  if (!canUse(job.vault ? EXPORT_FEATURES.notes : EXPORT_FEATURES.pdf, state) ||
+      (job.includeThinking && !canUse('include_thinking', state)) ||
+      (job.conv.branches && !canUse('branch_all_export', state)) ||
+      (job.conv.branchLabel && !canUse('branch_select', state)) ||
+      (job.conv.lineage && !canUse('upstream_trace', state))) throw Error('请先激活 Pro。');
   const page = new DOMParser().parseFromString(toHTML(job.conv, job), 'text/html');
   document.title = job.conv.title;
   document.head.append(page.querySelector('style'));

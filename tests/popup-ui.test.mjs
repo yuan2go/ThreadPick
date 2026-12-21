@@ -5,6 +5,13 @@ import { JSDOM } from 'jsdom';
 import { readExport } from '../extension/reader.js';
 import * as exporter from '../extension/export.js';
 import { activate, isPro } from '../extension/license.js';
+import { ENTITLEMENT_CONFIG } from '../extension/entitlements.js';
+
+function restrictedBuild(t) {
+  const previous = ENTITLEMENT_CONFIG.unlockAll;
+  ENTITLEMENT_CONFIG.unlockAll = false;
+  t.after(() => { ENTITLEMENT_CONFIG.unlockAll = previous; });
+}
 
 const read = file => readFileSync('extension/' + file, 'utf8');
 const chat = 'https://chatgpt.com/c/demo';
@@ -77,17 +84,24 @@ async function popup(t, url, storage = mockStorage()) {
 }
 
 test('ChatGPT Free gates, opt-in mock activation, range validation and filtered copy', async t => {
+  restrictedBuild(t);
   const { el, window, storage, copied } = await popup(t, chat, mockStorage({ licenseTestMode: true }));
   assert.equal(el('platform').textContent, 'ChatGPT');
   assert.match(el('engine').textContent, /API/);
   assert.equal(el('plan').textContent, 'FREE');
-  for (const id of ['pdf','notes','range','batch']) {
+  for (const id of ['pdf','notes','range','batch','inspect','trace-upstream']) {
     el(id).click();
     assert.equal(el('sheet').open, true);
     assert.equal(el('md').getAttribute('aria-pressed'), 'true');
     assert.equal(el('range').checked, false);
     el('close').click();
   }
+  assert.equal(el('trace-upstream').checked, false);
+  el('branch-mode').value = 'all';
+  el('branch-mode').dispatchEvent(new window.Event('change'));
+  assert.equal(el('sheet').open, true);
+  assert.equal(el('branch-mode').value, 'current');
+  el('close').click();
   el('upgrade').click();
   el('enterKey').click();
   el('key').value = 'bad';
@@ -101,6 +115,12 @@ test('ChatGPT Free gates, opt-in mock activation, range validation and filtered 
   assert.equal(el('upgrade').hidden, true);
   assert.equal(isPro(storage.state), true);
   el('back').click();
+  el('branch-mode').value = 'all';
+  el('branch-mode').dispatchEvent(new window.Event('change'));
+  el('trace-upstream').click();
+  assert.equal(el('sheet').open, false);
+  assert.equal(el('branch-mode').value, 'all');
+  assert.equal(el('trace-upstream').checked, true);
   el('pdf').click();
   assert.equal(el('pdf').getAttribute('aria-pressed'), 'true');
   el('notes').click();
@@ -125,6 +145,28 @@ test('ChatGPT Free gates, opt-in mock activation, range validation and filtered 
   await tick();
   assert.equal(el('bounds').hidden, true);
   assert.equal(el('plan').textContent, 'FREE');
+  assert.equal(el('branch-mode').value, 'current');
+  assert.equal(el('trace-upstream').checked, false);
+});
+
+test('open build has no paywall, badges or license requirement for any popup control', async t => {
+  const { el, window, storage } = await popup(t, chat);
+  for (const id of ['plan','upgrade','license']) assert.ok(el(id).hidden);
+  assert.equal(window.document.querySelectorAll('[data-feature]:not([hidden])').length, 0);
+  for (const id of ['pdf','notes','html','md']) {
+    el(id).click();
+    assert.equal(el(id).getAttribute('aria-pressed'), 'true');
+  }
+  el('trace-upstream').click();
+  assert.equal(el('trace-upstream').checked, true);
+  el('range').click();
+  await tick();
+  assert.equal(el('bounds').hidden, false);
+  el('batch').click();
+  await tick();
+  assert.ok(el('batchSheet').open);
+  assert.equal(el('sheet').open, false);
+  assert.equal(storage.state.license, undefined);
 });
 
 test('filtered Markdown roundtrips with a partial index for legacy inspection', () => {
@@ -139,7 +181,8 @@ test('filtered Markdown roundtrips with a partial index for legacy inspection', 
   assert.equal(readExport(exporter.toMarkdown(source, { indexed: true })).partial, false);
 });
 
-test('no implicit Pro for well-formed keys or disabled test mode', async () => {
+test('no implicit Pro for well-formed keys or disabled test mode', async t => {
+  restrictedBuild(t);
   const { local } = mockStorage();
   await assert.rejects(activate('TPRO-TEST-2026-DEMO', local), /未配置/);
   assert.equal(isPro({ license: { plan: 'pro', mode: 'test' } }), false);
@@ -178,6 +221,7 @@ test('unsupported URL hides all conversation controls', async t => {
 });
 
 test('closed dock tracks SPA navigation, user preference and Free PDF gate', async t => {
+  restrictedBuild(t);
   const { window } = new JSDOM('<main></main>', { url: chat, runScripts: 'outside-only' });
   t.after(() => window.close());
   const attach = window.Element.prototype.attachShadow;

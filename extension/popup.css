@@ -60,6 +60,7 @@ header strong { font-size: 17px; letter-spacing: -.55px }
 header button, footer button, #close, #back { padding: 6px; color: var(--muted); border: none; background: transparent }
 b { background: var(--pro-bg); color: var(--gold); font-size: 10px; padding: 2px 5px; border-radius: 6px; font-weight: 700 }
 #plan { margin-right: auto }
+#plan[hidden] ~ #theme { margin-left: auto }
 #plan.free { background: var(--line); color: var(--muted) }
 #upgrade { background: var(--gradient); color: #421c00; padding: 5px 10px; border-radius: 20px; font-size: 11px; gap: 3px }
 #upgrade svg { width: 13px }
