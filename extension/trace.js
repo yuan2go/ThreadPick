@@ -1,4 +1,5 @@
 import { liveArchive, validateRoute } from './live.js';
+import { startTrace, TRACE_LIMIT } from './trace-store.js';
 import { canUse, readEntitlements } from './entitlements.js';
 
 const site = 'https://chatgpt.com';
@@ -13,7 +14,9 @@ const storedPlan = JSON.parse(localStorage.getItem('threadpick.route') || 'null'
 const plan =
   storedPlan?.ids?.[0] === leaf ? storedPlan : defaults.ids?.[0] === leaf ? defaults : { ids: [] };
 const route = validateRoute(plan);
-let remaining = 256 * 1024 * 1024;
+const owner = crypto.randomUUID();
+let remaining = TRACE_LIMIT;
+let session, account;
 let reason = '';
 let stopped = false,
   active = null,
@@ -51,17 +54,53 @@ const inject = async (target, func, ...args) => {
 };
 async function stopScan() {
   stopped = true;
+  session?.close().catch(() => {});
   if (active)
-    await inject(active, () => {
-      globalThis.threadPickTraceData?.media?.stop();
-      globalThis.threadPickTraceStop?.();
-    }).catch(() => {});
+    await inject(active, cleanPage, owner).catch(() => {});
   await release();
+}
+function cleanPage(owner) {
+  const job = globalThis.threadPickTraceData;
+  if (!job || job.owner !== owner) return;
+  job.abort?.abort();
+  job.media?.stop();
+  globalThis.threadPickTraceStop?.();
+  clearTimeout(job.ttl);
+  delete globalThis.threadPickTraceData;
+  delete globalThis.threadPickCapture;
+  delete globalThis.threadPickTraceStop;
 }
 q('cancel').onclick = stopScan;
 window.addEventListener('pagehide', stopScan);
-async function load(id) {
+// Fingerprint only visible account UI and the last identifiable turn. Never read
+// auth state. With no account label limit reuse to the original document.
+async function evidence(target) {
+  const out = await inject(target, async () => {
+    const hash = async text => Array.from(new Uint8Array(await crypto.subtle.digest(
+      'SHA-256', new TextEncoder().encode(text))), n => n.toString(16).padStart(2,'0')).join('');
+    const profile = document.querySelector('[data-testid="accounts-profile-button"],[data-testid="profile-button"]');
+    const label = profile?.textContent.trim() || profile?.querySelector('img')?.alt;
+    const last = Array.from(document.querySelectorAll('main [data-message-id]')).filter(
+      el => el.getClientRects().length && el.textContent.trim()).at(-1);
+    const anchor = last ? await hash(JSON.stringify([location.pathname, last.dataset.messageId,
+      last.textContent.trim()])) : null;
+    return { account: label ? await hash(label) : null, anchor, url: location.origin + location.pathname };
+  });
+  return { ...out.result, documentId: out.documentId };
+}
+async function scope() {
+  if (!await chrome.permissions.contains(access)) return null;
+  const sourcePage = await evidence({ tabId: source });
+  if (!isTarget(sourcePage.url, leaf)) return null;
+  return sourcePage.account || sourcePage.documentId;
+}
+async function load(id, point, prepare, verifyAnchor) {
   guard();
+  if (session) {
+    remaining = session.remaining;
+    reason = session.reason;
+    skipHTTP = !!reason;
+  }
   let tabId = source;
   if (id !== leaf) {
     const tab = await chrome.tabs.create({ url: site + '/c/' + id, active: true });
@@ -92,16 +131,29 @@ async function load(id) {
     const probe = await inject({ tabId }, () => location.href);
     if (!isTarget(probe.result, id) || !probe.documentId) throw Error('会话已切换。');
     const target = { tabId, documentIds: [probe.documentId] };
+    if (verifyAnchor) {
+      let item;
+      for (let i = 0; i < 10; i++) {
+        guard();
+        item = await evidence(target);
+        if (item.anchor) break;
+        await wait(300);
+      }
+      return isTarget(item.url, id) && (!item.account || item.account === account) &&
+        item.anchor === verifyAnchor;
+    }
+    active = target;
+    guard();
     // The isolated world may make one ordinary same-origin request for THIS
     // conversation. No auth extraction, network interception or redirect following.
     const pageReason = reason;
     const { result: status } = await inject(
       target,
-      async (id, site, skip, remaining) => {
+      async (id, site, skip, remaining, owner) => {
         const here = location.pathname;
         if (location.origin !== site || !here.replace(/\/$/, '').endsWith('/c/' + id)) return -1;
         if (document.getElementById('local-chat-export-v2') || globalThis.threadPickTraceData) return -2;
-        const job = (globalThis.threadPickTraceData = { here, remaining });
+        const job = (globalThis.threadPickTraceData = { owner, here, remaining, abort: new AbortController() });
         // A closed controller must not leave raw data attached to a long-lived SPA.
         job.ttl = setTimeout(
           () => {
@@ -119,7 +171,7 @@ async function load(id) {
             credentials: 'same-origin',
             redirect: 'error',
             cache: 'no-store',
-            signal: AbortSignal.timeout(15000),
+            signal: AbortSignal.any([job.abort.signal, AbortSignal.timeout(15000)]),
           });
           if (!response.ok) return response.status;
           if (!response.headers.get('content-type')?.includes('json')) return 0;
@@ -148,12 +200,16 @@ async function load(id) {
       site,
       skipHTTP,
       remaining,
+      owner,
     );
-    if (status < 0) throw Error(status === -2 ? '请先关闭当前页面上的旧扫描面板。' : '原会话已切换。');
-    active = target;
+    if (status < 0) {
+      active = null;
+      throw Error(status === -2 ? '请先关闭当前页面上的旧扫描面板。' : '原会话已切换。');
+    }
     if ([401, 403, 404, 429].includes(status)) {
       skipHTTP = true;
       reason = 'HTTP ' + status;
+      await session?.refuse(status);
     }
     guard();
     const init = await inject(target, () => {
@@ -203,8 +259,8 @@ async function load(id) {
     if (dom?.cancelled) abort();
     const doc = await read('raw');
     if (!doc && dom?.error) throw Error(dom.error);
-    for (const ref of dom?.assets?.refs || []) {
-      if (ref.state !== 'saved') continue;
+    async function transfer(ref) {
+      if (ref.state !== 'saved') return;
       try {
         if (
           !Number.isSafeInteger(ref.size) ||
@@ -242,22 +298,28 @@ async function load(id) {
         ref.state = 'transfer_error';
       }
     }
-    return { doc, dom: dom?.error ? null : dom, status, pageReason };
-  } finally {
-    if (active)
-      await inject(active, () => {
-        globalThis.threadPickTraceStop?.();
+    for (const ref of dom?.assets?.refs || []) await transfer(ref);
+    const data = await prepare({ doc, dom: dom?.error ? null : dom, status, pageReason }, async file => {
+      guard();
+      const { result } = await inject(target, file => {
         const job = globalThis.threadPickTraceData;
-        if (job) {
-          job.media?.stop();
-          clearTimeout(job.ttl);
-          delete job.raw;
-          delete job.dom;
-        }
-        delete globalThis.threadPickTraceData;
-        delete globalThis.threadPickCapture;
-        delete globalThis.threadPickTraceStop;
-      }).catch(() => {});
+        if (job?.here !== location.pathname || !job.media) return;
+        job.payloads ??= [];
+        return job.media.structured(file);
+      }, file);
+      guard();
+      if (!result) return { state: 'unavailable' };
+      await transfer(result);
+      return result;
+    });
+    if (session) {
+      const item = await evidence(target);
+      if (!isTarget(item.url, id) || (item.account && item.account !== account)) abort();
+      data.anchor = item.anchor;
+    }
+    return data;
+  } finally {
+    if (active) await inject(active, cleanPage, owner).catch(() => {});
     active = null;
     await release();
   }
@@ -273,7 +335,7 @@ async function run() {
   stopped = false;
   skipHTTP = route.pageOnly;
   reason = route.pageOnly ? 'page_only' : '';
-  remaining = 256 * 1024 * 1024;
+  remaining = TRACE_LIMIT;
   q('html').hidden =
     q('grant').hidden =
     q('again').hidden =
@@ -283,7 +345,18 @@ async function run() {
   q('cancel').hidden = false;
   q('result').textContent = '';
   try {
+    if (globalThis.indexedDB) {
+      account = await scope();
+      session = await startTrace({
+        leaf, route, account, guard, authorize: async () => await scope() === account,
+        verify: (id, anchor) => load(id, null, null, anchor),
+        event: phase => {
+          if (phase.endsWith('.reused')) q('result').textContent += '已核验并复用本地断点。\n';
+        },
+      });
+    }
     const { html, report, summary, blob } = await liveArchive({
+      session,
       leaf,
       load,
       route,
@@ -291,7 +364,7 @@ async function run() {
       cached: plan.cached || [],
       progress: (id, n) => {
         q('stage').textContent = '正在核对第 ' + n + ' 层';
-        q('result').textContent += '第 ' + n + ' 层 · ' + id + '\n';
+        q('result').textContent += '第 ' + n + ' 层\n';
       },
       confirm: async (from, to, row) => {
         guard();
@@ -311,6 +384,7 @@ async function run() {
       },
     });
     guard();
+    if (session && await scope() !== account) abort();
     const review = report.state === 'review';
     const base = 'ThreadPick-' + leaf.slice(0, 8) + '-追溯' + (review ? '_待核对' : '');
     q('stage').textContent = review ? '已生成待核对稿' : '已核对可见路径';
@@ -322,12 +396,15 @@ async function run() {
     q('html').onclick = () => download(base + '.html', html, 'text/html');
     q('save').onclick = () => download(base + '.zip', blob, 'application/zip');
     await chrome.tabs.update(own.id, { active: true });
+    guard();
     q('save').onclick();
+    if (!report.live.failed.length) await session?.close(true);
   } catch (e) {
     q('stage').textContent = e.name === 'AbortError' ? '已停止' : '追溯未完成';
     q('info').textContent = e.message;
     await chrome.tabs.update(own.id, { active: true }).catch(() => {});
   } finally {
+    await session?.close().catch(() => {});
     q('again').hidden = false;
     q('cancel').hidden = true;
   }

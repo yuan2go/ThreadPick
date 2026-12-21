@@ -27,9 +27,7 @@
   const suffix = /[\w\u0080-\uffff-]\.[a-z0-9]{1,10}\s*$/i;
   const reference =
     /^\/(?:backend-api\/(?:estuary\/content|files\/(?:content|[\w-]+\/(?:content|download)))|files\/[\w-]+\/(?:download|content))\/?$/;
-  function classify(el) {
-    const image = el.localName === 'img',
-      raw = image ? el.currentSrc || el.src : el.getAttribute('href');
+  function source(raw) {
     let u;
     try {
       if (raw) u = new URL(raw, location.href);
@@ -37,6 +35,13 @@
     const blob = u?.protocol === 'blob:' && u.origin === origin;
     const local = u?.origin === origin && reference.test(u.pathname);
     const hosted = u?.protocol === 'https:' && !u.port && /(^|\.)oaiusercontent\.com$/.test(u.hostname);
+    const canRead = (local || blob || hosted) && !u.username && !u.password;
+    return { u, local, blob, hosted, canRead };
+  }
+  function classify(el) {
+    const image = el.localName === 'img',
+      raw = image ? el.currentSrc || el.src : el.getAttribute('href');
+    const { u, local, blob, hosted, canRead } = source(raw);
     const label = labelOf(el);
     const explicit = el.hasAttribute('download') || /^(?:下载|download)(?:\s|文件|原文|$)/i.test(label);
     const sandbox = u?.protocol === 'sandbox:' && u.pathname.startsWith('/mnt/data/');
@@ -56,7 +61,6 @@
       !el.closest('[data-testid*="file"],[data-testid*="attachment"]')
     )
       return;
-    const canRead = (local || blob || hosted) && !u.username && !u.password;
     let name = label.replace(/^(?:下载|download)\s*/i, '').trim();
     if (!suffix.test(name) && u && suffix.test(u.pathname)) {
       try {
@@ -67,28 +71,29 @@
     return {
       name: name.slice(0, 220),
       url: canRead ? u.href : null,
+      reference: sandbox ? 'sandbox:' + u.pathname : undefined,
       local: !!local,
       image,
       state: canRead ? 'pending' : sandbox ? 'sandbox_only' : raw ? 'unsupported_link' : 'button_only',
     };
   }
-  function inspect(el, role, text) {
-    if (!active() || role === 'user' || el.closest(hidden)) return;
+  function inspect(el, role, _text, { mid } = {}) {
+    if (!active() || el.closest(hidden)) return;
     const nodes = [...(el.matches(fileElement) ? [el] : []), ...el.querySelectorAll(fileElement)];
+    let ordinal = 0;
     for (const node of nodes) {
-      if (node.closest(hidden + ', [data-message-author-role="user"]') || !node.getClientRects().length)
+      if (node.closest(hidden) || !node.getClientRects().length)
         continue;
       const f = classify(node);
       if (!f) continue;
-      const k = f.url || JSON.stringify([f.name, text]);
+      const k = JSON.stringify([role, mid, ++ordinal, f.reference || f.url, f.name]);
       if (!items.has(k)) {
         if (items.size >= 2000) {
           job.mediaCapped = true;
           continue;
         }
-        items.set(k, { ...f, anchors: new Set() });
+        items.set(k, { ...f, mid, role, ordinal });
       }
-      items.get(k).anchors.add(text);
     }
   }
   function collectMath(root, tex) {
@@ -161,15 +166,22 @@
       bytes.set(part, pos);
       pos += part.length;
     }
-    const head = new TextDecoder().decode(bytes.subarray(0, 512)).trimStart();
-    if ((mime === 'text/html' || /^<(?:!doctype\s+html|html)/i.test(head)) && !/\.html?$/i.test(f.name))
+    const head = new TextDecoder().decode(bytes.subarray(0, 8192)).trimStart();
+    if (/^(?:text\/html|application\/xhtml\+xml)$/.test(mime) ||
+        /<(?:!doctype\s+html|html|head|body|form|meta|script)\b/i.test(head))
       return { state: 'unexpected_html' };
-    if (
-      mime === 'application/json' &&
-      !/\.jsonl?$/i.test(f.name) &&
-      /^\{\s*"(?:error|detail|download_url)"/.test(head)
-    )
-      return { state: 'unexpected_json' };
+    if (mime.includes('json') || /^[{\[]/.test(head) || /\.json$/i.test(f.name)) {
+      try {
+        const data = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+        if (data && typeof data === 'object' &&
+            (['error','errors','detail','download_url','redirect','login_url'].some(k => Object.hasOwn(data, k)) ||
+             data.success === false || data.ok === false || Number(data.status ?? data.code) >= 400 ||
+             /error|unauthori[sz]ed|forbidden|expired|not found|log.?in/i.test(data.message || data.status)))
+          return { state: 'unexpected_json' };
+      } catch {
+        if (mime.includes('json') || /\.json$/i.test(f.name)) return { state: 'unexpected_json' };
+      }
+    }
     if (/\.pdf$/i.test(f.name) && !head.startsWith('%PDF-')) return { state: 'unexpected_format' };
     if (/\.(?:zip|xlsx|docx|pptx)$/i.test(f.name) && !head.startsWith('PK'))
       return { state: 'unexpected_format' };
@@ -192,36 +204,46 @@
       name: !suffix.test(f.name) && ext ? f.name + ext : f.name,
     };
   }
+  let remaining = Math.min(160 * MiB, job.remaining ?? 160 * MiB), structuredCount = 0;
+  async function save(file) {
+    if (!active()) return { state: 'unavailable' };
+    if (!remaining) return { state: 'size_limit' };
+    try {
+      const saved = await download(file, Math.min(64 * MiB, remaining));
+      remaining -= saved.size || 0;
+      return saved;
+    } catch {
+      return { state: 'unavailable' };
+    }
+  }
+  async function structured({ url, name, image }) {
+    const { u, canRead, local } = source(url);
+    if (!canRead) return { state: 'unsupported_link' };
+    if (items.size + ++structuredCount > 2000) return { state: 'count_limit' };
+    return save({ url: u.href, local, name, image });
+  }
   async function finish(rows) {
     job.payloads = [];
     const refs = [],
       indices = new Map();
     rows.forEach((r, i) => {
-      if (!indices.has(r.text)) indices.set(r.text, []);
-      indices.get(r.text).push(i + 1);
+      if (!r.mid) return;
+      if (!indices.has(r.mid)) indices.set(r.mid, []);
+      indices.get(r.mid).push(i + 1);
     });
-    let remaining = Math.min(160 * MiB, job.remaining ?? 160 * MiB);
     for (const f of items.values()) {
       if (!active()) break;
-      const positions = [...new Set([...f.anchors].flatMap((t) => indices.get(t) || []))];
-      const meta = { name: f.name, rows: positions, state: f.state };
-      if (positions.length > 1) meta.ambiguous = true;
+      const positions = indices.get(f.mid) || [];
+      const meta = { name: f.name, rows: positions, state: f.state, mid: f.mid,
+        ordinal: f.ordinal, reference: f.reference };
       if (!positions.length) meta.state = 'unplaced';
-      else if (f.url) {
-        try {
-          const saved = remaining
-            ? await download(f, Math.min(64 * MiB, remaining))
-            : { state: 'size_limit' };
-          remaining -= saved.size || 0;
-          Object.assign(meta, saved);
-        } catch {
-          meta.state = 'unavailable';
-        }
-      }
+      else if (positions.length !== 1 || f.ambiguous || rows[positions[0] - 1].role !== f.role)
+        Object.assign(meta, { ambiguous: true, state: 'ambiguous' });
+      else if (f.url) Object.assign(meta, await save(f));
       refs.push(meta);
     }
     if (job.mediaCapped) refs.push({ name: '…', rows: [], state: 'count_limit' });
     return { refs, math: [...math] };
   }
-  job.media = { inspect, collectMath, finish, stop: () => abort.abort() };
+  job.media = { inspect, collectMath, finish, structured, stop: () => abort.abort() };
 })();

@@ -85,7 +85,9 @@ async function checkPopup(source, launch, unlocked) {
           url.pathname.endsWith('/original') ? original : demo });
       }
       if (!req.isNavigationRequest()) return route.abort();
-      return route.fulfill({ contentType: 'text/html;charset=utf-8', body:
+      return route.fulfill({ contentType: 'text/html;charset=utf-8',
+        headers: url.pathname === '/app/trusted' ? { 'Content-Security-Policy': "require-trusted-types-for 'script'" } : {},
+        body:
         '<title>Offline</title><main><user-query>问题<button><img alt="photo.png" ' +
         'src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=">' +
         '</button></user-query><model-response>' +
@@ -104,6 +106,38 @@ async function checkPopup(source, launch, unlocked) {
     };
     await open('/');
     await page.locator('#unsupported').waitFor();
+    if (unlocked) {
+      for (const path of ['/c/dock', '/app/trusted']) {
+        await open(path);
+        const pill = tab.locator('[data-threadpick-dock]');
+        await pill.waitFor();
+        await page.locator('#conversation').waitFor();
+        if (path.includes('trusted')) {
+          assert.ok(await tab.evaluate(() => {
+            try { document.createElement('div').innerHTML = 'blocked'; } catch { return true; }
+            return false;
+          }));
+        }
+        const box = await pill.boundingBox();
+        await pill.click({ position: { x: box.width - 14, y: box.height / 2 } });
+        await pill.waitFor({ state: 'detached' });
+        await page.waitForFunction(() => !document.querySelector('#dock').checked);
+        await page.check('#dock');
+        await pill.waitFor();
+        await pill.click();
+        for (let i = 0; i < 6; i++) await tab.keyboard.press('Tab');
+        await tab.keyboard.press('Enter');
+        await pill.waitFor({ state: 'detached' });
+        await page.click('#settings');
+        await page.check('#settings-dock');
+        await pill.waitFor();
+        await page.uncheck('#settings-dock');
+        await pill.waitFor({ state: 'detached' });
+        await page.check('#settings-dock');
+        await pill.waitFor();
+      }
+      console.log('PASS MV3 dock hide, popup sync and Trusted Types');
+    }
     await open('/c/' + demo.id + '?private=omit');
     const dock = tab.locator('html > div').first();
     await dock.waitFor();

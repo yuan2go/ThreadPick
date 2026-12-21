@@ -148,16 +148,17 @@ nav.branches{position:sticky;top:2rem;max-height:calc(100vh - 4rem);overflow:aut
   nav, .print-bar { display: none !important }
   header { margin-bottom: 6mm; border-bottom: 1pt solid black; padding-bottom: 4mm; break-inside: avoid }
   h1 { font-size: 20pt }
-  h1, h2, h3, summary, .code-block small { break-after: avoid }
+  h1, h2, h3, article > h2, summary, .code-block small { break-after: avoid }
   h2, small, a, summary { color: #111 }
-  article { padding: 3mm 0; break-inside: avoid }
+  article { padding: 3mm 0; break-inside: auto }
   .message { orphans: 3; widows: 3 }
   pre, .table { overflow: visible; max-width: 100% }
   pre, code { white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; font-size: 9pt }
   pre { padding: 3mm; border: 1px solid #cbd5e1; background: white; margin: 0 }
   table { width: 100%; table-layout: fixed; border-collapse: collapse }
   thead { display: table-header-group }
-  tr, blockquote, .code-block { break-inside: avoid }
+  tr, blockquote { break-inside: avoid }
+  .code-block { break-inside: auto }
   th, td { padding: 1.5mm; overflow-wrap: anywhere; border: 1px solid #94a3b8 }
   img { max-height: 230mm; object-fit: contain }
 }

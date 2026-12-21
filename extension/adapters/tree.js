@@ -28,12 +28,12 @@
     const role = m?.author?.role;
     if (!['user', 'assistant'].includes(role) || m.metadata?.is_hidden ||
         m.metadata?.is_visually_hidden_from_conversation ||
-        ['model_editable_context', 'user_editable_context'].includes(m.content?.content_type)) return false;
-    return role === 'user' || ((!m.recipient || ['all', 'user'].includes(m.recipient)) && m.channel !== 'analysis');
+        ['model_editable_context', 'user_editable_context', 'tool_result'].includes(m.content?.content_type)) return false;
+    return (!m.recipient || m.recipient === 'all') && (!m.channel || m.channel === 'final');
   }
 
   function isTurn(m) {
-    return visible(m) && !(m.author.role === 'assistant' && thoughts.has(m.content?.content_type));
+    return visible(m) && !thoughts.has(m.content?.content_type);
   }
 
   function preview(m) {

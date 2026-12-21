@@ -42,10 +42,12 @@ export async function traceBrowser(source, launch) {
       'trace.js',
       read('trace.js')
         .replaceAll('https://chatgpt.com', site)
-        .replace(
-          'async function load(id) {',
-          'async function load(id) {try{return await readPage(id)}catch(e){console.error(id,e.message);throw e}} async function readPage(id){',
-        )
+        .replace('event: phase => {', `event: phase => {
+          if (phase === 'zip.beforePack' && localStorage.getItem('pause')) {
+            localStorage.removeItem('pause');
+            document.title = 'fixture pause';
+            return new Promise(() => {});
+          }`)
         .replace("site+'/*'", "'http://127.0.0.1/*'")
         .replace("site + '/*'", "'http://127.0.0.1/*'"),
     );
@@ -75,7 +77,7 @@ export async function traceBrowser(source, launch) {
     server = createServer((req, res) => {
       const path = new URL(req.url, site).pathname;
       requests.push(path);
-      if (path === '/backend-api/files/content') {
+      if (path === '/backend-api/files/content' || path === '/backend-api/files/structured/content') {
         res.setHeader('Content-Type', 'application/octet-stream');
         return res.end(Buffer.alloc(210000, 241));
       }
@@ -91,6 +93,10 @@ export async function traceBrowser(source, launch) {
             parent,
             message: { id: 'm' + i, author: { role: name(i) }, content: { parts: [text(i)] } },
           };
+          if (i === 2) mapping.m2.message.metadata = { attachments: [{
+            id: 'structured', name: 'mapped.bin',
+            download_url: site + '/backend-api/files/structured/content?sig=do-not-save',
+          }] };
           parent = 'm' + i;
         }
         res.setHeader('Content-Type', 'application/json');
@@ -179,7 +185,8 @@ export async function traceBrowser(source, launch) {
       html.split('id="payload" type="application/json">')[1].split('</script>')[0],
     );
     const result = readExport(markdown, 'leaf');
-    console.log('Loopback lineage', requests, report.layers, report.warnings);
+    assert(requests.includes('/backend-api/files/structured/content'));
+    assert(html.includes('download="mapped.bin"'));
     assert.deepEqual(calls, ['leaf', 'middle', 'root']);
     assert.equal(report.layers.length, 3);
     assert.equal(report.checkedMarkdownRows, 8);
@@ -202,6 +209,26 @@ export async function traceBrowser(source, launch) {
     assert.equal(sourcePage.url(), site + '/c/leaf');
     assert(!ctx.pages().some((p) => [site + '/c/root', site + '/c/middle'].includes(p.url())));
     console.log('PASS MV3 lineage: three tabs, UI and mapping, no tail, binary file, math, ZIP');
+    const interrupted = await ctx.newPage();
+    await controller.evaluate(() => localStorage.setItem('pause', '1'));
+    await interrupted.goto(origin + '/trace.html#' + tab + '/leaf');
+    await interrupted.waitForFunction(() => document.title === 'fixture pause', null, { timeout: 105000 });
+    await interrupted.close();
+    await controller.waitForFunction(async () => {
+      const { traceJobs } = await import('./trace-store.js');
+      const jobs = await traceJobs();
+      return jobs.length === 1 && !jobs[0].busy && jobs[0].count === 3;
+    }, null, { timeout: 40000, polling: 500 });
+    requests.length = 0;
+    const resume = controller.waitForEvent('download', { timeout: 30000 });
+    await controller.goto(origin + '/trace.html#' + tab + '/leaf');
+    const resumed = readFileSync(await (await resume).path());
+    assert(!requests.some(p => p.startsWith('/backend-api/')));
+    assert.equal((await controller.locator('#result').innerText()).match(/已核验并复用/g)?.length, 3);
+    assert(zip.equals(resumed), 'A resumed archive must be byte-identical to a full scan');
+    await controller.locator('#again').waitFor();
+    await controller.goto(origin + '/inspect.html');
+    console.log('PASS MV3 IndexedDB: closed controller, 3 reused, no API or file reads, byte-identical ZIP');
     fallback = true;
     calls.length = 0;
     const retry = controller.waitForEvent('download', { timeout: 105000 });

@@ -131,7 +131,9 @@ async function start() {
   showDock(prefs.dockEnabled !== false);
   for (const key of ['dock', 'settings-dock']) on(key, () => {
     showDock(el(key).checked);
-    save({ dockEnabled: el(key).checked });
+    const enabled = el(key).checked;
+    save({ dockEnabled: enabled });
+    if (target) chrome.tabs.sendMessage(tab.id, { type: 'threadpick-dock-toggle', enabled }).catch(() => {});
   }, 'change');
   for (const [id, feature] of Object.entries(toggles)) {
     on(id, () => {

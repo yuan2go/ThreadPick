@@ -1,4 +1,4 @@
-/* ThreadPick 0.7.0 · ChatGPT 对话导出 | 按当前打开的一个会话导出 Markdown。
+/* ThreadPick 0.7.1 · ChatGPT 对话导出 | 按当前打开的一个会话导出 Markdown。
    仅处理网页渲染的内容。无网络接口调用、无第三方脚本、无凭据读取。
    普通扫描 → 反向慢扫 → 顺序比对 → 定点补扫 → 下载一份文件。 */
 void (function localChatMarkdown() {
@@ -581,7 +581,7 @@ void (function localChatMarkdown() {
             const value=extract(row.el,row.role,['未分类正文','正文样式','连续正文'].includes(row.mode));
             const text=clean(value.text);
             bodies.set(row,{...value,text});
-            if(media)try{media.inspect(row.el,row.role,text)}catch{value.flags.push('文件标记读取失败')}
+            if(media)try{media.inspect(row.el,row.role,text,{mid:row.mid})}catch{value.flags.push('文件标记读取失败')}
           }catch{bodies.set(row,{text:'',flags:['正文转换失败']})}
         }
         return bodies.get(row);
@@ -1026,7 +1026,7 @@ void (function localChatMarkdown() {
     const top=make(box,'div','',flex);
     const caption=make(top,'strong',cut(getTitle(),20),'font-size:15px');
     const close=make(top,'button','关闭','border:0;background:none;color:#435e5e;cursor:pointer;font-size:13px;padding:4px');
-    make(box,'div','v0.7.0 · 当前会话 '+id,'font:12px/1.6 monospace;color:#506565;margin:6px 0;user-select:all');
+    make(box,'div','v0.7.1 · 当前会话 '+id,'font:12px/1.6 monospace;color:#506565;margin:6px 0;user-select:all');
     const line=make(box,'div','','background:#e7eeed;height:5px;border-radius:6px;margin:10px 0');
     const progress=make(line,'div','','height:5px;background:#007762;border-radius:6px;width:1%;transition:width .15s');
     const state=make(box,'div','','margin:6px 0;color:#066c5b;font-weight:650');
@@ -1076,7 +1076,7 @@ void (function localChatMarkdown() {
     return {host,close,state,details,tip,stop,again,manual,download,progress,diagText,caption,pause,resume,checkpoint,restore,file,message,summary,oneClick,discard,bundle,auditFile};
   }
   function diagnostics(){
-    return 'ThreadPick 0.7.0  范围 '+diag.scopes+'  滚动高度 '+diag.height+'\n标记 '+diag.markers+'  语义容器 '+diag.articles+'  正文样式 '+diag.prose+'  操作区 '+diag.buttons+'\n单次最多识别 '+diag.blocks+' 个区块\n'+[...diag.strategy].join(' / ');
+    return 'ThreadPick 0.7.1  范围 '+diag.scopes+'  滚动高度 '+diag.height+'\n标记 '+diag.markers+'  语义容器 '+diag.articles+'  正文样式 '+diag.prose+'  操作区 '+diag.buttons+'\n单次最多识别 '+diag.blocks+' 个区块\n'+[...diag.strategy].join(' / ');
   }
   const ui=createPanel();
   let running=false,cancel=false,closed=false,paused=false,pending=null;
@@ -1322,7 +1322,7 @@ void (function localChatMarkdown() {
     function offerSummary(report){
       const rows=report?.rows||[];
       const counts=report?.counts||[normal.records.length,slow.records.length];
-      const summary={version:'0.7.0',state:!report?'interrupted':report.findings.length?'review':'scanned',
+      const summary={version:'0.7.1',state:!report?'interrupted':report.findings.length?'review':'scanned',
         phase,forward:counts[0],reverse:counts[1],checkedPositions:report?.tries||0,
         firstComparison:report?.initial||null,blocks:rows.length,
         users:rows.filter(r=>r.role==='user').length,assistants:rows.filter(r=>r.role==='assistant').length,
@@ -1396,7 +1396,7 @@ void (function localChatMarkdown() {
       report.notes.push('一键验收 · '+conclusion+'。'+overview,scope);
       if(verified)report.notes.push(cpLabel+'。');
       const record={
-        format:'ThreadPickAuditReport/1',version:'0.7.0',state:statusCode,conclusion,scope,independentReference:false,
+        format:'ThreadPickAuditReport/1',version:'0.7.1',state:statusCode,conclusion,scope,independentReference:false,
         checkpoint:{status:cpStatus,reason,detail:cpLabel,reloaded:job.step==='resume',
           count:job.count||0,scrollPercent:job.count?Math.round(job.ratio*100):null,
           matchesA,matchesB,continued:!!seed&&second.forward>job.count},

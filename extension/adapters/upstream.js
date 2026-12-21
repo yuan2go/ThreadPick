@@ -1,60 +1,19 @@
 // This adapter resolves IDs only. Authenticated requests stay in chatgpt.js.
 globalThis.threadPickUpstream = (() => {
   const valid = id => typeof id === 'string' && /^[\w-]{1,150}$/.test(id);
-  const marker = /^(?:Branched from|Continued from|接续自|分支自|从以下对话分支)\s*[:：]?\s*/i;
   // Fallback mapping keys (e.g. "answer") are local to a single document.
   const identified = new WeakSet();
 
-  function linkId(raw) {
-    if (!raw || !/^(?:https:\/\/[^/]+)?\/c\/[\w-]{1,150}\/?(?:[?#][^\s]*)?$/.test(raw)) return;
-    try {
-      const url = new URL(raw, location.origin);
-      if (url.origin === location.origin && !url.username && !url.password) return url.pathname.split('/')[2];
-    } catch { /* Invalid links are not lineage evidence. */ }
-  }
-
-  function markers(path, page) {
-    const ids = new Set();
-    function add(raw) {
-      const id = linkId(raw);
-      if (valid(id)) ids.add(id);
-    }
-    // Only accept a standalone marker. Do not mine prose, code blocks or ordinary links.
-    for (const { message } of path) {
-      const c = message.content;
-      if (!globalThis.threadPickTurns.isTurn(message) || c?.content_type === 'code') continue;
-      const parts = c?.parts ?? [c?.text];
-      if (!Array.isArray(parts) || parts.length !== 1) continue;
-      const text = typeof parts[0] === 'string' ? parts[0] : parts[0]?.text;
-      if (parts[0]?.content_type === 'code' || parts[0]?.type === 'code' ||
-          typeof text !== 'string' || text.length > 2048) continue;
-      const line = text.trim(), link = line.match(/^\[([^\]\n]*)\]\((\S+)\)$/);
-      if (link && marker.test(link[1])) add(link[2]);
-      else if (marker.test(line)) {
-        const rest = line.replace(marker, '');
-        add(rest.match(/^\[[^\]\n]*\]\((\S+)\)$/)?.[1] || rest);
-      }
-    }
-    if (page) {
-      for (const a of document.querySelectorAll('main a[href], [role="banner"] a[href], [data-testid*="branch"] a[href]')) {
-        if (a.closest('[data-message-author-role],pre,code,nav,aside')) continue;
-        const banner = a.parentElement;
-        if (marker.test(a.textContent.trim()) || (banner?.childElementCount === 1 &&
-            marker.test(banner.textContent.trim()))) add(a.getAttribute('href'));
-      }
-    }
-    return [...ids];
-  }
-
-  function relation(doc, path, page) {
+  function relation(doc, path) {
     const ref = doc.branched_from ?? doc.forked_from;
     const fields = obj => [obj?.parent_conversation_id, obj?.branched_from_conversation_id,
       obj?.source_conversation_id].filter(id => id != null);
     let ids = fields(doc);
     if (typeof ref === 'string') ids.push(ref);
     else if (ref?.conversation_id != null) ids.push(ref.conversation_id);
-    if (!ids.length) ids = Object.values(doc.mapping).flatMap(node => fields(node?.message?.metadata));
-    if (!ids.length) ids = markers(path, page);
+    // Only the selected path is authority. Prose, banners and sibling edits aren't.
+    if (!ids.length) ids = path.flatMap(({ message }) =>
+      globalThis.threadPickTurns.isTurn(message) ? fields(message.metadata) : []);
     if (!ids.length) return {};
     if (ids.some(id => !valid(id)) || new Set(ids).size > 1) return { error: '父会话 ID 无效或冲突' };
     const point = doc.branch_point_message_id ?? doc.branched_from_message_id ??

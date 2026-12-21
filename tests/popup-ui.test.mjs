@@ -34,7 +34,8 @@ test('popup CSP and packaged MV3 resources', () => {
     }
   }
   for (const file of ['popup.css', 'content/floating-dock.js', 'print.js']) {
-    assert.doesNotMatch(read(file), /https?:\/\/|<script|\son\w+\s*=/i);
+    const code = read(file).replace("createElementNS('http://www.w3.org/2000/svg', tag)", '');
+    assert.doesNotMatch(code, /https?:\/\/|<script|\son\w+\s*=/i);
   }
   const manifest = JSON.parse(read('manifest.json'));
   assert.deepEqual(manifest.icons, manifest.action.default_icon);
@@ -232,6 +233,15 @@ test('unsupported URL hides all conversation controls', async t => {
   assert.equal(el('unsupported').hidden, false);
   assert.deepEqual([...el('unsupported').querySelectorAll('a')].map(a => a.href),
     ['https://chatgpt.com/', 'https://gemini.google.com/']);
+});
+
+test('dock avoids Trusted Types sinks and print permits long articles across pages', () => {
+  assert.doesNotMatch(read('content/floating-dock.js'), /innerHTML|outerHTML|insertAdjacentHTML/);
+  const print = read('popup-html.js').split('@media print')[1];
+  assert.match(print, /article \{ padding: 3mm 0; break-inside: auto/);
+  assert.match(print, /article > h2, summary, .code-block small \{ break-after: avoid/);
+  assert.match(print, /tr, blockquote \{ break-inside: avoid/);
+  assert.match(print, /\.code-block \{ break-inside: auto/);
 });
 
 test('closed dock tracks SPA navigation, user preference and Free PDF gate', async t => {

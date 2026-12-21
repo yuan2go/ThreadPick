@@ -601,7 +601,7 @@ test('partial trace keeps successful layers on failure, loop and ten-parent cap'
   assert.equal(deep.calls.at(-1), 'P10');
 });
 
-test('only strict IDs and explicit same-origin branch markers can initiate a parent request', async () => {
+test('only structured IDs on the chosen path can initiate a parent request', async () => {
   for (const id of ['../B','//evil.test/c/B','B?secret', 'B'.repeat(151), 123, ['B']]) {
     const f = mockChain({ C: chain('C', id, [['c','分支自 /c/B']]) });
     assert.equal((await f.run(trace)).partial, true);
@@ -618,9 +618,15 @@ test('only strict IDs and explicit same-origin branch markers can initiate a par
     ['子会话', '<div>Branched from <a href="/c/B">原会话</a></div>']]) {
     const f = mockChain({ C: chain('C', null, [['c',text]]), B: chain('B',null,[['b','原文']]) }, body);
     await f.run(trace);
-    assert.deepEqual(f.calls, ['session', 'C', 'B']);
+    assert.deepEqual(f.calls, ['session', 'C']);
     assert.deepEqual(f.bad, []);
   }
+  const inactive = chain('C', null, [['c', '当前']]);
+  inactive.mapping.other = { parent: null, message: { author: { role: 'assistant' },
+    metadata: { parent_conversation_id: 'B' }, content: { parts: ['旁支'] } } };
+  const sibling = mockChain({ C: inactive });
+  await sibling.run(trace);
+  assert.deepEqual(sibling.calls, ['session', 'C']);
   const f = mockChain(upstreamDocs());
   const target = identify(f.window.location.href);
   await assert.rejects(f.window.threadPickChatGPT(target, text => {
