@@ -4,6 +4,8 @@ import { readFileSync, readdirSync } from 'node:fs';
 import { JSDOM } from 'jsdom';
 import { identify, toMarkdown, filename, validate } from '../extension/adapters/schema.js';
 import { toHTML, safeSource } from '../extension/popup-html.js';
+import * as exporter from '../extension/export.js';
+import { archive } from '../extension/archive.js';
 import { readExport } from '../extension/reader.js';
 
 const source = name => readFileSync('extension/' + name, 'utf8');
@@ -305,9 +307,9 @@ test('Gemini respects loading, the round cap and navigation during reads', async
   root.scrollTop = 27;
   window.setTimeout = cb => queueMicrotask(cb);
   const conv = await run();
-  assert.equal(progress.length, 40);
+  assert.equal(progress.length, 200);
   assert.equal(conv.messages.length, 2);
-  assert.match(conv.warnings[0], /40 次/);
+  assert.match(conv.warnings[0], /200 次/);
   assert.equal(readExport(toMarkdown(conv, { indexed: true })).partial, true);
   assert.equal(root.scrollTop, 27);
   window.setTimeout = cb => {
@@ -323,39 +325,32 @@ test('popup copy retries with a fresh click, honors thinking and rejects a chang
   const page = new JSDOM('<title>Test</title>', { url: chat, runScripts: 'outside-only' }).window;
   const popup = new JSDOM(source('popup.html')).window;
   const el = id => popup.document.getElementById(id);
-  let requests = 0, attempts = 0, copied = '', listen;
+  let requests = 0, attempts = 0, copied = '', pending;
   page.AbortSignal = AbortSignal;
   page.fetch = async url => {
     requests++;
     return json(200, url.endsWith('session') ? { accessToken: 'fixture-token' } : conversation());
   };
-  page.chrome = { runtime: { sendMessage: async msg => {
-    let ack;
-    listen(msg, { id: 'local', tab: { id: 17 }, documentId: 'fixture', frameId: 0 }, value => { ack = value; });
-    return ack;
-  } } };
+  const capture = page.eval('(' + exporter.capture.toString() + ')');
+  for (const name of ['dom','tree','upstream','chatgpt']) page.eval(source('adapters/' + name + '.js'));
   const chrome = {
     storage: { local: { get: async () => ({}), set: async () => {} }, onChanged: { addListener() {} } },
     tabs: { sendMessage: async () => null, query: async () => [{ id: 17, url: page.location.href, title: 'Test' }] },
-    runtime: { id: 'local', onMessage: {
-      addListener: f => { listen = f; },
-      removeListener: f => { assert.equal(listen, f); listen = null; },
+    runtime: { sendMessage: async ({ type, target, tabId, requestId, format, options }) => {
+      assert.equal(tabId, 17);
+      if (type === 'threadpick-export-status') return pending;
+      if (type === 'threadpick-export-copied') { pending = null; return; }
+      assert.equal(type, 'threadpick-start-export');
+      const data = await capture(target, options.includeThinking, null, null, { ...options, inspectOnly: format === 'inspect' });
+      assert.doesNotMatch(JSON.stringify(data), /fixture-token/);
+      if (!options.includeThinking) assert.doesNotMatch(JSON.stringify(data), /中间思路/);
+      if (format === 'inspect') return { requestId, info: data };
+      const users = data.messages.filter(m => m.role === 'user').length;
+      pending = { requestId, stats: { users, assistants: data.messages.length - users, rounds: users,
+        title: data.title, source: data.source }, text: exporter.report(data, data.messages.length),
+        payload: { md: exporter.toMarkdown(data, options) } };
+      return pending;
     } },
-    scripting: {
-      executeScript: async ({ target, files, func, args, world }) => {
-        assert.equal(world, 'ISOLATED');
-        assert.equal(target.tabId, 17);
-        if (files) {
-          for (const file of files) page.eval(source(file));
-          return [{ documentId: 'fixture' }];
-        }
-        assert.deepEqual(target.documentIds, ['fixture']);
-        const result = await page.eval('(' + func.toString() + ')')(...args);
-        assert.doesNotMatch(JSON.stringify(result), /fixture-token/);
-        if (!args[1]) assert.doesNotMatch(JSON.stringify(result), /中间思路/);
-        return [{ result: structuredClone(result) }];
-      },
-    },
   };
   const clipboard = { writeText: async text => {
     if (!attempts++) throw Error('activation expired');
@@ -396,16 +391,7 @@ test('popup copy retries with a fresh click, honors thinking and rejects a chang
   assert.equal(attempts, 1, 'must not retry stale clipboard text');
   assert.equal(requests, 6);
   assert.equal(el('copy').disabled, false);
-  assert.equal(listen, null);
   page.history.replaceState(null, '', chat);
-  let responses = 0;
-  const acknowledge = page.chrome.runtime.sendMessage;
-  page.chrome.runtime.sendMessage = async msg => ++responses === 1 ? acknowledge(msg) : undefined;
-  await copy();
-  assert.equal(requests, 7, 'no bearer request after popup closes during auth');
-  assert.match(el('status').textContent, /已关闭/);
-  assert.equal(listen, null);
-  page.chrome.runtime.sendMessage = acknowledge;
   page.fetch = async url => {
     requests++;
     if (url.endsWith('session')) return json(200, { accessToken: 'fixture-token' });
@@ -657,11 +643,12 @@ test('local fallback keys cannot drop a child turn, and sparse inherited IDs kee
   assert.deepEqual(sparse.messages.map(m => m.id), ['a','b','c','z']);
 });
 
-test('popup cancellation at an upstream boundary aborts before sending the next Bearer request', async () => {
+test('manual stop at an upstream boundary aborts before sending the next Bearer request', async () => {
   const f = mockChain(upstreamDocs());
+  const controller = new AbortController();
   await assert.rejects(f.window.threadPickChatGPT(identify(f.window.location.href), async text => {
-    if (text.includes('第 2 层')) throw Error('弹窗已关闭');
-  }, undefined, trace), /弹窗已关闭/);
+    if (text.includes('第 2 层')) controller.abort();
+  }, undefined, { ...trace, signal: controller.signal }), { name: 'AbortError' });
   assert.deepEqual(f.calls, ['session', 'C', 'B']);
 });
 
@@ -684,6 +671,229 @@ test('popup filters every branch without exposing skipped prompts or indexing al
   const selected = out.selectMessages(single, { assistant: true });
   assert.doesNotMatch(out.toMarkdown(selected), /改用 Python/);
   assert.match(out.toHTML(selected), /href="#m0"/);
+});
+
+const mediaDOM = '<user-query><button><img alt="cat.png" src="data:image/png;base64,iVBORw0KGgo="></button></user-query>' +
+  '<model-response><code-execution><pre>internal_python()</pre></code-execution>' +
+  '<details><summary>代码执行</summary><pre>print(debug)</pre></details>' +
+  '<pre><code class="language-python">print(answer)</code></pre><button>复制</button></model-response>' +
+  '<user-query><button class="attachment-chip">report.pdf</button></user-query><model-response>答</model-response>' +
+  '<user-query>检查一下<span role="button" data-url="/files/table.csv">table.csv</span></user-query>' +
+  '<model-response>结果<div data-canvas>const a = 42</div></model-response>';
+
+test('Gemini keeps image-only and file-only prompts, hiding execution traces but not answer code', async () => {
+  const { window, run } = fixture(gem, mediaDOM);
+  window.setTimeout = queueMicrotask;
+  const conv = await run();
+  assert.deepEqual(conv.messages.map(m => m.role), ['user','assistant','user','assistant','user','assistant']);
+  const [image, answer, pdf, , csv] = conv.messages;
+  assert.equal(image.media[0].name, 'cat.png');
+  assert.match(image.media[0].src, /^data:image/);
+  assert.deepEqual(pdf.attachments, ['report.pdf']);
+  assert.deepEqual(csv.attachments, ['table.csv']);
+  assert.equal(csv.content, '检查一下');
+  assert.match(answer.thinking, /internal_python[\s\S]*print\(debug\)/);
+  assert.match(answer.content, /python\nprint\(answer\)/);
+  assert.doesNotMatch(toMarkdown(conv), /internal_python|debug|复制|base64/);
+  assert.match(toMarkdown(conv, { includeThinking: true }), /internal_python/);
+  assert.match(toHTML(conv), /report\.pdf/);
+});
+
+test('Gemini loads all 220 turns over 55 prepends and waits for three stable top rounds', async () => {
+  const { window, run, progress } = fixture(gem, '<section></section>');
+  const box = window.document.querySelector('section');
+  let top = 420, first = 221, loads = 0;
+  function prepend(n) {
+    let html = '';
+    for (let i = first - n; i < first; i++) {
+      html += `<user-query>问${i}</user-query><model-response>答${i}</model-response>`;
+    }
+    first -= n;
+    box.insertAdjacentHTML('afterbegin', html);
+  }
+  prepend(3);
+  Object.defineProperties(box, {
+    clientHeight: { value: 200 },
+    scrollHeight: { get: () => box.children.length * 50 },
+    scrollTop: { get: () => top, set(value) {
+      top = value;
+      if (!top && first > 1) { loads++; prepend(Math.min(first - 1, 4)); }
+    } },
+  });
+  window.setTimeout = queueMicrotask;
+  const conv = await run();
+  assert.equal(loads, 55);
+  assert.equal(progress.length, 58);
+  assert.equal(top, 420);
+  assert.deepEqual(conv.warnings, []);
+  assert.deepEqual(conv.messages.map(m => m.content),
+    Array.from({ length: 220 }, (_, i) => ['问' + (i+1), '答' + (i+1)]).flat());
+});
+
+test('Gemini abort interrupts the wait, restores the viewport and enforces a wall clock deadline', async () => {
+  const { window, run } = fixture(gem, '<user-query>question</user-query>');
+  const root = window.document.documentElement;
+  root.scrollTop = 128;
+  const ctrl = new AbortController();
+  const result = run({ signal: ctrl.signal });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(root.scrollTop, 0);
+  ctrl.abort();
+  await assert.rejects(result, { name: 'AbortError' });
+  assert.equal(root.scrollTop, 128);
+  let now = 0;
+  window.Date.now = () => now;
+  window.setTimeout = cb => { now += 181000; cb(); };
+  assert.match((await run()).warnings[0], /180 秒/);
+});
+
+function unzipStored(bytes, id = 'test') {
+  const files = new Map();
+  let i = 0;
+  while (bytes.readUInt32LE(i) === 0x04034b50) {
+    assert.equal(bytes.readUInt16LE(i + 8), 0);
+    const size = bytes.readUInt32LE(i + 18);
+    const start = i + 30 + bytes.readUInt16LE(i + 26);
+    const name = bytes.toString('utf8', i + 30, start);
+    assert.ok(name.split('/')[0].endsWith('-' + id));
+    files.set(name.slice(name.indexOf('/') + 1), bytes.subarray(start, start + size));
+    i = start + size;
+  }
+  assert.equal(bytes.readUInt32LE(i), 0x02014b50);
+  return files;
+}
+
+test('ZIP preserves local assets, Canvas, hashes and failed placeholders without fetching remote URLs', async t => {
+  const { window, run } = fixture(gem, mediaDOM +
+    '<user-query><button><img alt="expired" src="https://other.invalid/file?sig=PRIVATE"></button>' +
+    '<a download="bad.pdf" href="/files/expired?sig=PRIVATE">bad.pdf</a>' +
+    '<a download="large.zip" href="/files/large">large.zip</a>' +
+    '<a download="auth.txt" href="/api/auth/session">auth.txt</a></user-query>');
+  window.setTimeout = queueMicrotask;
+  const conv = await run();
+  const original = fetch;
+  const calls = [];
+  t.mock.method(globalThis, 'fetch', async (url, opts) => {
+    if (url.startsWith('data:')) return original(url, opts);
+    calls.push([url, opts.mode, opts.redirect, opts.headers]);
+    if (url.includes('expired')) return new Response('expired', { status: 403 });
+    if (url.includes('large')) return new Response('data', { headers: { 'content-length': 16 * 1024 * 1024 } });
+    return new Response('a,b');
+  });
+  const blob = await archive(conv);
+  assert.equal(calls.length, 3);
+  for (const [url, mode, redirect, headers] of calls) {
+    assert.equal(new URL(url).origin, new URL(gem).origin);
+    assert.deepEqual([mode, redirect, headers], ['same-origin','error',undefined]);
+  }
+  const files = unzipStored(Buffer.from(await blob.arrayBuffer()));
+  const manifest = JSON.parse(files.get('manifest.json'));
+  assert.equal(manifest.failed.length, 5);
+  assert.equal(conv.warnings.length, 5);
+  assert.match(conv.warnings.join(' '), /15 MiB/);
+  assert.equal(files.get('assets/03_Canvas.txt').toString(), 'const a = 42');
+  assert.equal(files.get('assets/02_table.csv').toString(), 'a,b');
+  assert.equal(files.get('assets/01_cat.png').toString('base64'), 'iVBORw0KGgo=');
+  assert.match(files.get('conversation.md').toString(), /!\[cat\.png\]\(assets\/01_cat\.png\)/);
+  assert.match(files.get('conversation.md').toString(), /report\.pdf/);
+  assert.match(files.get('conversation.html').toString(), /src="assets\/01_cat.png"/);
+  assert.match(files.get('conversation.html').toString(), /href="assets\/03_Canvas.txt"/);
+  assert.doesNotMatch(Buffer.concat([...files.values()]).toString(), /PRIVATE|internal_python|base64/);
+  assert.equal(manifest.files.length, files.size - 1);
+  for (const { path, size, sha256 } of manifest.files) {
+    const bytes = files.get(path);
+    assert.equal(bytes.length, size);
+    assert.equal(Buffer.from(await crypto.subtle.digest('SHA-256', bytes)).toString('hex'), sha256);
+  }
+});
+
+test('ChatGPT ZIP pairs DOM images by message ID and records inaccessible API media', async () => {
+  const { window, run } = fixture(chat,
+    '<div data-message-author-role="assistant" data-message-id="a4"><img alt="chart" src="data:image/png;base64,YQ=="></div>' +
+    '<div data-message-author-role="assistant" data-message-id="branch4"><img alt="unrelated" src="/other"></div>');
+  const doc = conversation();
+  doc.mapping.u1.message.metadata.attachments[0].download_url = 'data:application/pdf;base64,Yg==';
+  doc.mapping.a7.message.content.parts.push({ type: 'image_asset_pointer', asset_pointer: 'file-service://private' });
+  window.fetch = async url => json(200, url.endsWith('/session') ? { accessToken: 'fixture-token' } : doc);
+  const conv = await run({ archive: true });
+  const files = unzipStored(Buffer.from(await (await archive(conv)).arrayBuffer()), 'demo');
+  assert.equal(files.get('assets/01_笔记.pdf').toString(), 'b');
+  assert.equal(files.get('assets/02_chart.png').toString(), 'a');
+  assert.equal(JSON.parse(files.get('manifest.json')).failed.length, 1);
+  assert.doesNotMatch(Buffer.concat([...files.values()]).toString(), /fixture-token|unrelated|private|secret/);
+});
+
+test('action dispatch survives a closed popup, rejects duplicate starts, restores on stop and clears stale copies', async t => {
+  const { window } = fixture(gem, '<user-query>question</user-query><model-response>answer</model-response>');
+  const target = identify(gem), tabId = 17, listeners = [], worker = [];
+  const getURL = file => 'chrome-extension://fixture/' + file;
+  const popup = { id: 'fixture', url: getURL('popup.html') };
+  const sender = { id: 'fixture', url: gem, frameId: 0, tab: { id: tabId } };
+  const deliver = (list, msg, from) => new Promise(resolve => {
+    for (const fn of list) if (fn(msg, from, resolve)) return;
+    resolve(null);
+  });
+  let module, count = 0, loading = true;
+  const chrome = {
+    action: { onClicked: { addListener() {} } },
+    runtime: { id: 'fixture', getURL, onMessage: { addListener: fn => worker.push(fn) },
+      sendMessage: msg => deliver(worker, msg, sender) },
+    scripting: { executeScript: async ({ files, target, args, world }) => {
+      assert.equal(world, 'ISOLATED');
+      if (files) return [{ documentId: 'doc' }];
+      assert.equal(target.documentIds[0], 'doc');
+      return [{ result: module.start(args[0]) }];
+    } },
+    tabs: { get: async () => ({ url: gem, active: false }),
+      sendMessage: async (_, msg) => deliver(listeners, msg, { id: 'fixture' }) },
+  };
+  window.chrome = chrome;
+  window.eval(source('action.js'));
+  chrome.runtime.onMessage = { addListener: fn => listeners.push(fn) };
+  const root = window.document.documentElement;
+  root.scrollTop = 77;
+  const waits = [];
+  window.setTimeout = cb => loading ? waits.push(cb) : queueMicrotask(cb);
+  window.HTMLAnchorElement.prototype.click = function () {
+    assert.match(this.download, /\.md$/);
+    URL.revokeObjectURL(this.href);
+    count++;
+  };
+  for (const [key, value] of Object.entries({ chrome, document: window.document, location: window.location,
+    addEventListener: window.addEventListener.bind(window), threadPickGemini: window.threadPickGemini })) {
+    const old = Object.getOwnPropertyDescriptor(globalThis, key);
+    Object.defineProperty(globalThis, key, { value, configurable: true });
+    t.after(() => old ? Object.defineProperty(globalThis, key, old) : delete globalThis[key]);
+  }
+  // Don't keep the test process alive for Blob URL and progress-bar cleanup.
+  const timer = globalThis.setTimeout;
+  t.mock.method(globalThis, 'setTimeout', (fn, ms) => timer(fn, ms).unref());
+  module = await import('../extension/task.js?lifecycle');
+  const send = (type, requestId, format = 'md') => deliver(worker,
+    { type: 'threadpick-' + type, requestId, tabId, target, format, options: {} }, popup);
+  const tick = () => new Promise(resolve => setImmediate(resolve));
+  assert.equal((await send('start-export', 'first')).running, true);
+  await tick();
+  assert.equal(root.scrollTop, 0, JSON.stringify(await send('export-status')));
+  assert.equal(root.lastElementChild.shadowRoot, null);
+  assert.match((await send('export-status')).text, /Gemini/);
+  assert.match((await send('start-export', 'duplicate')).error, /正在读取/);
+  await send('export-stop', 'first');
+  await tick();
+  assert.equal(root.scrollTop, 77);
+  assert.equal(count, 0);
+  loading = false;
+  await send('start-export', 'second');
+  await tick(); // No popup listeners or progress acknowledgements.
+  assert.equal(count, 1);
+  assert.equal((await send('export-status')).running, false);
+  await send('start-export', 'copy', 'copy');
+  await tick();
+  assert.match((await send('export-status', 'copy')).payload.md, /question/);
+  assert.equal((await send('export-status', 'other')).payload, undefined);
+  window.history.pushState(null, '', '/app/changed');
+  assert.equal(await send('export-status', 'copy'), null);
+  window.close();
 });
 
 test('MV3 references, PNG sizes, disk tree and Vite downloads list agree', () => {

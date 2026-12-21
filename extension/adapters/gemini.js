@@ -7,9 +7,25 @@ globalThis.threadPickGemini = (() => {
     '[data-role="user"],[data-role="model"],[data-role="assistant"]';
   const loading = '[aria-busy="true"],[role="progressbar"],mat-spinner,mat-progress-spinner,' +
     '.loading,.loading-indicator,[data-loading="true"]';
-  const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+  const maxRounds = 200, maxDuration = 180000;
+  function wait(ms, signal) {
+    return new Promise((resolve, reject) => {
+      function cancel() {
+        clearTimeout(timer);
+        reject(new DOMException('已停止导出', 'AbortError'));
+      }
+      let timer;
+      if (signal?.aborted) return cancel();
+      signal?.addEventListener('abort', cancel, { once: true });
+      timer = setTimeout(() => {
+        signal?.removeEventListener('abort', cancel);
+        resolve();
+      }, ms);
+    });
+  }
   const same = (a, b) => a.role === b.role && a.id === b.id &&
-    a.content === b.content && a.thinking === b.thinking;
+    a.content === b.content && a.thinking === b.thinking &&
+    JSON.stringify(a.attachments) === JSON.stringify(b.attachments);
   const equal = (a, b) => a.length === b.length && a.every((m, i) => same(m, b[i]));
 
   function positions(rows) {
@@ -68,7 +84,8 @@ globalThis.threadPickGemini = (() => {
   }
 
   return async function capture(target, progress, current = () =>
-    location.origin + location.pathname.replace(/\/$/, '') === target.url) {
+    location.origin + location.pathname.replace(/\/$/, '') === target.url, { signal } = {}) {
+    const deadline = Date.now() + maxDuration;
     const root = document.querySelector('main,[role="main"]') || document;
     const nodes = () => messageNodes(root, selector);
     const initial = nodes();
@@ -86,7 +103,8 @@ globalThis.threadPickGemini = (() => {
     const bottomGap = () => height - scroller.scrollTop - (last.getBoundingClientRect().bottom - viewTop());
     let descending = last.getClientRects().length && bottomGap() > viewport;
     try {
-      for (let round = 1; round <= 40 && stable < 3; round++) {
+      for (let round = 1; round <= maxRounds && stable < 3 && Date.now() < deadline; round++) {
+        signal?.throwIfAborted();
         if (!current()) throw Error('会话已切换，请重新打开扩展。');
         await progress('正在滚动加载 Gemini 历史消息… 第 ' + round + ' 次，已找到 ' + history.length + ' 条');
         const step = Math.max(1, Math.floor(viewport * 0.75));
@@ -96,7 +114,8 @@ globalThis.threadPickGemini = (() => {
         const before = busy(root);
         if (descending) scroller.scrollTop += step;
         else scroller.scrollTop = incremental ? Math.max(0, scroller.scrollTop - step) : 0;
-        await wait(900);
+        await wait(Math.min(800, Math.max(0, deadline - Date.now())), signal);
+        signal?.throwIfAborted();
         if (!current() || !root.isConnected || !scroller.isConnected) {
           throw Error('会话已切换或重新加载，请重新打开扩展。');
         }
@@ -116,12 +135,19 @@ globalThis.threadPickGemini = (() => {
         }
         first = list[0];
         last = list.at(-1);
+        const previous = history.length;
         if (!unchanged) history = merge(history, next);
-        stable = unchanged && h === height && !before && !descending && scroller.scrollTop <= 1 ? stable + 1 : 0;
-        page = next;
+        else next.forEach((row, i) => {
+          // A lazy preview URL can resolve without changing the message text.
+          if (row.media) page[i].media = row.media;
+        });
+        stable = unchanged && previous === history.length && h === height && !before &&
+          !descending && scroller.scrollTop <= 1 ? stable + 1 : 0;
+        if (!unchanged) page = next;
         height = h;
       }
-      if (stable < 3) warnings.add('已达到 40 次加载上限，可能缺少历史消息，请核对会话首尾。');
+      if (stable < 3) warnings.add('已达到 ' + (Date.now() >= deadline ? '180 秒' : '200 次') +
+        '加载上限，可能缺少历史消息，请核对会话首尾。');
       return { source: 'dom', title: document.title, messages: assignIds(history),
         partial: warnings.size > 0, warnings: [...warnings] };
     } finally {

@@ -113,3 +113,63 @@ chrome.runtime?.onMessage?.addListener((message, sender, respond) => {
   });
   return true;
 });
+
+// The document owns the job. The worker may suspend between status requests.
+const copies = new Map();
+chrome.tabs?.onRemoved?.addListener(id => copies.delete(id));
+chrome.tabs?.onUpdated?.addListener((id, change) => {
+  if (change.url || change.status === 'loading') copies.delete(id);
+});
+
+function canonical(raw) {
+  const url = new URL(raw);
+  return url.origin + url.pathname.replace(/\/$/, '');
+}
+
+async function dispatchExport(msg) {
+  const { tabId, target, format, options, requestId } = msg;
+  if (msg.type === 'threadpick-start-export') {
+    const job = { target, format, options, requestId };
+    // Non-active batch tabs already have the dock. No extra host grants required.
+    if (options.batch) return chrome.tabs.sendMessage(tabId, { type: 'threadpick-batch', job }, { frameId: 0 });
+    const tab = await chrome.tabs.get(tabId);
+    if (tab.pendingUrl || !tab.url || canonical(tab.url) !== target.url) throw Error('会话已切换，请重新打开扩展。');
+    const files = ['adapters/dom.js', ...(target.platform === 'chatgpt' ?
+      ['adapters/tree.js', 'adapters/upstream.js', 'adapters/chatgpt.js'] : ['adapters/gemini.js'])];
+    const [frame] = await chrome.scripting.executeScript({ target: { tabId }, world: 'ISOLATED', files });
+    if (!frame?.documentId) throw Error('无法定位会话，请刷新后重试。');
+    const [reply] = await chrome.scripting.executeScript({
+      target: { tabId, documentIds: [frame.documentId] }, world: 'ISOLATED',
+      func: async job => (await import(chrome.runtime.getURL('task.js'))).start(job),
+      args: [job],
+    });
+    if (!reply?.result) throw Error('无法启动导出，请刷新会话页后重试。');
+    return reply.result;
+  }
+  const cached = copies.get(tabId);
+  const status = await chrome.tabs.sendMessage(tabId, {
+    type: msg.type, url: target.url, requestId, recover: !cached || cached.requestId !== requestId,
+  }, { frameId: 0 }).catch(() => null);
+  if (status?.ready && cached?.url === target.url && cached.requestId === requestId &&
+      status.requestId === requestId && msg.type === 'threadpick-export-status') {
+    status.payload = cached.payload;
+  }
+  return status;
+}
+
+chrome.runtime?.onMessage?.addListener((msg, sender, respond) => {
+  if (sender.id !== chrome.runtime.id) return;
+  if (msg?.type === 'threadpick-copy-cache' && sender.frameId === 0 && sender.tab) {
+    const id = sender.tab.id;
+    if (msg.payload && canonical(sender.url) === msg.url) {
+      copies.set(id, { requestId: msg.requestId, url: msg.url, payload: msg.payload });
+    } else if (copies.get(id)?.requestId === msg.requestId) copies.delete(id);
+    respond(true);
+    return;
+  }
+  if (!['threadpick-start-export', 'threadpick-export-status', 'threadpick-export-stop',
+        'threadpick-export-copied'].includes(msg?.type) ||
+      sender.url !== chrome.runtime.getURL('popup.html') || !Number.isInteger(msg.tabId)) return;
+  dispatchExport(msg).then(respond, error => respond({ error: error.message }));
+  return true;
+});

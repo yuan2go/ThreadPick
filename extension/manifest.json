@@ -81,6 +81,9 @@
       ],
       "resources": [
         "export.js",
+        "task.js",
+        "archive.js",
+        "audit.js",
         "entitlements.js",
         "adapters/schema.js",
         "popup-html.js",

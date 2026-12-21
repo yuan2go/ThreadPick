@@ -15,13 +15,14 @@ export const ENTITLEMENT_CONFIG = {
     range_filter: 'pro',
     batch_export: 'pro',
     export_pdf: 'pro',
+    export_zip: 'pro',
     export_notes: 'pro',
   },
 };
 
 export const EXPORT_FEATURES = {
   md: 'export_markdown', html: 'export_html', copy: 'copy_markdown',
-  pdf: 'export_pdf', notes: 'export_notes',
+  zip: 'export_zip', pdf: 'export_pdf', notes: 'export_notes',
 };
 
 // An open build grants access without manufacturing or persisting a license.
@@ -48,8 +49,8 @@ export function showProBadge(featureKey, state = getEntitlementState()) {
   return isProFeature(featureKey) && (!state.unlockAll || ENTITLEMENT_CONFIG.showProBadgesWhenUnlocked);
 }
 
-export async function readEntitlements(storage = chrome.storage.local) {
+export async function readEntitlements(storage) {
   if (ENTITLEMENT_CONFIG.unlockAll) return getEntitlementState();
-  const { license, licenseTestMode } = await storage.get(['license', 'licenseTestMode']);
+  const { license, licenseTestMode } = await (storage ?? chrome.storage.local).get(['license', 'licenseTestMode']);
   return getEntitlementState({ license, licenseTestMode });
 }

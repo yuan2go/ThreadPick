@@ -17,6 +17,8 @@ function downloads(): Plugin {
     'license.js',
     'entitlements.js',
     'export.js',
+    'task.js',
+    'archive.js',
     'content/floating-dock.js',
     'print.html',
     'print.js',

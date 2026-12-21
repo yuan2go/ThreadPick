@@ -51,6 +51,10 @@
           <span><svg viewBox="0 0 24 24"><path d="m3 10 18-7-7 18-3-8-8-3Zm8 3L21 3"/></svg>同步笔记库<b data-feature="export_notes" hidden>PRO</b></span>
           <small>导出 Obsidian Vault / 复制 Notion 块</small>
         </button>
+        <button id="zip" aria-pressed="false">
+          <span><svg viewBox="0 0 24 24"><path d="M3 4h18v5H3zM5 9v11h14V9m-9 4h4"/></svg>导出完整归档 (.zip)<b data-feature="export_zip" hidden>PRO</b></span>
+          <small>含图片、附件和 Canvas</small>
+        </button>
       </div>
       <select id="destination" aria-label="笔记目标" hidden>
         <option value="vault">保存 Markdown 到 Obsidian Vault</option>
@@ -77,6 +81,7 @@
         </div>
       </div>
       <div id="feedback" role="status" hidden>
+        <button id="stop" hidden>停止</button>
         <progress aria-label="导出进度"></progress><span id="status"></span>
       </div>
       <div class="row actions">

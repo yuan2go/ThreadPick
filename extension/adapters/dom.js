@@ -3,9 +3,14 @@
 globalThis.threadPickDOM = (() => {
   const hidden = '[hidden],[aria-hidden="true"],.sr-only,.cdk-visually-hidden,[inert],' +
     '[data-message-author-role="system"],[data-message-author-role="tool"],[data-channel="analysis"]';
-  const noise = 'button,[role="button"],[role="toolbar"],nav,form,textarea,script,style,svg,mat-icon,' +
+  const controls = 'button,[role="button"]';
+  const fileCard = '[data-testid*="file"]:not([data-testid*="profile"]),[data-testid*="attachment"],.file-preview,.attachment-chip,[data-file-name],a[download]';
+  const canvasSelector = 'canvas-editor,[data-canvas],.canvas-content,[data-testid="canvas"],immersive-editor';
+  const noise = '[role="toolbar"],nav,form,textarea,script,style,svg,mat-icon,' +
     '[data-testid="message-actions"],.response-actions,.code-block-decoration,.code-block-header';
   const thinking = 'model-thoughts,thinking-panel,thoughts-panel,[data-thinking],.thinking,.thoughts,' +
+    'code-execution,.code-execution,tool-execution,tool-result,.tool-execution,.tool-result,' +
+    '[data-testid*="code-execution"],[data-testid*="tool-result"],' +
     '.thinking-content,.thoughts-content,[data-testid*="thinking"],[data-testid*="reasoning"]';
   function invisible(node) {
     const style = getComputedStyle(node);
@@ -46,7 +51,7 @@ globalThis.threadPickDOM = (() => {
       wrapper.querySelector('.code-block-decoration')?.textContent;
     function raw(n) {
       if (n.nodeType === 3) return n.nodeValue;
-      if (n.nodeType !== 1 || n.matches(noise + ',' + hidden + ',.code-language,.language')) return '';
+      if (n.nodeType !== 1 || n.matches(controls + ',' + noise + ',' + hidden + ',.code-language,.language')) return '';
       if (n.localName === 'br') return '\n';
       return Array.from(n.childNodes, raw).join('');
     }
@@ -55,7 +60,53 @@ globalThis.threadPickDOM = (() => {
     return codeBlock(lines.length ? Array.from(lines, raw).join('\n') : raw(code), language);
   }
 
-  function markdown(root, warnings, excluded = new Set()) {
+  const filename = /[^\\/:*?"<>|\r\n]+\.(?:pdf|png|jpe?g|webp|gif|zip|md|txt|csv|docx?|xlsx?|html?|json|pptx?|py|js|ts|svg)\b/i;
+  function title(value, fallback) {
+    return (value || '').replace(/(?:https?:|blob:|data:)\S+/gi, '').replace(/[<>[\]\r\n]/g, '')
+      .trim().slice(0, 140) || fallback;
+  }
+
+  function canvasText(n) {
+    const text = n.querySelector('textarea')?.value || n.innerText || n.textContent;
+    if (!text.trim()) return null;
+    const name = title(n.dataset.filename || n.title, 'Canvas') + '.txt';
+    return { kind: 'canvas', name, text };
+  }
+
+  function canvasPanels() {
+    const nodes = Array.from(document.querySelectorAll(canvasSelector));
+    return nodes.filter(n => !n.closest(hidden + ',' + thinking +
+      ',user-query,model-response,message-content,[data-message-id],[data-message-author-role],[data-turn],[data-role]') &&
+      !n.parentElement?.closest(canvasSelector) && n.getClientRects().length && !invisible(n))
+      .map(canvasText).filter(Boolean);
+  }
+
+  function markdown(root, warnings, excluded = new Set(), media = [], attachments = []) {
+    function image(img, fallback) {
+      if (img.closest('[class*="avatar" i],[data-testid*="avatar" i]') ||
+          /avatar|profile picture|头像/i.test(img.alt)) return '';
+      const src = img.currentSrc || (img.getAttribute('src') ? img.src : '') || img.dataset.src;
+      const file = src && !/^(?:data|blob):/.test(src) && src.split('?')[0].split('/').at(-1).slice(0, 160).match(filename)?.[0];
+      const name = title(img.alt || fallback || file, '图片');
+      media.push({ kind: 'image', name, src });
+      return '〔图片 · ' + name + '〕';
+    }
+    function card(n) {
+      const chip = n.matches(fileCard) ? n : n.querySelector(fileCard);
+      const anchor = n.closest('a[href]') || n.querySelector('a[href]');
+      const raw = chip?.dataset.fileName || anchor?.download || n.getAttribute('aria-label') ||
+        n.title || n.textContent;
+      const file = raw.slice(0, 300).match(filename)?.[0] || n.textContent.slice(0, 300).match(filename)?.[0];
+      const images = Array.from(n.querySelectorAll('img'), img => image(img, file)).join('');
+      if (images && (!file || /\.(png|jpe?g|gif|webp)$/i.test(file))) return images;
+      if (chip || file) {
+        const name = title(file || raw, '未命名附件');
+        const src = anchor?.href || chip?.dataset.url || n.dataset.url || n.dataset.downloadUrl;
+        attachments.push(name);
+        media.push({ kind: 'file', name, src });
+      }
+      return images;
+    }
     const children = n => Array.from(n.childNodes, walk).join('');
     const block = s => s.trim() ? '\n\n' + s.trim() + '\n\n' : '';
     function walk(n) {
@@ -63,6 +114,23 @@ globalThis.threadPickDOM = (() => {
       if (n.nodeType !== 1 || excluded.has(n) || n.matches(noise) ||
           (n !== root && (n.matches(hidden) || invisible(n)))) return '';
       const tag = n.localName;
+      if (n.matches(canvasSelector)) {
+        const item = canvasText(n);
+        if (item) {
+          media.push(item);
+          attachments.push(item.name);
+          return '';
+        }
+      }
+      if (tag === 'canvas') {
+        let src;
+        try { src = n.toDataURL('image/png'); } catch { /* Tainted canvas. */ }
+        media.push({ kind: 'image', name: 'Canvas.png', src });
+        return '〔图片 · Canvas.png〕';
+      }
+      if (tag === 'img') return image(n);
+      if (n.matches(controls + ',' + fileCard) ||
+          (tag === 'a' && filename.test(n.textContent.slice(0, 300)) && /^(?:data:|blob:|https?:)/.test(n.href))) return card(n);
       if (n.matches('.katex-display,.katex,math,[data-math],math-block,math-inline')) {
         const tex = n.querySelector('annotation[encoding="application/x-tex"]')?.textContent ||
           n.dataset.math || n.querySelector('[data-math]')?.dataset.math;
@@ -74,7 +142,6 @@ globalThis.threadPickDOM = (() => {
       if (n.matches('pre,code-block,.cm-content')) return block(code(n, warnings));
       if (tag === 'br') return '  \n';
       if (tag === 'hr') return block('---');
-      if (tag === 'img') return '〔图片 · ' + (n.alt || '图片').replace(/[<>[\]]/g, '') + '〕';
       if (tag === 'code') {
         const s = n.textContent, f = ticks(s, 1), pad = /^[` ]|[` ]$/.test(s) ? ' ' : '';
         return f + pad + s + pad + f;
@@ -149,21 +216,23 @@ globalThis.threadPickDOM = (() => {
       const role = roleOf(node);
       const thoughtNodes = new Set(role === 'assistant' ? node.querySelectorAll(thinking) : []);
       for (const summary of role === 'assistant' ? node.querySelectorAll('details > summary') : []) {
-        if (/思考过程|思考中|show thinking|thoughts?|reasoning/i.test(summary.textContent)) {
+        if (/思考过程|思考中|show thinking|thoughts?|reasoning|代码执行|执行代码|工具调用|运行结果|code execution|tool (?:call|result)|ran code/i.test(summary.textContent)) {
           thoughtNodes.add(summary.parentElement);
         }
       }
       const thought = Array.from(thoughtNodes)
         .filter(n => !Array.from(thoughtNodes).some(p => p !== n && p.contains(n)))
         .map(n => markdown(n, warnings, new Set(n.querySelectorAll('summary')))).filter(Boolean).join('\n\n');
-      const content = markdown(node, warnings, thoughtNodes);
-      if (!content && !thought) {
+      const media = [], attachments = [];
+      const content = markdown(node, warnings, thoughtNodes, media, attachments);
+      if (!content && !thought && !attachments.length && !media.length) {
         warnings.add('页面中存在未加载的消息，请核对原文。');
         continue;
       }
       const id = node.dataset.messageId || node.querySelector('[data-message-id]')?.dataset.messageId ||
         node.closest('[data-message-id]')?.dataset.messageId || node.id;
-      messages.push({ id, role, content, ...(thought && { thinking: thought }) });
+      messages.push({ id, role, content, ...(attachments.length && { attachments }),
+        ...(media.length && { media }), ...(thought && { thinking: thought }) });
     }
     return messages;
   }
@@ -174,5 +243,5 @@ globalThis.threadPickDOM = (() => {
   function readMessages(root, selector, warnings) {
     return assignIds(readNodes(messageNodes(root, selector), warnings));
   }
-  return { codeBlock, roleOf, messageNodes, readNodes, assignIds, readMessages };
+  return { codeBlock, roleOf, messageNodes, readNodes, assignIds, readMessages, canvasPanels };
 })();

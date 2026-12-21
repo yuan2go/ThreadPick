@@ -146,7 +146,13 @@
 
   // Only the extension popup can enumerate or read other open conversations.
   chrome.runtime.onMessage.addListener((msg, sender, respond) => {
-    if (sender.id !== chrome.runtime.id || sender.url !== chrome.runtime.getURL('popup.html')) return;
+    if (sender.id !== chrome.runtime.id) return;
+    if (msg.type === 'threadpick-batch' && msg.job?.options.batch) {
+      import(chrome.runtime.getURL('task.js')).then(module => module.start(msg.job))
+        .then(respond, error => respond({ error: error.message }));
+      return true;
+    }
+    if (sender.url !== chrome.runtime.getURL('popup.html')) return;
     const target = identify(location.href);
     if (!target) return;
     if (msg.type === 'threadpick-preview') {
@@ -155,15 +161,6 @@
         'message-content,.user-query,.model-response,.user-message,.assistant-message,[data-role]');
       const users = nodes.filter(node => roleOf(node) === 'user').length;
       respond({ url: target.url, title: document.title, users, assistants: nodes.length - users });
-    } else if (msg.type === 'threadpick-batch' && msg.url === target.url) {
-      storage.get(['license','licenseTestMode']).then(({ license, licenseTestMode }) => {
-        const state = getEntitlementState({ license, licenseTestMode });
-        if (!canUse('batch_export', state) || !canUse(EXPORT_FEATURES.md, state) ||
-            (msg.includeThinking && !canUse('include_thinking', state))) return { error: '请激活 Pro' };
-        return capture(target, msg.includeThinking, msg.requestId);
-      })
-        .then(respond, error => respond({ error: error.message }));
-      return true;
     }
   });
 })();

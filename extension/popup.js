@@ -1,12 +1,11 @@
 import { activate } from './license.js';
 import { ENTITLEMENT_CONFIG, EXPORT_FEATURES, canUse, getEntitlementState,
   shouldShowUpgradePrompt, showProBadge } from './entitlements.js';
-import { identify, validate, capture, toHTML, toMarkdown, download, openOutput,
-  report, selectMessages, roundCount } from './export.js';
+import { identify, writeClipboard } from './export.js';
 
 const el = id => document.getElementById(id);
 const on = (id, fn, event = 'click') => el(id).addEventListener(event, fn);
-const formats = { md: '一键导出 Markdown', html: '一键导出离线网页', pdf: '打印 / 另存为 PDF', notes: '导出到 Obsidian' };
+const formats = { md: '一键导出 Markdown', zip: '导出完整归档 (.zip)', html: '一键导出离线网页', pdf: '打印 / 另存为 PDF', notes: '导出到 Obsidian' };
 
 function showSheet(id) {
   const sheet = el(id);
@@ -44,7 +43,7 @@ function counts(users, assistants, preview = false) {
 
 function busy(value) {
   for (const control of document.querySelectorAll('header button, #conversation :is(button,input,select), footer button')) {
-    control.disabled = value;
+    if (control.id !== 'stop') control.disabled = value;
   }
   if (value) feedback('正在读取当前会话…');
 }
@@ -56,34 +55,19 @@ async function assertActive(tab) {
   }
 }
 
-async function readTab(tab, target, includeThinking, status, options) {
-  const tabId = tab.id;
-  const files = ['adapters/dom.js'];
-  if (target.platform === 'chatgpt') files.push('adapters/tree.js', 'adapters/upstream.js');
-  files.push('adapters/' + target.platform + '.js');
-  const [frame] = await chrome.scripting.executeScript({ target: { tabId }, world: 'ISOLATED', files })
-    .catch(() => { throw Error('无法访问此标签页，请刷新会话并检查扩展权限。'); });
-  if (!frame?.documentId) throw Error('无法定位会话，请刷新后重试。');
-  const requestId = crypto.randomUUID();
-  function progress(msg, sender, respond) {
-    if (msg?.type !== 'threadpick-progress' || msg.requestId !== requestId ||
-        sender.id !== chrome.runtime.id || sender.tab?.id !== tabId ||
-        sender.documentId !== frame.documentId || sender.frameId !== 0) return;
-    status(msg.text);
-    respond(true);
+const send = (tabId, target, type, requestId, extra) =>
+  chrome.runtime.sendMessage({ type, tabId, target, requestId, ...extra });
+
+async function follow(tabId, target, status, progress) {
+  const requestId = status?.requestId;
+  while (status?.running) {
+    progress(status);
+    await new Promise(resolve => setTimeout(resolve, 300));
+    status = await send(tabId, target, 'threadpick-export-status', requestId);
   }
-  chrome.runtime.onMessage.addListener(progress);
-  try {
-    const [reply] = await chrome.scripting.executeScript({
-      target: { tabId, documentIds: [frame.documentId] }, world: 'ISOLATED',
-      func: capture, args: [target, includeThinking, requestId, null, options],
-    }).catch(() => { throw Error('页面已变化或读取中断，请重新打开扩展。'); });
-    if (reply?.result?.error) throw Error(reply.result.error);
-    await assertActive(tab);
-    return options.inspectOnly ? reply?.result : validate(reply?.result);
-  } finally {
-    chrome.runtime.onMessage.removeListener(progress);
-  }
+  if (status?.error) throw Error(status.error);
+  if (!status || status.requestId !== requestId) throw Error('会话已切换或任务已关闭。');
+  return status;
 }
 
 async function start() {
@@ -289,7 +273,7 @@ async function start() {
     busy(true);
     try {
       await assertActive(tab);
-      const info = await readTab(tab, target, false, feedback, { inspectOnly: true });
+      const { info } = await launch('inspect', {});
       const previous = mode.value;
       mode.length = 2;
       for (const b of info.branches) {
@@ -311,23 +295,45 @@ async function start() {
     }
   });
 
-  async function read() {
-    await assertActive(tab);
+  function choices() {
     const selected = mode.value.startsWith('leaf:');
-    const options = api ? {
+    return api ? {
       branchMode: selected ? 'selected' : mode.value,
       branchLeafId: selected ? mode.value.slice(5) : '',
       traceUpstream: trace.checked,
     } : {};
-    const conv = await readTab(tab, target, el('thinking').checked, feedback, options);
-    const users = conv.messages.filter(m => m.role === 'user').length;
-    counts(users, conv.messages.length - users);
-    el('title').textContent = conv.title;
-    if (chat) el('engine').textContent = conv.source === 'api' ? 'API 直取 · 防漏导' : 'DOM 降级';
-    rounds = roundCount(conv.messages);
+  }
+  function statistics(stats) {
+    if (!stats) return;
+    counts(stats.users, stats.assistants);
+    el('title').textContent = stats.title;
+    if (chat) el('engine').textContent = stats.source === 'api' ? 'API 直取 · 防漏导' : 'DOM 降级';
+    rounds = stats.rounds;
     el('start').max = el('end').max = String(rounds);
     el('limit').textContent = '共 ' + rounds + ' 轮';
-    return conv;
+  }
+  let running;
+  on('stop', async () => {
+    if (!running) return;
+    try { await send(tab.id, target, 'threadpick-export-stop', running); }
+    catch { feedback('无法停止，请使用页内停止按钮。', 'warn'); }
+  });
+  async function watch(status) {
+    try {
+      const result = await follow(tab.id, target, status, job => {
+        running = job.requestId;
+        el('stop').hidden = false;
+        feedback(job.text);
+      });
+      statistics(result.stats);
+      return result;
+    } finally {
+      running = null;
+      el('stop').hidden = true;
+    }
+  }
+  function launch(format, options) {
+    return send(tab.id, target, 'threadpick-start-export', crypto.randomUUID(), { format, options }).then(watch);
   }
 
   on('range', async () => {
@@ -337,8 +343,9 @@ async function start() {
       try {
         if (!rounds) {
           busy(true);
-          const conv = await read();
-          feedback(conv.warnings.join('\n'), 'warn');
+          await assertActive(tab);
+          const result = await launch('range', choices());
+          feedback(result.text, 'warn');
         }
         el('start').value = '1';
         el('end').value = String(rounds);
@@ -362,40 +369,22 @@ async function start() {
     if (!copying || pendingCopy?.kind !== kind) pendingCopy = null;
     busy(true);
     try {
-      let result = pendingCopy;
-      if (result) {
-        try { await assertActive(tab); }
-        catch (error) { pendingCopy = null; throw error; }
-      } else {
-        const conv = await read();
-        const selected = selectMessages(conv, {
-          assistant: el('assistant').checked,
+      const retry = pendingCopy;
+      pendingCopy = null;
+      if (retry) await assertActive(tab);
+      const result = retry ? await send(tab.id, target, 'threadpick-export-status', retry.requestId) :
+        await launch(kind, {
+          ...choices(), assistant: el('assistant').checked, destination: el('destination').value,
+          includeThinking: el('thinking').checked,
           ...(el('range').checked && { start: el('start').valueAsNumber, end: el('end').valueAsNumber }),
         });
-        const includeThinking = el('thinking').checked;
-        result = { kind, text: report(conv, selected.messages.length), warn: conv.partial || conv.warnings.length };
-        if (kind === 'pdf' || (kind === 'notes' && !copying)) await openOutput(selected, includeThinking, kind === 'notes');
-        else if (kind === 'html') download(selected, 'html', toHTML(selected, { includeThinking }));
-        else if (kind === 'notes' && copying) {
-          const html = new DOMParser().parseFromString(toHTML(selected, { includeThinking }), 'text/html');
-          html.querySelector('nav').remove();
-          html.querySelectorAll('details').forEach(detail => { detail.open = true; });
-          const blocks = html.body.innerHTML;
-          const md = toMarkdown(selected, { includeThinking });
-          result.copy = () => navigator.clipboard.write([new ClipboardItem({
-            'text/html': new Blob([blocks], { type: 'text/html' }),
-            'text/plain': new Blob([md], { type: 'text/plain' }),
-          })]);
-        } else {
-          const md = toMarkdown(selected, { includeThinking, indexed: kind === 'md' });
-          if (copying) result.copy = () => navigator.clipboard.writeText(md);
-          else download(selected, 'md', md);
-        }
-      }
       if (copying) {
-        pendingCopy = result;
-        await result.copy();
+        if (!result?.payload || (retry && result.requestId !== retry.requestId)) throw Error('会话已切换或复制结果已失效。');
+        await assertActive(tab);
+        pendingCopy = { kind, requestId: result.requestId };
+        await writeClipboard(result.payload);
         pendingCopy = null;
+        await send(tab.id, target, 'threadpick-export-copied', result.requestId);
         toast(kind === 'copy' ? '已复制 Markdown' : '已复制 Notion 块');
       }
       feedback(result.text, result.warn ? 'warn' : 'done');
@@ -408,6 +397,19 @@ async function start() {
   }
   on('copy', () => run('copy'));
   on('export', () => run(format));
+  busy(true);
+  try {
+    const task = await send(tab.id, target, 'threadpick-export-status');
+    if (task?.running || task?.ready) {
+      const result = await watch(task);
+      feedback(result.ready ? '请点击会话页右下角的「一键复制」。' : result.text, result.warn ? 'warn' : 'done');
+    } else feedback('');
+  } catch (error) {
+    feedback(error.message, 'warn');
+  } finally {
+    busy(false);
+    checkRange();
+  }
 }
 
 async function listTabs() {
@@ -436,30 +438,18 @@ async function batch(includeThinking) {
   const boxes = [...el('tabs').querySelectorAll(':checked')];
   const status = el('batchStatus');
   if (!boxes.length) { status.textContent = '请至少选择一个会话。'; return; }
-  const requestId = crypto.randomUUID();
-  let current;
-  function progress(msg, sender, respond) {
-    if (msg?.type !== 'threadpick-progress' || msg.requestId !== requestId ||
-        sender.id !== chrome.runtime.id || sender.tab?.id !== current || sender.frameId !== 0) return;
-    status.textContent = (results.length + 1) + ' / ' + boxes.length + ' · ' + msg.text;
-    respond(true);
-  }
-  const results = [];
-  chrome.runtime.onMessage.addListener(progress);
   el('confirm').disabled = el('cancel').disabled = true;
-  for (const box of boxes) {
-    status.textContent = '正在导出 ' + (results.length + 1) + ' / ' + boxes.length;
+  const results = await Promise.all(boxes.map(async box => {
+    const target = identify(box.dataset.url);
+    const id = Number(box.value);
     try {
-      const url = box.dataset.url;
-      current = Number(box.value);
-      const result = await chrome.tabs.sendMessage(current, { type: 'threadpick-batch', url, includeThinking, requestId });
-      if (result?.url !== url) throw Error(result?.error || '会话已切换');
-      const conv = validate(result);
-      download(conv, 'md', toMarkdown(conv, { includeThinking, indexed: true }));
-      results.push(conv.title + ' · ' + report(conv, conv.messages.length));
-    } catch (error) { results.push(box.parentElement.textContent + ' · ' + error.message); }
-  }
-  chrome.runtime.onMessage.removeListener(progress);
+      const job = await send(id, target, 'threadpick-start-export', crypto.randomUUID(), {
+        format: 'md', options: { batch: true, includeThinking },
+      });
+      const result = await follow(id, target, job, update => { status.textContent = update.text; });
+      return result.stats.title + ' · ' + result.text;
+    } catch (error) { return box.parentElement.textContent + ' · ' + error.message; }
+  }));
   status.textContent = results.join('\n');
   el('confirm').disabled = el('cancel').disabled = false;
 }
