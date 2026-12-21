@@ -147,7 +147,11 @@ export function Extension() {
         </ol>
       </section>
       <section className="card box">
-        <h2>一键验收长会话</h2>
+        <h2>一键追溯上游</h2>
+        <p>
+          在 chatgpt.com 的目标会话按 <kbd>Alt + Shift + L</kbd>，首次按提示授予网站权限。扩展逐层读取同源会话数据，用临时标签页核对网页，合并为一份离线 HTML。可另存 Markdown 和报告。
+        </p>
+        <h3>一键验收长会话</h3>
         <p>
           按 <kbd>Alt + Shift + U</kbd> 或点击扩展面板里的「一键验收」。扩展先完整扫描，再在第二次扫描中途保存并读回断点，核对差异后补扫。解压 ZIP 打开 HTML 阅读，另含 Markdown 和 JSON 报告。
         </p>

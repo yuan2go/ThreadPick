@@ -256,7 +256,7 @@
   }
 
   // Read the actual generated index back before packaging. No second copy of the transcript in the report.
-  function checkOutput(markdown, id, rows) {
+  function checkOutput(markdown, id, rows, partial = false) {
     const invalid = () => {
       throw Error('Markdown 回读校验失败，未生成验收包。请保留断点并重试。');
     };
@@ -266,7 +266,7 @@
     if (
       index.id !== id ||
       index.v !== 2 ||
-      index.partial !== false ||
+      index.partial !== partial ||
       index.size !== start ||
       index.rows?.length !== rows.length
     )

@@ -1,4 +1,4 @@
-/* ThreadPick 0.5.2 · ChatGPT 对话导出 | 按当前打开的一个会话导出 Markdown。
+/* ThreadPick 0.6.0 · ChatGPT 对话导出 | 按当前打开的一个会话导出 Markdown。
    仅处理网页渲染的内容。无网络接口调用、无第三方脚本、无凭据读取。
    普通扫描 → 反向慢扫 → 顺序比对 → 定点补扫 → 下载一份文件。 */
 void (function localChatMarkdown() {
@@ -11,9 +11,12 @@ void (function localChatMarkdown() {
   const id=match[1], canonical=origin+path, panelId='local-chat-export-v2';
   const onTarget=()=>location.origin===origin && location.pathname.replace(/\/+$/,'')===path;
   const audit=typeof chrome!=='undefined' && chrome.runtime?.id && globalThis.threadPickAudit;
+  const capture=audit && globalThis.threadPickCapture;
+  if(capture)delete globalThis.threadPickCapture;
   const direct=audit?.start;
   if(audit)audit.start=false;
   if(document.getElementById(panelId)){
+    if(capture){capture.finish({error:'已有扫描任务，请先关闭原面板。'});return}
     if(direct && globalThis.threadPickStart)globalThis.threadPickStart();
     else alert('导出面板已打开，请查看右下角。');
     return;
@@ -978,7 +981,7 @@ void (function localChatMarkdown() {
     const top=make(box,'div','',flex);
     const caption=make(top,'strong',cut(getTitle(),20),'font-size:15px');
     const close=make(top,'button','关闭','border:0;background:none;color:#435e5e;cursor:pointer;font-size:13px;padding:4px');
-    make(box,'div','v0.5.2 · 当前会话 '+id,'font:12px/1.6 monospace;color:#506565;margin:6px 0;user-select:all');
+    make(box,'div','v0.6.0 · 当前会话 '+id,'font:12px/1.6 monospace;color:#506565;margin:6px 0;user-select:all');
     const line=make(box,'div','','background:#e7eeed;height:5px;border-radius:6px;margin:10px 0');
     const progress=make(line,'div','','height:5px;background:#007762;border-radius:6px;width:1%;transition:width .15s');
     const state=make(box,'div','','margin:6px 0;color:#066c5b;font-weight:650');
@@ -990,6 +993,15 @@ void (function localChatMarkdown() {
     const oneClick=button('一键验收',true), discard=button('清除验收断点'),bundle=button('再次保存 ZIP'),auditFile=button('保存验收报告');
     oneClick.hidden=discard.hidden=bundle.hidden=auditFile.hidden=true;
     const backup=button('从备份恢复');
+    const traceButton=button('一键追溯',true);
+    traceButton.hidden=!audit||!!capture||origin!=='https://chatgpt.com'||!path.includes('/c/');
+    traceButton.onclick=async()=>{
+      if(!onTarget()||inAudit)return;
+      try{
+        await chrome.runtime.sendMessage({type:'threadpick-trace'});
+        ui.close.onclick();
+      }catch{tip.textContent='请按 Alt + Shift + L 启动追溯。'}
+    };
     const batch=button('多分支核对');
     batch.hidden=backup.hidden=!audit;
     batch.onclick=()=>{
@@ -1011,11 +1023,15 @@ void (function localChatMarkdown() {
     const info=make(box,'details','','margin-top:10px;font-size:12px;color:#53706e');
     make(info,'summary','结构诊断 · 不含正文','cursor:pointer');
     const diagText=make(info,'div','','white-space:pre-wrap;user-select:text;margin:5px 0');
+    if(capture){
+      for(const control of bar.querySelectorAll('button'))if(control!==pause&&control!==stop)control.style.display='none';
+      make(box,'div','正在追溯上游 · 请保持此标签页在前台','color:#087359');
+    }
     document.body.appendChild(host);
     return {host,close,state,details,tip,stop,again,manual,download,progress,diagText,caption,pause,resume,checkpoint,restore,file,message,summary,oneClick,discard,bundle,auditFile};
   }
   function diagnostics(){
-    return 'ThreadPick 0.5.2  范围 '+diag.scopes+'  滚动高度 '+diag.height+'\n标记 '+diag.markers+'  语义容器 '+diag.articles+'  正文样式 '+diag.prose+'  操作区 '+diag.buttons+'\n单次最多识别 '+diag.blocks+' 个区块\n'+[...diag.strategy].join(' / ');
+    return 'ThreadPick 0.6.0  范围 '+diag.scopes+'  滚动高度 '+diag.height+'\n标记 '+diag.markers+'  语义容器 '+diag.articles+'  正文样式 '+diag.prose+'  操作区 '+diag.buttons+'\n单次最多识别 '+diag.blocks+' 个区块\n'+[...diag.strategy].join(' / ');
   }
   const ui=createPanel();
   let running=false,cancel=false,closed=false,paused=false,pending=null;
@@ -1045,9 +1061,11 @@ void (function localChatMarkdown() {
     finally{ui.oneClick.disabled=ui.discard.disabled=false}
   };
   ui.close.onclick=()=>{
+    if(capture)capture.finish({cancelled:true});
     closed=cancel=true;ui.host.remove();ui.download.onclick=null;
     if(audit&&globalThis.threadPickStart===startAudit)delete globalThis.threadPickStart;
   };
+  if(capture)globalThis.threadPickTraceStop=()=>ui.close.onclick();
   const watch=setInterval(()=>{
     if(!ui.host.isConnected||!onTarget()){clearInterval(watch);ui.close.onclick()}
   },700);
@@ -1132,9 +1150,33 @@ void (function localChatMarkdown() {
       ui.details.textContent='普通扫描 '+normal.records.length+'　·　慢速扫描 '+slow.records.length+(extra?'\n'+extra:'');
       ui.diagText.textContent=diagnostics();
     }
+    // Observe banners while virtualized rows exist. A conversation URL in a
+    // prompt, answer, tool output, sidebar or navigation is never a parent.
+    const links=new Map();
+    function observeBanners(){
+      for(const a of qa(region.zone,'a[href*="/c/"]')){
+        if(!isShown(a)||a.closest(ignore+','+roles+','+prose+','+bubbleSel+',pre,code,article,blockquote,[data-message-id],[data-turn],[data-testid^="conversation-turn-"],[role="toolbar"]'))continue;
+        let u;
+        try{u=new URL(a.href,location.href)}catch{continue}
+        const source=u.pathname.match(/^\/(?:[\w-]+\/)*c\/([\w-]{1,150})\/?$/)?.[1];
+        if(!source||u.origin!==origin||u.username||u.password)continue;
+        for(const el of parents(a.parentElement,region.zone,3)){
+          if(qa(el,'a').length!==1||q(el,roles+','+prose+',pre,code,button'))break;
+          const label=compact(el.textContent);
+          const prefix=label.match(/^(?:接续自|分支自|从以下对话分支|Branched from|Continued from)\s*/i);
+          if(!prefix||label.slice(prefix[0].length)!==compact(a.textContent))continue;
+          const found=links.get(source)||{id:source};
+          const pos=el.getBoundingClientRect().top-originY()+sc.scrollTop;
+          if(Number.isFinite(pos))found.position=Math.round(pos);
+          links.set(source,found);
+          break;
+        }
+      }
+    }
     function view(force) {
       if(!observer || stale || force || !cached.length || !cached[0].el.isConnected){
         cached=getRows(region.zone,region.manual);stale=false;
+        if(capture)observeBanners();
       }else for(const r of cached){
         const box=r.el.getBoundingClientRect();r.top=box.top;r.bottom=box.bottom;
       }
@@ -1230,7 +1272,7 @@ void (function localChatMarkdown() {
     function offerSummary(report){
       const rows=report?.rows||[];
       const counts=report?.counts||[normal.records.length,slow.records.length];
-      const summary={version:'0.5.2',state:!report?'interrupted':report.findings.length?'review':'scanned',
+      const summary={version:'0.6.0',state:!report?'interrupted':report.findings.length?'review':'scanned',
         phase,forward:counts[0],reverse:counts[1],checkedPositions:report?.tries||0,
         firstComparison:report?.initial||null,blocks:rows.length,
         users:rows.filter(r=>r.role==='user').length,assistants:rows.filter(r=>r.role==='assistant').length,
@@ -1304,7 +1346,7 @@ void (function localChatMarkdown() {
       report.notes.push('一键验收 · '+conclusion+'。'+overview,scope);
       if(verified)report.notes.push(cpLabel+'。');
       const record={
-        format:'ThreadPickAuditReport/1',version:'0.5.2',state:statusCode,conclusion,scope,independentReference:false,
+        format:'ThreadPickAuditReport/1',version:'0.6.0',state:statusCode,conclusion,scope,independentReference:false,
         checkpoint:{status:cpStatus,reason,detail:cpLabel,reloaded:job.step==='resume',
           count:job.count||0,scrollPercent:job.count?Math.round(job.ratio*100):null,
           matchesA,matchesB,continued:!!seed&&second.forward>job.count},
@@ -1451,6 +1493,17 @@ void (function localChatMarkdown() {
         const repaired=report.rows.length-initial.rows.length;
         if(repaired>0)report.notes.push('定点补扫额外找回 '+repaired+' 个区块。');
       }
+      if(capture){
+        const extra=(report.extra||[]).map(r=>({text:r.text}));
+        const rows=report.rows.map(r=>{
+          if(r.conflict)extra.push({text:r.conflict});
+          const m=!r.role&&r.text.match(/^(?:接续自|分支自|从以下对话分支|Branched from|Continued from)\s*\[.*?\]\(https?:\/\/[^/]+\/(?:[\w-]+\/)*c\/([\w-]+)\/?(?:[?#][^)]*)?\)$/i);
+          return {role:r.role||'',mid:r.mid||'',text:r.text,flags:r.flags,marker:!!m&&links.has(m[1])};
+        });
+        capture.finish({id,title,rows,extra,issues:report.findings.length,markers:[...links.values()],
+          forward:counts[0],reverse:counts[1],repairPositions:spots.length});
+        return;
+      }
       if(audit&&!job)report.findings.push(...audit.coverage(report.rows).warnings);
       if(job?.step==='first'){
         pendingJob={step:'second',id:job.id,first:audit.snapshot(report)};
@@ -1473,6 +1526,7 @@ void (function localChatMarkdown() {
       }else{finish(report);save(title,report)}
     }catch(e){
       if(closed || pending || pendingJob || !onTarget())return;
+      if(capture){capture.finish(cancel?{cancelled:true}:{error:'网页扫描失败。'});return}
       offerSummary(null);
       ui.state.style.color='#974715';ui.state.textContent=cancel?'已停止':'导出未完成';
       ui.details.textContent=cut(String(e.message||'未能识别页面布局'),240);
@@ -1498,6 +1552,7 @@ void (function localChatMarkdown() {
       if(!closed && onTarget() && sc?.isConnected && startY!==undefined){
         try{sc.scrollTo({top:nearEnd?maximum():Math.min(startY,maximum()),behavior:'instant'})}catch{}
       }
+      if(capture){ui.close.onclick();return}
       ui.stop.hidden=ui.pause.hidden=true;ui.again.hidden=ui.restore.hidden=false;ui.diagText.textContent=diagnostics();
       if(!onTarget())ui.close.onclick();
       if(pendingJob&&!closed&&onTarget()){
@@ -1514,6 +1569,7 @@ void (function localChatMarkdown() {
     }
   }
   async function start(){
+    if(capture){run().catch(()=>capture.finish({error:'页面读取失败。'}));return}
     if(audit){
       try{storedJob=await audit.request('peek',canonical)}catch{
         ui.message.textContent='验收存储不可用，可尝试重新加载扩展。';

@@ -178,6 +178,13 @@ p,blockquote,ul,ol,.scroll,.code,pre{margin:0 0 17px}h2,h3,h4{line-height:1.45;m
     }
     addEventListener('scroll', highlight, { passive: true });
     highlight();
+    if (payload.report) q('#report').onclick = () => {
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(new Blob([JSON.stringify(payload.report, null, 2)], {type:'application/json'}));
+      a.download='ThreadPick-lineage.json';
+      a.click();
+      setTimeout(()=>URL.revokeObjectURL(a.href),30000);
+    };
     q('#md').onclick = () => {
       const a = document.createElement('a');
       a.href = URL.createObjectURL(
@@ -222,6 +229,7 @@ p,blockquote,ul,ol,.scroll,.code,pre{margin:0 0 17px}h2,h3,h4{line-height:1.45;m
     scope = '当前会话 · 离线副本',
     source = '',
     extra = [],
+    report,
   }) {
     const safeSource = /^https:\/\/(?:chatgpt\.com|chat\.openai\.com)\/[\w/-]+$/.test(source)
       ? source
@@ -278,7 +286,7 @@ p,blockquote,ul,ol,.scroll,.code,pre{margin:0 0 17px}h2,h3,h4{line-height:1.45;m
           '</a>',
       )
       .join('');
-    const data = JSON.stringify({ texts: rows.map((r) => r.text || ''), markdown })
+    const data = JSON.stringify({ texts: rows.map((r) => r.text || ''), markdown, report })
       .replace(/</g, '\\u003c')
       .replace(/>/g, '\\u003e')
       .replace(/&/g, '\\u0026');
@@ -291,7 +299,9 @@ p,blockquote,ul,ol,.scroll,.code,pre{margin:0 0 17px}h2,h3,h4{line-height:1.45;m
       '</style></head><body>' +
       '<header><button id="toc" aria-label="切换目录"><svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="1.5" y="2" width="17" height="16" rx="3"/><path d="M8 2V18"/></svg></button><strong>' +
       esc(title) +
-      '</strong><button id="theme" class="right">深色</button><button id="md">↓ Markdown</button></header>' +
+      '</strong><button id="theme" class="right">深色</button>' +
+      (report?'<button id="report">核对报告</button>':'') +
+      '<button id="md">↓ Markdown</button></header>' +
       '<nav><label for="filter">对话目录</label><input id="filter" placeholder="搜索提问和回复" type="search">' +
       links +
       '</nav><section><main><aside><details><summary><span>' +

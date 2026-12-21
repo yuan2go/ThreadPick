@@ -43,20 +43,32 @@ async function launch(tab, audit) {
   }
 }
 chrome.action.onClicked.addListener((tab) => launch(tab, false));
+async function launchTrace(tab) {
+  const url = new URL(tab.url);
+  const id = url.pathname.match(/^\/(?:[\w-]+\/)*c\/([\w-]{1,150})\/?$/)?.[1];
+  if (url.origin !== 'https://chatgpt.com' || !id)
+    return badge(tab.id, '?', '请在 ChatGPT 会话中启动追溯');
+  await chrome.tabs.create({ url: chrome.runtime.getURL('trace.html#' + tab.id + '/' + id) });
+}
 chrome.commands?.onCommand.addListener((command, tab) => {
+  if (command === 'trace' && tab?.url) return launchTrace(tab);
   if (command === 'audit') return launch(tab, true);
 });
 
 // A local extension page owns the file input. Never send backup data to a website.
 chrome.runtime?.onMessage?.addListener((message, sender) => {
   if (
-    !['threadpick-recover', 'threadpick-branches'].includes(message?.type) ||
+    !['threadpick-recover', 'threadpick-branches', 'threadpick-trace'].includes(message?.type) ||
     sender.id !== chrome.runtime.id ||
     sender.frameId !== 0 ||
     !sender.tab ||
     !allowed(sender.url)
   )
     return;
+  if (message.type === 'threadpick-trace') {
+    launchTrace({ id: sender.tab.id, url: sender.url });
+    return;
+  }
   if (message.type === 'threadpick-branches') {
     chrome.tabs.create({ url: chrome.runtime.getURL('inspect.html#branches') });
     return;

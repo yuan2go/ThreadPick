@@ -51,5 +51,5 @@ export function readExport(input, id) {
     previous = pos + len;
     return { mid, role, text: md.slice(pos, previous) };
   });
-  return { ...(data.source==='backup'?{source:'backup'}:{}), id: data.id, rows, partial: data.partial, issues: data.issues };
+  return { ...(['backup','trace'].includes(data.source)?{source:data.source}:{}), id: data.id, rows, partial: data.partial, issues: data.issues };
 }

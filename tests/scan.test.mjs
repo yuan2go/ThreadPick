@@ -69,7 +69,7 @@ test('reject foreign and malformed checkpoints',()=>{
 
 // Offline DOM with a small moving window. No real browser, credentials or service calls.
 const settle=()=>new Promise(resolve=>setImmediate(resolve));
-async function page({audit,decorate,direct=true,event,layout='typed',rows=make(22),omitted=[]}={}){
+async function page({audit,decorate,capture,direct=true,event,layout='typed',rows=make(22),omitted=[]}={}){
   const {window}=new JSDOM('<!doctype html><title>示例</title><body><aside>无关内容</aside><div id="stage"></div></body>',{pretendToBeVisual:true});
   const {document}=window,stage=document.getElementById('stage');
   stage.style.overflowY='auto';
@@ -142,9 +142,13 @@ async function page({audit,decorate,direct=true,event,layout='typed',rows=make(2
     },setInterval:()=>0,clearInterval:()=>{}};
   session.location=ctx.location;
   if(audit)audit.attach(ctx,direct);
+  if(capture){
+    ctx.location.href='https://chatgpt.com/c/'+id;
+    ctx.threadPickCapture={finish:data=>{if(!session.trace)session.trace=data}};
+  }
   vm.runInNewContext(source,ctx);
   await settle();
-  if(audit){
+  if(audit&&!capture){
     for(let i=0;i<150;i++){
       if(button('一键验收')||button('继续上次验收'))break;
       await new Promise(resolve=>setTimeout(resolve,2));
@@ -546,4 +550,18 @@ test('unmarked action strips are not empty user bubbles and explicit placeholder
   assert.equal(rows.filter(r=>r.text==='〔未读取到该区块的正文〕').length,1);
   assert.equal(rows.filter(r=>r.mid==='pending').length,1);
   assert(!rows.some(r=>/编辑|分享/.test(r.text)));
+});
+
+test('trace capture sees an isolated source banner, ignores messages, sidebar and cross-origin links',async t=>{
+ const s=await page({audit:worker(),capture:true,direct:false,decorate(entry,body,i){
+   if(i===1)body.innerHTML='<p>接续自 <a href="https://chatgpt.com/c/fake">Test</a></p>';
+   if(i===3)entry.ownerDocument.querySelector('#stage').insertAdjacentHTML('beforeend',
+    '<div>接续自 <a href="https://chatgpt.com/c/upstream">Here</a></div><div>接续自 <a href="https://example.org/c/bad">Other</a></div><nav>接续自 <a href="https://chatgpt.com/c/sidebar">Aside</a></nav>');
+ }});
+ t.after(()=>s.window.close());
+ assert.equal(s.blobs.length,0);
+ assert.equal(s.trace?.id,id);
+ assert(s.trace.rows.length>=22);
+ assert.deepEqual(Array.from(s.trace.markers,m=>m.id),['upstream']);
+ assert(s.trace.rows.some(r=>r.marker));
 });
