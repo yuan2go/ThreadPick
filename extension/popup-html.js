@@ -36,6 +36,8 @@ function articles(messages, includeThinking, prefix = '') {
   return messages.map((m, i) => `${m.layerStart ? '<h2>会话分段 · ' + escape(m.layerStart) + '</h2>' : ''}<article id="${prefix}m${i}"><h2>${i+1} · ${m.role === 'user' ? '用户' : '助手'}</h2>
 ${includeThinking && m.thinking ? '<details><summary>思考过程</summary>' + body(m.thinking) + '</details>' : ''}
 <div class="message">${body(m.content)}</div>
+${(m.assets || []).map(a => a.image ? '<p><img style="max-width:100%" src="' + a.path + '" alt="' + escape(a.name) + '"></p>' :
+  '<p><a href="' + a.path + '">' + escape(a.name) + '</a></p>').join('')}
 ${(m.attachments || []).map(s => '<p>附件 · ' + escape(s) + '</p>').join('')}</article>`).join('\n');
 }
 
@@ -54,7 +56,7 @@ export function toHTML(conv, { includeThinking = false } = {}) {
   ).join('\n') : articles(conv.messages, includeThinking);
   return `<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src file:; style-src 'unsafe-inline'; base-uri 'none'">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>${title}</title><style>
 :root{color-scheme:light dark;font:16px/1.65 system-ui,sans-serif}
@@ -74,7 +76,8 @@ nav.branches{position:sticky;top:2rem;max-height:calc(100vh - 4rem);overflow:aut
  table{table-layout:fixed;width:100%}h1,h2,h3,summary{break-after:avoid}tr{break-inside:avoid}
  article{padding:10pt 0}.message{orphans:3;widows:3}
 }
-</style></head><body>${conv.branches ? nav : ''}<main><header><h1>${title}</h1>
+</style></head><body>
+${(conv.panelAssets || []).map(a => '<p><a href="' + a.path + '">Canvas · ' + escape(a.name) + '</a></p>').join('')}${conv.branches ? nav : ''}<main><header><h1>${title}</h1>
 ${source ? '<a rel="noreferrer" href="' + escape(source) + '">原会话</a>' : ''} · ${conv.platform} · ${conv.source} · ${conv.branches ? '当前分支' : ''}共 ${conv.messages.length} 条<br>${escape(conv.exportedAt)}
 ${conv.branchLabel ? '<p>所选分支 · ' + escape(conv.branchLabel) + '</p>' : ''}
 ${lineage}

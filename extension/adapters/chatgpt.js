@@ -25,7 +25,38 @@ globalThis.threadPickChatGPT = (() => {
       .filter(Boolean).join('\n\n');
   }
 
-  function fromPath(path, warnings) {
+  function visibleMedia() {
+    const { messageNodes, readNodes } = globalThis.threadPickDOM;
+    const nodes = messageNodes(document, '[data-message-author-role],[data-turn]').filter(n =>
+      n.querySelector('img,canvas,canvas-editor,[data-canvas],.canvas-content,[data-testid="canvas"],a[download],.attachment-chip,button'));
+    return new Map(readNodes(nodes, new Set()).filter(m => m.id && m.media).map(m => [m.id, m]));
+  }
+
+  function collectMedia(row, parts, files, visible) {
+    const media = visible?.role === row.role ? [...visible.media] : [];
+    for (const [i, name] of (row.attachments || []).entries()) {
+      const src = files[i]?.download_url || files[i]?.url;
+      const item = media.find(m => m.name === name);
+      if (item) item.src ||= src;
+      else media.push({ kind: 'file', name, src });
+    }
+    // API asset pointers are opaque identifiers, never relative fetch URLs.
+    let i = 0;
+    const images = media.filter(m => m.kind === 'image');
+    for (const part of parts) {
+      const type = part?.content_type || part?.type;
+      if (!part?.asset_pointer && !/image|audio|video/.test(type)) continue;
+      const src = part.download_url || part.url || part.image_url?.url;
+      const image = /image/.test(type) && images[i++];
+      if (image) image.src ||= src;
+      else media.push({ name: part.name || part.alt || '媒体', kind: /image/.test(type) ? 'image' : 'file', src });
+    }
+    if (media.length) row.media = media;
+    const names = media.filter(m => m.kind !== 'image').map(m => m.name);
+    if (names.length) row.attachments = [...new Set([...(row.attachments || []), ...names])];
+  }
+
+  function fromPath(path, warnings, media) {
     const messages = [], pending = [], seen = new Set();
     function flush() {
       if (!pending.length) return;
@@ -78,6 +109,7 @@ globalThis.threadPickChatGPT = (() => {
       if (seen.has(row.id)) throw Error('主线中存在重复的消息 ID，已停止导出。');
       seen.add(row.id);
       if (files.length) row.attachments = files;
+      if (media) collectMedia(row, parts, meta.attachments, media.get(row.id));
       messages.push(row);
       if (role === 'assistant') flush();
     }
@@ -86,12 +118,17 @@ globalThis.threadPickChatGPT = (() => {
     return messages;
   }
 
-  async function get(path, headers = {}) {
+  async function get(path, headers = {}, signal) {
+    const timeout = AbortSignal.timeout(30000);
+    const controller = new AbortController();
+    const cancel = () => controller.abort();
+    signal?.addEventListener('abort', cancel, { once: true });
+    timeout.addEventListener('abort', cancel, { once: true });
     try {
       return await fetch(location.origin + path, {
         credentials: 'same-origin', mode: 'same-origin', redirect: 'error', cache: 'no-store',
         referrerPolicy: 'no-referrer',
-        headers, signal: AbortSignal.timeout(30000),
+        headers, signal: controller.signal,
       });
     } catch {
       return null;
@@ -114,12 +151,13 @@ globalThis.threadPickChatGPT = (() => {
     const path = selected ? selected.path :
       branchMode === 'all' ? branches[0].path : threadPickMainline(doc, target.id);
     const title = doc.title || document.title || target.id;
-    const warnings = new Set(), messages = fromPath(path, warnings);
+    const media = options.archive ? visibleMedia() : null;
+    const warnings = new Set(), messages = fromPath(path, warnings, media);
     const result = { source: 'api', title, messages };
     if (selected) result.branchLabel = selected.label;
     if (branchMode === 'all') {
       result.branches = branches.map(b => ({
-        ...metadata(b), messages: b.isCurrent ? messages : fromPath(b.path, warnings),
+        ...metadata(b), messages: b.isCurrent ? messages : fromPath(b.path, warnings, media),
       }));
     }
     if (traceUpstream) {
@@ -148,7 +186,7 @@ globalThis.threadPickChatGPT = (() => {
         if (!parent) { stop('接口数据无效'); break; }
         try {
           const parentRows = parentPath(parent, next, childPath);
-          const rows = fromPath(parentRows, warnings);
+          const rows = fromPath(parentRows, warnings, media);
           const name = typeof parent.title === 'string' && parent.title.trim() ? parent.title : id;
           parents.unshift({ messages: rows, title: name });
           childPath = parentRows;
@@ -180,6 +218,7 @@ globalThis.threadPickChatGPT = (() => {
   return async function capture(target, progress, current = () =>
     location.origin + location.pathname.replace(/\/$/, '') === target.url, options = {}) {
     function checkPage() {
+      options.signal?.throwIfAborted();
       if (!current() || new URL(target.url).origin !== location.origin) throw Error('会话已切换，请重新打开扩展。');
     }
     const { branchMode = 'current', traceUpstream, inspectOnly } = options;
@@ -188,14 +227,14 @@ globalThis.threadPickChatGPT = (() => {
     if (target.api) {
       await progress('正在读取当前登录状态…');
       checkPage();
-      const session = await get('/api/auth/session');
+      const session = await get('/api/auth/session', {}, options.signal);
       const token = session?.status === 200 && (await session.json().catch(() => null))?.accessToken;
       checkPage();
       if (typeof token === 'string' && token.trim()) {
         function request(id) {
           checkPage();
           if (!valid(id)) throw Error('会话 ID 无效。');
-          return get('/backend-api/conversation/' + encodeURIComponent(id), { Authorization: 'Bearer ' + token });
+          return get('/backend-api/conversation/' + encodeURIComponent(id), { Authorization: 'Bearer ' + token }, options.signal);
         }
         await progress('正在通过接口读取完整会话…');
         const response = await request(target.id);

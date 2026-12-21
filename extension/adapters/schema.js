@@ -22,10 +22,13 @@ const string = (s) => typeof s === 'string';
 const strings = (list) => Array.isArray(list) && list.every(string);
 
 const nonempty = s => string(s) && !!s.trim();
+const validAssets = assets => assets === undefined || (Array.isArray(assets) && assets.every(a =>
+  nonempty(a?.name) && nonempty(a.path) && /^assets\/\d+_[\p{L}\p{N}._-]+$/u.test(a.path)));
 const validMessages = rows => Array.isArray(rows) && rows.every(m =>
   ['user', 'assistant'].includes(m?.role) && nonempty(m.id) && string(m.content) &&
   (m.layerStart === undefined || nonempty(m.layerStart)) &&
   (m.thinking === undefined || string(m.thinking)) &&
+  validAssets(m.assets) &&
   (m.attachments === undefined || strings(m.attachments)));
 
 function validBranches(branches, filtered) {
@@ -59,7 +62,7 @@ export function validate(conv) {
       !/^\d{4}-\d\d-\d\dT/.test(conv.exportedAt) || !Number.isFinite(Date.parse(conv.exportedAt)) ||
       !(conv.source === 'dom' || (conv.source === 'api' && target.api)) ||
       (conv.partial !== undefined && typeof conv.partial !== 'boolean') ||
-      !strings(conv.warnings) || !validMessages(conv.messages) ||
+      !strings(conv.warnings) || !validMessages(conv.messages) || !validAssets(conv.panelAssets) ||
       (conv.source !== 'api' && [conv.branchLabel, conv.branches, conv.lineage].some(v => v !== undefined)) ||
       (conv.branchLabel !== undefined && !nonempty(conv.branchLabel)) ||
       (conv.branches !== undefined && !validBranches(conv.branches, conv.filtered)) ||
@@ -89,6 +92,7 @@ export function toMarkdown(conv, { includeThinking = false, indexed = false } = 
     ' · 导出时间 ' + conv.exportedAt + ' · 来源 ' + conv.source +
     (conv.branches ? ' · 当前分支共 ' : ' · 共 ') + conv.messages.length + ' 条\n';
   for (const warning of conv.warnings) md += '\n> ' + label(warning) + '\n';
+  for (const a of conv.panelAssets || []) md += '\n[Canvas · ' + label(a.name) + '](' + a.path + ')\n';
 
   if (conv.branchLabel) md += '\n**所选分支** ' + label(conv.branchLabel) + '\n';
   if (conv.lineage?.length > 1) {
@@ -109,6 +113,9 @@ export function toMarkdown(conv, { includeThinking = false, indexed = false } = 
       }
       if (m.content) parts.push(m.content);
       for (const name of m.attachments || []) parts.push('〔附件〕 ' + label(name));
+      for (const asset of m.assets || []) {
+        parts.push((asset.image ? '!' : '') + '[' + label(asset.name).replace(/[[\]\\]/g, '\\$&') + '](' + asset.path + ')');
+      }
       const body = (parts.join('\n\n') || '〔无可导出的正文〕').replace(/\r\n?/g, '\n');
       if (indexed && primary) rows.push([md.length, body.length, m.role, /^[\w-]{1,150}$/.test(m.id) ? m.id : '']);
       md += body + '\n';

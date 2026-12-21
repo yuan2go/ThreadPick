@@ -68,8 +68,13 @@ async function popup(t, url, storage = mockStorage()) {
   const chrome = {
     tabs: { query: async () => [{ id: 1, url, title: '会话预览' }],
       sendMessage: async (_, msg) => msg.type === 'threadpick-preview' ? { url, users: 2, assistants: 2 } : conv },
-    scripting: { executeScript: async args => args.files ? [{ documentId: 'doc' }] : [{ result: conv }] },
-    storage, runtime: { onMessage: { addListener() {}, removeListener() {} } },
+    storage, runtime: { sendMessage: async ({ type, requestId, options }) => {
+      if (type !== 'threadpick-start-export') return null;
+      const selected = exporter.selectMessages(conv, options);
+      return { requestId, stats: { users: 2, assistants: 2, rounds: 2, title: conv.title, source: conv.source },
+        text: exporter.report(conv, selected.messages.length), warn: !!conv.warnings.length,
+        payload: { md: exporter.toMarkdown(selected, options) } };
+    } },
   };
   let copied;
   for (const [key, value] of Object.entries({ chrome, document: window.document,
@@ -89,7 +94,7 @@ test('ChatGPT Free gates, opt-in mock activation, range validation and filtered 
   assert.equal(el('platform').textContent, 'ChatGPT');
   assert.match(el('engine').textContent, /API/);
   assert.equal(el('plan').textContent, 'FREE');
-  for (const id of ['pdf','notes','range','batch','inspect','trace-upstream']) {
+  for (const id of ['pdf','zip','notes','range','batch','inspect','trace-upstream']) {
     el(id).click();
     assert.equal(el('sheet').open, true);
     assert.equal(el('md').getAttribute('aria-pressed'), 'true');
@@ -153,7 +158,7 @@ test('open build has no paywall, badges or license requirement for any popup con
   const { el, window, storage } = await popup(t, chat);
   for (const id of ['plan','upgrade','license']) assert.ok(el(id).hidden);
   assert.equal(window.document.querySelectorAll('[data-feature]:not([hidden])').length, 0);
-  for (const id of ['pdf','notes','html','md']) {
+  for (const id of ['pdf','zip','notes','html','md']) {
     el(id).click();
     assert.equal(el(id).getAttribute('aria-pressed'), 'true');
   }

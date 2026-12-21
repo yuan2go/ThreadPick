@@ -86,9 +86,12 @@ async function checkPopup(source, launch, unlocked) {
       }
       if (!req.isNavigationRequest()) return route.abort();
       return route.fulfill({ contentType: 'text/html;charset=utf-8', body:
-        '<title>Offline</title><main><user-query>问题</user-query><model-response>' +
+        '<title>Offline</title><main><user-query>问题<button><img alt="photo.png" ' +
+        'src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=">' +
+        '</button></user-query><model-response>' +
         '<details><summary>Show thinking</summary>思考示例</details><message-content>回答</message-content>' +
-        '</model-response></main><script>window.fetch = () => { throw Error("page fetch"); }</script>' });
+        '</model-response></main><aside><canvas-editor>offline-canvas</canvas-editor></aside>' +
+        '<script>window.fetch = () => { throw Error("page fetch"); }</script>' });
     });
     const open = async route => {
       await tab.goto(origin + route);
@@ -96,13 +99,13 @@ async function checkPopup(source, launch, unlocked) {
     };
     const download = async id => {
       await page.click('#' + id);
-      const [file] = await Promise.all([page.waitForEvent('download'), page.click('#export')]);
+      const [file] = await Promise.all([tab.waitForEvent('download'), page.click('#export')]);
       return readFileSync(await file.path(), 'utf8');
     };
     await open('/');
     await page.locator('#unsupported').waitFor();
     await open('/c/' + demo.id + '?private=omit');
-    const dock = tab.locator('html > div');
+    const dock = tab.locator('html > div').first();
     await dock.waitFor();
     assert.equal(await dock.evaluate(n => n.shadowRoot), null);
     await page.locator('#conversation').waitFor();
@@ -154,6 +157,41 @@ async function checkPopup(source, launch, unlocked) {
     await open('/u/0/app/test');
     await page.check('#thinking');
     assert.equal(await page.isVisible('#branches'), false);
+    let downloads = 0;
+    tab.on('download', () => downloads++);
+    if (unlocked) {
+      await page.click('#md');
+      await page.click('#export');
+      await page.locator('#stop').waitFor();
+      await page.goto('about:blank');
+      await page.goto(popup);
+      await page.locator('#stop').waitFor();
+      assert.match(await page.innerText('#status'), /Gemini/);
+      assert.equal(await page.isDisabled('#export'), true);
+      assert.equal(await tab.locator('html > div').last().evaluate(n => n.shadowRoot), null);
+      await page.click('#stop');
+      await page.getByText('已停止导出').waitFor();
+      assert.equal(downloads, 0);
+      await page.click('#zip');
+      await page.click('#export');
+      await page.locator('#stop').waitFor();
+      const file = tab.waitForEvent('download');
+      await page.goto('about:blank');
+      const zip = readFileSync(await (await file).path());
+      assert.equal(zip.readUInt32LE(), 0x04034b50);
+      assert.ok(zip.includes('conversation.html') && zip.includes('manifest.json'));
+      assert.ok(zip.includes('assets/01_photo.png') && zip.includes('assets/02_Canvas.txt') && zip.includes('offline-canvas'));
+      assert.equal(downloads, 1);
+      await page.goto(popup);
+      await page.click('#md');
+      await page.click('#export');
+      await page.locator('#stop').waitFor();
+      const size = tab.viewportSize();
+      await tab.mouse.click(size.width - 52, size.height - 38);
+      await page.getByText('已停止导出').waitFor();
+      assert.equal(downloads, 1);
+      console.log('PASS MV3 closed popup, progress recovery, stop without download, detached ZIP');
+    }
     const html = await download('html');
     assert.match(html, /思考示例/);
     assert.match(html, /回答/);
@@ -175,7 +213,7 @@ async function checkPopup(source, launch, unlocked) {
     if (unlocked) assert.deepEqual(await worker.evaluate(() => chrome.storage.local.get(['license', 'licenseTestMode'])), {});
     await page.click('#batch');
     await page.check('#tabs input');
-    const [batch] = await Promise.all([page.waitForEvent('download'), page.click('#confirm')]);
+    const [batch] = await Promise.all([tab.waitForEvent('download'), page.click('#confirm')]);
     assert.match(readFileSync(await batch.path(), 'utf8'), /回答/);
     await page.click('#cancel');
     await page.click('#notes');

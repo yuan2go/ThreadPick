@@ -17,18 +17,18 @@ export async function capture(target, includeThinking, requestId, onProgress, op
   try {
     const read = target.platform === 'chatgpt' ? globalThis.threadPickChatGPT : globalThis.threadPickGemini;
     const data = await read(target, async text => {
-      // A popup can disappear mid-read. Do not continue scrolling or start another
-      // authenticated request if the initiating popup is no longer listening.
-      const alive = onProgress ? onProgress(text) : await chrome.runtime.sendMessage({ type: 'threadpick-progress', requestId, text })
-        .catch(() => false);
-      if (alive !== true) throw Error('导出弹窗已关闭。');
+      options.signal?.throwIfAborted();
+      if (onProgress) onProgress(text);
+      else if (requestId) chrome.runtime.sendMessage({ type: 'threadpick-progress', requestId, text }).catch(() => {});
       if (!current()) throw Error(changed.error);
     }, current, options);
     if (!current()) return changed;
     if (options.inspectOnly) return data;
-    if (!includeThinking) {
-      for (const row of data.messages) delete row.thinking;
-      for (const branch of data.branches || []) for (const row of branch.messages) delete row.thinking;
+    for (const rows of [data.messages, ...(data.branches || []).map(b => b.messages)]) {
+      for (const row of rows) {
+        if (!includeThinking) delete row.thinking;
+        if (!options.archive) delete row.media;
+      }
     }
     return { ...data, title: data.title || target.id, platform: target.platform,
       id: target.id, url: target.url, exportedAt: new Date().toISOString() };
@@ -54,7 +54,7 @@ export function toMarkdown(conv, options) {
 export function download(conv, format, text) {
   const type = format === 'md' ? 'text/markdown' : 'text/html';
   const link = document.createElement('a');
-  link.href = URL.createObjectURL(new Blob([text], { type: type + ';charset=utf-8' }));
+  link.href = URL.createObjectURL(text instanceof Blob ? text : new Blob([text], { type: type + ';charset=utf-8' }));
   link.download = filename(conv, format);
   link.click();
   setTimeout(() => URL.revokeObjectURL(link.href), 60000);
@@ -108,4 +108,12 @@ export function report(conv, count) {
 export function openOutput(conv, includeThinking, vault = false) {
   return chrome.runtime.sendMessage({ type: 'threadpick-output', conv, includeThinking, vault })
     .then(ok => { if (!ok) throw Error('无法打开离线导出视图，请重试。'); });
+}
+
+export function writeClipboard({ md, html }) {
+  if (!html) return navigator.clipboard.writeText(md);
+  return navigator.clipboard.write([new ClipboardItem({
+    'text/html': new Blob([html], { type: 'text/html' }),
+    'text/plain': new Blob([md], { type: 'text/plain' }),
+  })]);
 }

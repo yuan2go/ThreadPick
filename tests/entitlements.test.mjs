@@ -6,7 +6,7 @@ import { activate } from '../extension/license.js';
 
 const free = ['export_markdown', 'export_html', 'copy_markdown', 'include_thinking', 'assistant_filter'];
 const pro = ['branch_select', 'branch_all_export', 'upstream_trace', 'range_filter', 'batch_export',
-  'export_pdf', 'export_notes'];
+  'export_pdf', 'export_zip', 'export_notes'];
 
 test('open by default without a license, storage lookup or network verification', async t => {
   assert.equal(config.unlockAll, true);
