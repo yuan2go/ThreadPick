@@ -30,7 +30,11 @@ docker compose up -d --build --wait
 
 扩展使用 activeTab、scripting 和 storage。页内脚本仅匹配 chatgpt.com、chat.openai.com 和 gemini.google.com 的 HTTPS 页面。在弹窗设置中可关闭悬浮按钮。主题、开关和 License 状态保存在本机。弹窗预览统计已载入的消息，导出、复制或首次开启轮次范围时再读取会话。ChatGPT 普通会话在当前标签页的隔离环境中请求同源 /api/auth/session，临时使用 accessToken 读取当前会话。令牌不会写入导出文件、存储或发送到拾谈服务。Gemini、ChatGPT 分享页、旧扫描面板及书签只读取网页。需要原有的普通扫描和断点时，在 ChatGPT 弹窗的设置中打开扫描面板。
 
-Pro 支持通过浏览器打印保存 PDF、将 Markdown 保存至本地 Obsidian Vault、复制 Notion 块、指定轮次和批量导出当前窗口中勾选的会话。定价为占位，尚未接入购买或远程校验。开发测试时在扩展 Service Worker 控制台执行 `chrome.storage.local.set({ licenseTestMode: true })`，再在设置中激活 `TPRO-TEST-2026-DEMO`。测试后执行 `chrome.storage.local.remove(["licenseTestMode", "license"])` 即可恢复 Free。
+当前版本默认开放全部功能，无需激活。可直接打印保存 PDF、保存到本地 Obsidian Vault、复制 Notion 块、指定轮次或批量导出。ChatGPT 普通会话还可读取分支列表、选择一个分支或导出全部分支。勾选上游追溯后，弹窗会使用同源 API 最多读取 10 层父会话。拼接位置无法确认时保留独立分段并提示核对。
+
+权益配置集中在 [extension/entitlements.js](extension/entitlements.js)。将 `unlockAll` 改为 `false` 并重新加载扩展，即按 `features` 中的 Free / Pro 分级和本机 License 状态限制使用。`showProBadgesWhenUnlocked` 只控制开放模式的标识。`licenseEndpoint` 默认留空，尚未接入购买或线上校验。发布 ZIP 前需重新运行 `npm --prefix frontend run build`。
+
+仅在受限模式下测试模拟激活时，在扩展 Service Worker 控制台执行 `chrome.storage.local.set({ licenseTestMode: true })`，再在设置中激活 `TPRO-TEST-2026-DEMO`。测试后执行 `chrome.storage.local.remove(["licenseTestMode", "license"])` 即可恢复 Free。
 
 Gemini 会逐批保存页面可见的消息，按消息 ID 或可确认的重叠正文核对相邻批次。没有可靠重叠或内容冲突时停止导出。ChatGPT 降级、加载超限或检测到内容缺失时，文件名会带「待核对」，Markdown 索引也会标记为部分稿。关闭弹窗将中止后续读取，已经发出的请求可能仍会完成。
 

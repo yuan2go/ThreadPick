@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node --test tests/web.test.mjs tests/scan.test.mjs tests/handoff.test.mjs tests/branches.test.mjs tests/lineage.test.mjs tests/live.test.mjs tests/adapters.test.mjs tests/popup-ui.test.mjs",
+    "test": "node --test tests/web.test.mjs tests/scan.test.mjs tests/handoff.test.mjs tests/branches.test.mjs tests/lineage.test.mjs tests/live.test.mjs tests/adapters.test.mjs tests/popup-ui.test.mjs tests/entitlements.test.mjs",
     "smoke": "node tests/smoke.mjs",
     "ui": "node tests/ui.mjs"
   },

@@ -27,6 +27,11 @@ export async function checkPermissions(worker, page) {
 }
 
 export async function popupBrowser(source, launch) {
+  await checkPopup(source, launch, true);
+  await checkPopup(source, launch, false);
+}
+
+async function checkPopup(source, launch, unlocked) {
   const temp = mkdtempSync(join(tmpdir(), 'threadpick-popup-'));
   const path = join(temp, 'extension');
   const origin = 'http://127.0.0.1:18736';
@@ -54,6 +59,7 @@ export async function popupBrowser(source, launch) {
       return JSON.stringify({ ...manifest, host_permissions: local });
     });
     edit('adapters/schema.js', s => s.replace('https://chatgpt.com', origin).replace('https://gemini.google.com', origin));
+    if (!unlocked) edit('entitlements.js', s => s.replace('unlockAll: true', 'unlockAll: false'));
     // Open popup.html as a separate extension tab, pointing at the synthetic tab.
     edit('popup.js', s => s.replaceAll('active: true, currentWindow: true', "url: 'http://127.0.0.1/*'"));
     ctx = await chromium.launchPersistentContext('', {
@@ -100,14 +106,29 @@ export async function popupBrowser(source, launch) {
     await dock.waitFor();
     assert.equal(await dock.evaluate(n => n.shadowRoot), null);
     await page.locator('#conversation').waitFor();
+    assert.equal(await page.isVisible('#upgrade'), !unlocked);
+    assert.equal(await page.isVisible('#plan'), !unlocked);
+    if (unlocked) assert.equal(await page.locator('[data-feature]:visible').count(), 0);
+    else {
+      await page.click('#inspect');
+      await page.locator('#sheet').waitFor();
+      assert.deepEqual(requests, []);
+      await page.click('#close');
+      await worker.evaluate(() => chrome.storage.local.set({ licenseTestMode: true }));
+      await page.click('#pdf');
+      await page.click('#enterKey');
+      await page.fill('#key', 'TPRO-TEST-2026-DEMO');
+      await page.click('#activate');
+      await page.getByText('Pro 已激活', { exact: false }).waitFor();
+      await page.click('#back');
+    }
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 380);
     if (process.env.POPUP_PREVIEW) {
       await page.screenshot({ path: 'target/light.png' });
       await page.click('#theme');
       await page.screenshot({ path: 'target/dark.png', animations: 'disabled' });
       await page.click('#pdf');
-      await page.screenshot({ path: 'target/sheet.png', animations: 'disabled' });
-      await page.click('#close');
+      await page.screenshot({ path: 'target/pdf.png', animations: 'disabled' });
     }
     const md = await download('md');
     assert.equal(readExport(md, demo.id).rows.length, 2);
@@ -151,13 +172,7 @@ export async function popupBrowser(source, launch) {
       tab.mouse.click(width - 110, height / 2 - 54),
     ]);
     assert.match(readFileSync(await fromDock.path(), 'utf8'), /回答/);
-    await worker.evaluate(() => chrome.storage.local.set({ licenseTestMode: true }));
-    await page.click('#pdf');
-    await page.click('#enterKey');
-    await page.fill('#key', 'TPRO-TEST-2026-DEMO');
-    await page.click('#activate');
-    await page.getByText('Pro 已激活', { exact: false }).waitFor();
-    await page.click('#back');
+    if (unlocked) assert.deepEqual(await worker.evaluate(() => chrome.storage.local.get(['license', 'licenseTestMode'])), {});
     await page.click('#batch');
     await page.check('#tabs input');
     const [batch] = await Promise.all([page.waitForEvent('download'), page.click('#confirm')]);
@@ -194,7 +209,7 @@ export async function popupBrowser(source, launch) {
     assert.equal(await print.locator('article').count(), 2);
     await tab.evaluate(() => history.pushState(null, '', '/'));
     await dock.waitFor({ state: 'detached' });
-    console.log('PASS MV3 dock download, SPA change, Pro activation, batch, Vault and offline printing');
+    console.log('PASS MV3 dock, SPA, batch, Vault, Notion, print', unlocked ? 'without activation' : 'after Free gate and Pro activation');
     console.log('PASS MV3 popup: isolated fetch, same-origin cookies, scoped Bearer header, Markdown and offline HTML');
   } finally {
     await ctx?.close();

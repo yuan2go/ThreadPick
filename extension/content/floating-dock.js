@@ -1,6 +1,7 @@
 // Run in the extension's isolated world. No history patches or page-world message bridge.
 (async () => {
-  const { identify, capture, validate, toMarkdown, toHTML, download, report, openOutput, isPro } =
+  const { identify, capture, validate, toMarkdown, toHTML, download, report, openOutput,
+    getEntitlementState, canUse, EXPORT_FEATURES, showProBadge } =
     await import(chrome.runtime.getURL('export.js'));
   const storage = chrome.storage.local;
   const host = document.createElement('div');
@@ -45,13 +46,14 @@
         <button id="md">导出 Markdown (.md)</button>
         <button id="html">导出离线网页 (.html)</button>
         <button id="copy">复制全文到剪贴板</button>
-        <button id="pdf">导出精美 PDF <b>PRO</b></button>
+        <button id="pdf">导出精美 PDF <b hidden>PRO</b></button>
         <output></output>
         <button id="hide">隐藏此悬浮球</button>
       </aside>
     </section>`;
 
   const el = id => root.getElementById(id);
+  el('pdf').querySelector('b').hidden = !showProBadge(EXPORT_FEATURES.pdf);
   const menu = root.querySelector('aside');
   const output = root.querySelector('output');
   function expand(open) {
@@ -102,11 +104,12 @@
     try {
       const prefs = await storage.get(['license','licenseTestMode','thinking']);
       if (!current()) return;
-      if (kind === 'pdf' && !isPro(prefs)) {
-        output.textContent = 'PDF 为 Pro 权益。请在扩展弹窗中点击「升级 Pro」。';
+      const state = getEntitlementState({ license: prefs.license, licenseTestMode: prefs.licenseTestMode });
+      if (!canUse(EXPORT_FEATURES[kind], state)) {
+        output.textContent = '请在扩展弹窗中点击「升级 Pro」以使用该功能。';
         return;
       }
-      const includeThinking = prefs.thinking === true;
+      const includeThinking = prefs.thinking === true && canUse('include_thinking', state);
       if (kind !== 'copy' || pending?.thinking !== includeThinking) pending = null;
       if (!pending) {
         const result = await capture(target, includeThinking, null, text => {
@@ -153,8 +156,12 @@
       const users = nodes.filter(node => roleOf(node) === 'user').length;
       respond({ url: target.url, title: document.title, users, assistants: nodes.length - users });
     } else if (msg.type === 'threadpick-batch' && msg.url === target.url) {
-      storage.get(['license','licenseTestMode']).then(state => isPro(state) ?
-        capture(target, msg.includeThinking, msg.requestId) : { error: '请激活 Pro' })
+      storage.get(['license','licenseTestMode']).then(({ license, licenseTestMode }) => {
+        const state = getEntitlementState({ license, licenseTestMode });
+        if (!canUse('batch_export', state) || !canUse(EXPORT_FEATURES.md, state) ||
+            (msg.includeThinking && !canUse('include_thinking', state))) return { error: '请激活 Pro' };
+        return capture(target, msg.includeThinking, msg.requestId);
+      })
         .then(respond, error => respond({ error: error.message }));
       return true;
     }

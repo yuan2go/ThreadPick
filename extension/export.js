@@ -3,7 +3,7 @@ import { toHTML } from './popup-html.js';
 import { readExport } from './reader.js';
 
 export { identify, validate, toHTML };
-export { isPro } from './license.js';
+export { EXPORT_FEATURES, getEntitlementState, canUse, showProBadge } from './entitlements.js';
 
 // Chrome serializes this function. It runs in the same isolated world as the adapter files.
 export async function capture(target, includeThinking, requestId, onProgress, options = {}) {

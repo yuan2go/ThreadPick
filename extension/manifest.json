@@ -81,6 +81,7 @@
       ],
       "resources": [
         "export.js",
+        "entitlements.js",
         "adapters/schema.js",
         "popup-html.js",
         "reader.js",

@@ -1,4 +1,5 @@
 import { liveArchive, validateRoute } from './live.js';
+import { canUse, readEntitlements } from './entitlements.js';
 
 const site = 'https://chatgpt.com';
 const access = { origins: [site + '/*'] };
@@ -337,6 +338,10 @@ q('grant').onclick = async () => {
   q('stage').textContent = '未授权，未启动扫描';
 };
 if (!args) q('stage').textContent = '请在原会话按 Alt + Shift + L';
+else if (!canUse('upstream_trace', await readEntitlements())) {
+  q('stage').textContent = '上游追溯需要 Pro';
+  q('info').textContent = '请在扩展弹窗中点击「升级 Pro」，激活后重新打开追溯。';
+}
 else {
   q('target-id').textContent =
     '起点 · ' + leaf + (route.ids.length ? ' · 已配置 ' + route.ids.length + ' 层' : ' · 自动识别');
