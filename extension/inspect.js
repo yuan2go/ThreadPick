@@ -312,3 +312,38 @@ function inspectTrace() {
 }
 traceFile.onchange = traceRounds.onchange = inspectTrace;
 document.querySelector('#trace-check').onclick = inspectTrace;
+
+const bundleField = name => document.querySelector('#bundle-'+name);
+let bundleWorker, bundleBlob;
+function resetBundle(){
+  bundleWorker?.terminate();
+  bundleWorker = bundleBlob = null;
+  bundleField('save').hidden=true;
+  bundleField('result').textContent='';
+}
+for(const field of ['source','assets','ids'])bundleField(field).oninput=resetBundle;
+bundleField('start').onclick=()=>{
+  resetBundle();
+  const files=Array.from(bundleField('source').files),assets=Array.from(bundleField('assets').files);
+  const result=bundleField('result');
+  if(!files.length){result.textContent='请选择备份。';return;}
+  result.textContent='正在本机读取指定会话和匹配的文件…';
+  const task=new Worker(new URL('./bundle.js',import.meta.url),{type:'module'});
+  bundleWorker=task;
+  task.onerror=()=>{if(task===bundleWorker)result.textContent='本机处理失败，请检查备份。';task.terminate();};
+  task.onmessage=({data})=>{
+    task.terminate();
+    if(task!==bundleWorker)return;
+    result.textContent=data.error||data.summary;
+    if(data.blob){bundleBlob=data.blob;bundleField('save').hidden=false;}
+  };
+  task.postMessage({files,assets,lines:bundleField('ids').value});
+};
+bundleField('save').onclick=()=>{
+  if(!bundleBlob)return;
+  const a=document.createElement('a');
+  a.href=URL.createObjectURL(bundleBlob);
+  a.download='ThreadPick-多层会话与文件_待核对.zip';
+  a.click();
+  setTimeout(()=>URL.revokeObjectURL(a.href),60000);
+};

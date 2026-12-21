@@ -294,3 +294,146 @@ test('same-ID overlaps keep only additional math, never changed math or prose', 
   assert(join({ rows: [full] }, [row(2, '已知 $y$，所以')]).skipped);
   assert(join({ rows: [full] }, [row(2, '未知 $x$，所以')]).skipped);
 });
+
+test('detached source is inert until confirmed; bounded anonymous paths can restore an omitted reply', async () => {
+  const u = (text) => ({ role: 'user', text }),
+    a = (text) => ({ role: 'assistant', text });
+  const marker = (id) => ({ role: '', text: '接续自 [example](https://chatgpt.com/c/' + id + ')' });
+  const base = [u('start'), a('a sufficiently distinctive opening'), u('another prompt')];
+  const tail = [u('check'), a('a sufficiently distinctive end')];
+  const page = (id, rows) => ({
+    status: 404,
+    dom: { id, title: id === 'root' ? 'topic' : '分支 · topic', rows, markers: [] },
+  });
+  const fixture = {
+    root: page('root', [
+      u('older'),
+      a('previous answer'),
+      ...base,
+      a('recovered answer'),
+      ...tail,
+      u('unrelated sibling'),
+    ]),
+    middle: page('middle', [
+      ...base,
+      a('recovered answer'),
+      ...tail,
+      marker('root'),
+      u('more'),
+      a('the middle layer'),
+    ]),
+    leaf: page('leaf', [
+      ...base,
+      ...tail,
+      u('more'),
+      a('the middle layer'),
+      marker('middle'),
+      u('last'),
+      a('leaf reply'),
+    ]),
+  };
+  let calls = [];
+  const read = async (id) => {
+    calls.push(id);
+    return fixture[id];
+  };
+  const blocked = await trace('leaf', read);
+  assert.deepEqual(calls, ['leaf']);
+  assert(blocked.report.stopped);
+  assert.deepEqual(blocked.report.coverage.unanswered, [3]);
+  assert.deepEqual(blocked.report.coverage.sourceRows, [8]);
+  calls = [];
+  const ok = await trace('leaf', read, undefined, async () => true);
+  assert.deepEqual(calls, ['leaf', 'middle', 'root']);
+  assert.equal(ok.report.mergedLayers, 3);
+  assert.deepEqual(ok.report.joins[0].insertedRanges, [[4, 4]]);
+  assert.equal(ok.rows.filter((r) => r.text === 'recovered answer').length, 1);
+  assert(!ok.rows.some((r) => r.text.includes('unrelated')));
+  assert.equal(ok.rows.at(-1).text, 'leaf reply');
+  assert.equal((await verifyTrace((await exportTrace(ok)).html)).merged, 3);
+  assert(join({ rows: [...base, ...tail, ...base, ...tail] }, [...base, ...tail], 5).skipped);
+  assert(join({ rows: [...base, u('different question'), ...tail] }, [...base, ...tail], 5).skipped);
+});
+test('untrusted source text and foreign links are never offered', async () => {
+  for (const row of [
+    { role: 'user', text: '接续自 [x](https://chatgpt.com/c/fake)' },
+    { role: 'assistant', text: '接续自 [x](https://chatgpt.com/c/fake)' },
+    { role: '', text: '接续自 [x](https://example.org/c/fake)' },
+  ]) {
+    let asked = false;
+    await trace(
+      'x',
+      async () => ({
+        dom: { id: 'x', title: '分支 · title', rows: [row, { role: 'user', text: 'next' }] },
+      }),
+      undefined,
+      async () => {
+        asked = true;
+        return false;
+      },
+    );
+    assert.equal(asked, false);
+  }
+});
+test('completion variants, interruption and positioning clues are different from absent TeX', () => {
+  const c = globalThis.threadPickAudit.coverage([
+    row(2, '### 第8轮研究补充完成'),
+    row(4, '第9轮隔离研究已完成代码实现、历史回放。'),
+    { ...row(6, '$$\nx=y\n$$'), flags: ['公式节点未能定位到正文'] },
+    row(8, '本轮对话已中断。你可以继续发送消息。'),
+  ]);
+  assert.deepEqual(c.completed, [8, 9]);
+  assert.deepEqual(c.formulas.degraded, []);
+  assert.deepEqual(c.placement, [3]);
+  assert.deepEqual(c.interrupted, [4]);
+});
+test('offline archive scopes to selected conversations and preserves binary bytes, filenames and gaps', async () => {
+  globalThis.self = globalThis;
+  const { buildBundle } = await import('../extension/bundle.js');
+  const raw = new Uint8Array([0, 255, 254, 13, 10, 0, 2]);
+  const one = doc('one', [row(1), row(2, '[inline](sandbox:/mnt/data/chart%20new.png)')]);
+  one.mapping['node-m1'].message.metadata = {
+    attachments: [{ id: 'file-12345', name: '../../x.bin' }, { name: 'absent.csv' }],
+  };
+  const two = doc('two', [row(3), row(4)], 'one', 'm2');
+  const leaf = doc('leaf', [row(5), row(6)], 'two', 'm4');
+  const backup = globalThis.threadPickAudit.pack([
+    ['conversations.json', JSON.stringify([leaf, two, one, doc('foreign', [row(1, 'other secret')])])],
+    ['files/file-12345.bin', raw],
+    ['foreign/absent.csv', 'should not leak'],
+    ['irrelevant.txt', 'irrelevant'],
+  ]);
+  const { blob, report } = await buildBundle(
+    [new File([backup], 'backup.zip')],
+    [new File(['chart'], 'chart new.png')],
+    'leaf\ntwo\none',
+  );
+  assert.equal(report.files.length, 2);
+  assert.equal(report.unresolved, 1);
+  assert.equal(report.mergedLayers, 3);
+  assert.equal(report.layers.length, 3);
+  assert.equal(
+    report.files.find((f) => f.path.endsWith('x.bin')).sha256,
+    createHash('sha256').update(raw).digest('hex'),
+  );
+  assert(!report.files.find((f) => f.path.endsWith('x.bin')).path.includes('..'));
+  const buffer = Buffer.from(await blob.arrayBuffer());
+  assert(buffer.includes(raw));
+  assert(!buffer.includes('should not leak') && !buffer.includes('other secret'));
+  let pos = 0;
+  const entries = new Map();
+  while (buffer.readUInt32LE(pos) === 0x04034b50) {
+    const start = pos + 30 + buffer.readUInt16LE(pos + 26),
+      end = start + buffer.readUInt32LE(pos + 18);
+    entries.set(buffer.toString('utf8', pos + 30, start), buffer.subarray(start, end));
+    pos = end;
+  }
+  assert.deepEqual(
+    entries.get(report.files.find((f) => f.path.endsWith('x.bin')).path),
+    Buffer.from(raw),
+  );
+  assert.equal((await verifyTrace(entries.get('ThreadPick.html').toString())).final, 6);
+  const partial = await buildBundle([new File([backup], 'backup.zip')], [], 'leaf\nmissing\none');
+  assert.deepEqual(partial.report.missingLayers, ['missing']);
+  assert(partial.report.stopped);
+});

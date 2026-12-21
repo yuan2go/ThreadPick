@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "ThreadPick · 拾谈",
   "description": "将 ChatGPT 会话和可验证的上游历史导出为一份离线网页，支持 Markdown、断点验收及公式核对。",
-  "version": "0.6.1",
+  "version": "0.6.2",
   "permissions": [
     "activeTab",
     "scripting"

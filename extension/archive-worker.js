@@ -84,7 +84,7 @@ async function listFiles(files){
   insist(json.length,'没有找到对话 JSON。请解压后手动选择 conversations.json 或所有编号的对话 JSON。');
   const total=json.reduce((n,x)=>n+x.size,0);
   insist(total<=12*1024*MiB,'对话 JSON 合计超过 12 GiB，请只选择所需的分卷。');
-  return {json,total}
+  return {json,total,entries}
 }
 
 function gaps(entries){
@@ -202,4 +202,17 @@ self.readThreadPickFile = async function (file, remaining) {
   insist(['ThreadPickAuditReport/1','ThreadPickBackupReport/1'].includes(report?.format)
     && report.markdownSha256===hex,'验收报告与 Markdown 不配套，已停止。');
   return {md,raw,size:entry.size+raw.length,report};
+};
+
+// Scan all selected IDs once. File content is read only after exact matching.
+self.threadPickSources = async function(files,ids) {
+  const {json,entries}=await listFiles(files);
+  const records=new Map();
+  for(const entry of json)await scanEntry(entry,(doc,raw)=>{
+    const id=doc?.conversation_id||doc?.id;
+    if(!ids.includes(id)||!doc.mapping)return;
+    insist(!records.has(id)||records.get(id)===raw,'同一会话存在不同备份，请选择同一批次。');
+    records.set(id,raw);
+  },()=>{});
+  return {records,gap:gaps(json),entries:entries.filter(e=>!json.includes(e)),readChunks};
 };

@@ -291,8 +291,15 @@
     }
     return index.rows.length;
   }
+  // A detached text block is only a candidate. Never open links from a file
+  // or from a message. Live scans require a trusted banner or user confirmation.
+  function sourceCandidate(row) {
+    if (row.role || row.mid || row.text?.length > 1800) return null;
+    return row.text?.trim().match(/^(?:接续自|分支自|从以下对话分支|Branched from|Continued from)\s*\[[^\n]{1,500}\]\(https:\/\/chatgpt\.com\/(?:[\w-]+\/)*c\/([\w-]{1,150})\/?(?:[?#][^)\s]*)?\)$/i)?.[1] || null;
+  }
   // These are textual clues, never evidence that an entire reply is present.
   function coverage(rows, focus = []) {
+    const unanswered = [], interrupted = [], placement = [], sourceRows = [];
     const hits = new Map(),
       mentions = new Set(),
       prompts = [],
@@ -301,8 +308,12 @@
     let inline = 0, display = 0;
     const occurrences = new Map(), headings = new Map(), formulaPositions = [];
     const equation = /^(?:\${1,2}|\\[\[(]|\\(?:begin|frac|sum|sqrt)\b|.{1,90}[=≈≡≤≥∑])/;
-    const heading = /^(?:#{1,6}\s+)?(?:\*\*)?(?:第\s*(\d{1,5})\s*轮|R(\d{1,5})(?!\d))(?:\*\*)?\s*(?:研究|实验|验证)?\s*(?:已经|已)?完成(?=$|[，。！：:,.!\s*])/i;
+    const heading = /^(?:#{1,6}\s+)?(?:\*\*)?(?:第\s*(\d{1,5})\s*轮|R(\d{1,5})(?!\d))(?:\*\*)?\s*(?:隔离)?(?:研究|实验|验证)?(?:补充)?\s*(?:已经|已)?完成(?=$|代码实现|历史回放|[，。！：:,.!\s*])/i;
     for (const [i, row] of rows.entries()) {
+      if (row.role === 'user' && rows[i+1]?.role === 'user') unanswered.push(i+1);
+      if (row.role !== 'user' && /^(?:本轮对话已中断|本条消息已中断|回复已中断|This response was interrupted)/i.test(row.text?.trim())) interrupted.push(i+1);
+      if (row.flags?.some(f=>f.includes('公式节点未能定位'))) placement.push(i+1);
+      if (sourceCandidate(row)) sourceRows.push(i+1);
       let fence = '', math = '', broken = false, chunks = [];
       const lines = [], counts = {row:i+1,inline:0,display:0};
       function record(value, type) {
@@ -376,7 +387,7 @@
       if (counts.inline || counts.display) formulaPositions.push(counts);
       if (
         broken || math ||
-        row.flags?.some((f) => f.includes('公式')) ||
+        row.flags?.some((f) => f.includes('公式缺少')) ||
         row.text?.includes('〔公式缺少 TeX 原文〕')
       )
         degraded.push(i + 1);
@@ -411,6 +422,10 @@
     if (duplicateRounds.length) warnings.push('完成段标题重复，待核对轮次 ' + brief(duplicateRounds.map(r=>r.round)) + '。');
     if (repeatedFormulas.length) warnings.push('相同算式多次出现，可能为正常引用，区块 ' + brief([...new Set(repeatedFormulas.flatMap(f=>f.rows))]) + '。');
     const missing = focus.filter((n) => !hits.has(n));
+    if (placement.length) warnings.push('公式节点位置待复核，区块 ' + brief(placement) + '。');
+    if (unanswered.length) warnings.push('相邻用户消息之间未见回复，前一条在区块 ' + brief(unanswered) + '。');
+    if (interrupted.length) warnings.push('检测到回复中断提示，区块 ' + brief(interrupted) + '。');
+    if (sourceRows.length) warnings.push('有独立接续标记留在正文，需核对上游，区块 ' + brief(sourceRows) + '。');
     if (gaps.length) warnings.push('未识别到连续的完成段，待核对轮次 ' + brief(gaps) + '。');
     if (wide.length) warnings.push('完成段编号跨度过大，请复核。');
     if (missing.length) warnings.push('指定轮次未找到完成段 ' + brief(missing) + '。');
@@ -424,6 +439,7 @@
       missing,
       mentionedOnly: [...new Set([...gaps, ...focus])].filter((n) => !hits.has(n) && mentions.has(n)),
       duplicateRounds, repeatedFormulas, formulaPositions,
+      unanswered, interrupted, placement, sourceRows,
       formulas: { inline, display, prompts, degraded },
       warnings,
     };
@@ -448,7 +464,7 @@
       dirSize = 0;
     for (const [file, text] of files) {
       const name = enc.encode(file),
-        bytes = enc.encode(text);
+        bytes = text instanceof Uint8Array ? text : enc.encode(text);
       let crc = 0xffffffff;
       for (const n of bytes) crc = (crc >>> 8) ^ crcTable[(crc ^ n) & 255];
       const header = new DataView(new ArrayBuffer(30)),
@@ -488,6 +504,7 @@
     repair,
     checkOutput,
     coverage,
+    sourceCandidate,
     pack,
     archive,
   };

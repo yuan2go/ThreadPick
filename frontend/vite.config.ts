@@ -17,6 +17,7 @@ function downloads(): Plugin {
     'trace.js',
     'lineage.js',
     'verify-trace.js',
+    'bundle.js',
     'recovery.js',
     'checkpoints.js',
     'start-audit.js',

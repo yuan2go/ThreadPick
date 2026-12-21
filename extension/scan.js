@@ -1,4 +1,4 @@
-/* ThreadPick 0.6.1 · ChatGPT 对话导出 | 按当前打开的一个会话导出 Markdown。
+/* ThreadPick 0.6.2 · ChatGPT 对话导出 | 按当前打开的一个会话导出 Markdown。
    仅处理网页渲染的内容。无网络接口调用、无第三方脚本、无凭据读取。
    普通扫描 → 反向慢扫 → 顺序比对 → 定点补扫 → 下载一份文件。 */
 void (function localChatMarkdown() {
@@ -192,7 +192,7 @@ void (function localChatMarkdown() {
     const authorRoots = outer([...(row.matches(roles)?[row]:[]), ...qa(row,roles)])
       .filter(el => attr(el,'data-message-author-role') === role && !el.closest('[hidden],[aria-hidden="true"]'));
     // Keep formula siblings without walking unrelated UI, tool or hidden subtrees.
-    const mathRoots = outer(qa(row,formula).filter(e=>
+    const mathRoots = outer([...(row.matches(formula)?[row]:[]),...qa(row,formula)].filter(e=>
       !e.closest(mathSkip+',button,pre,code,details:not([open])') &&
       (!e.closest('[data-message-author-role]')||authorRoots.some(a=>a.contains(e)))));
     const sources = authorRoots.length ? outer([...authorRoots,...mathRoots])
@@ -427,7 +427,7 @@ void (function localChatMarkdown() {
     // A markerless reply may render each heading, paragraph, table and formula
     // as a sibling. Group only inside a local prose container, never across turns.
     const paragraph='p,pre,table,blockquote,ul,ol,h1,h2,h3,h4,h5,h6,figure,'+formula;
-    const decorative=/^(?:今天|昨天|前天|Today|Yesterday)(?:\s*[0-2]?\d:\d\d)?$/i;
+    const decorative=/^(?:今天|昨天|前天|星期[一二三四五六日天]|Today|Yesterday)(?:\s*[0-2]?\d:\d\d)?$/i;
     const contentChildren=el=>Array.from(el.children).filter(n=>n.matches(paragraph));
     const groups=new Set();
     for(const node of outer(asList(zone,paragraph))){
@@ -829,6 +829,41 @@ void (function localChatMarkdown() {
     const layout=checkRows(rows,targets,stat,findings,notes);
     return {rows,targets,stat,persistent,findings:unique(findings),notes:unique(notes),...layout};
   }
+  // Anonymous rows must not be added after a random scroll. Require two
+  // matching observations of the entire reply between two unique prompt pairs.
+  function gapWitnesses(rows, windows) {
+    if(!windows.length)return [];
+    const key = r=>JSON.stringify([r.role,r.text]);
+    const pair=(a,b)=>key(a)+key(b);
+    const indexes=new Map();
+    for(let i=1;i<rows.length;i++){
+      const k=pair(rows[i-1],rows[i]);
+      indexes.set(k,indexes.has(k)?-1:i);
+    }
+    const evidence=new Map();
+    for(const live of windows){
+      let previous=-1;
+      for(let j=0;j<live.length;j++){
+        if(live[j].role!=='user')continue;
+        const start=previous;previous=j;
+        if(start<1||j<=start+1||j+1>=live.length)continue;
+        const i=indexes.get(pair(live[start-1],live[start]));
+        if(!(i>=1)||indexes.get(pair(live[j],live[j+1]))!==i+2)continue;
+        const chunk=live.slice(start+1,j);
+        if(chunk.some(r=>r.uid||int(r.num)||!r.text||r.conflict||soft(r))||!chunk.some(r=>r.role==='assistant'))continue;
+        if(!evidence.has(i))evidence.set(i,new Map());
+        const opts=evidence.get(i),k=JSON.stringify(chunk.map(key));
+        if(!opts.has(k))opts.set(k,{chunk,seen:new Set()});
+        opts.get(k).seen.add(live);
+      }
+    }
+    const fixes=[];
+    for(const [i,opts] of evidence)if(opts.size===1){
+      const [{chunk,seen}]=opts.values();
+      if(seen.size>=2)fixes.push({i,chunk});
+    }
+    return fixes.sort((a,b)=>b.i-a.i);
+  }
   function checkRows(rows,targets,stat,findings,notes){
     const numbered=rows.length>0 && rows.every(r=>int(r.num));
     const contiguous=numbered&&rows.every((r,i)=>!i||r.num===rows[i-1].num+1);
@@ -981,7 +1016,7 @@ void (function localChatMarkdown() {
     const top=make(box,'div','',flex);
     const caption=make(top,'strong',cut(getTitle(),20),'font-size:15px');
     const close=make(top,'button','关闭','border:0;background:none;color:#435e5e;cursor:pointer;font-size:13px;padding:4px');
-    make(box,'div','v0.6.1 · 当前会话 '+id,'font:12px/1.6 monospace;color:#506565;margin:6px 0;user-select:all');
+    make(box,'div','v0.6.2 · 当前会话 '+id,'font:12px/1.6 monospace;color:#506565;margin:6px 0;user-select:all');
     const line=make(box,'div','','background:#e7eeed;height:5px;border-radius:6px;margin:10px 0');
     const progress=make(line,'div','','height:5px;background:#007762;border-radius:6px;width:1%;transition:width .15s');
     const state=make(box,'div','','margin:6px 0;color:#066c5b;font-weight:650');
@@ -1031,7 +1066,7 @@ void (function localChatMarkdown() {
     return {host,close,state,details,tip,stop,again,manual,download,progress,diagText,caption,pause,resume,checkpoint,restore,file,message,summary,oneClick,discard,bundle,auditFile};
   }
   function diagnostics(){
-    return 'ThreadPick 0.6.1  范围 '+diag.scopes+'  滚动高度 '+diag.height+'\n标记 '+diag.markers+'  语义容器 '+diag.articles+'  正文样式 '+diag.prose+'  操作区 '+diag.buttons+'\n单次最多识别 '+diag.blocks+' 个区块\n'+[...diag.strategy].join(' / ');
+    return 'ThreadPick 0.6.2  范围 '+diag.scopes+'  滚动高度 '+diag.height+'\n标记 '+diag.markers+'  语义容器 '+diag.articles+'  正文样式 '+diag.prose+'  操作区 '+diag.buttons+'\n单次最多识别 '+diag.blocks+' 个区块\n'+[...diag.strategy].join(' / ');
   }
   const ui=createPanel();
   let running=false,cancel=false,closed=false,paused=false,pending=null;
@@ -1153,18 +1188,23 @@ void (function localChatMarkdown() {
     // Observe banners while virtualized rows exist. A conversation URL in a
     // prompt, answer, tool output, sidebar or navigation is never a parent.
     const links=new Map();
+    function bannerText(el){
+      const copy=el.cloneNode(true);
+      for(const noise of qa(copy,'svg,[aria-hidden="true"],[hidden],.sr-only'))noise.remove();
+      return compact(copy.textContent.replace(/[\u200b-\u200f\ufeff]/g,''));
+    }
     function observeBanners(){
       for(const a of qa(region.zone,'a[href*="/c/"]')){
-        if(!isShown(a)||a.closest(ignore+','+roles+','+prose+','+bubbleSel+',pre,code,article,blockquote,[data-message-id],[data-turn],[data-testid^="conversation-turn-"],[role="toolbar"]'))continue;
+        if(!isShown(a)||a.closest(ignore+','+markerSel+','+rendered+','+bubbleSel+',pre,code,p,li,table,article,blockquote,[data-turn],[role="toolbar"]'))continue;
         let u;
         try{u=new URL(a.href,location.href)}catch{continue}
         const source=u.pathname.match(/^\/(?:[\w-]+\/)*c\/([\w-]{1,150})\/?$/)?.[1];
         if(!source||u.origin!==origin||u.username||u.password)continue;
-        for(const el of parents(a.parentElement,region.zone,3)){
+        for(const el of parents(a.parentElement,region.zone,7)){
           if(qa(el,'a').length!==1||q(el,roles+','+prose+',pre,code,button'))break;
-          const label=compact(el.textContent);
+          const label=bannerText(el);
           const prefix=label.match(/^(?:接续自|分支自|从以下对话分支|Branched from|Continued from)\s*/i);
-          if(!prefix||label.slice(prefix[0].length)!==compact(a.textContent))continue;
+          if(!prefix||label.slice(prefix[0].length)!==bannerText(a))continue;
           const found=links.get(source)||{id:source};
           const pos=el.getBoundingClientRect().top-originY()+sc.scrollTop;
           if(Number.isFinite(pos))found.position=Math.round(pos);
@@ -1272,7 +1312,7 @@ void (function localChatMarkdown() {
     function offerSummary(report){
       const rows=report?.rows||[];
       const counts=report?.counts||[normal.records.length,slow.records.length];
-      const summary={version:'0.6.1',state:!report?'interrupted':report.findings.length?'review':'scanned',
+      const summary={version:'0.6.2',state:!report?'interrupted':report.findings.length?'review':'scanned',
         phase,forward:counts[0],reverse:counts[1],checkedPositions:report?.tries||0,
         firstComparison:report?.initial||null,blocks:rows.length,
         users:rows.filter(r=>r.role==='user').length,assistants:rows.filter(r=>r.role==='assistant').length,
@@ -1346,7 +1386,7 @@ void (function localChatMarkdown() {
       report.notes.push('一键验收 · '+conclusion+'。'+overview,scope);
       if(verified)report.notes.push(cpLabel+'。');
       const record={
-        format:'ThreadPickAuditReport/1',version:'0.6.1',state:statusCode,conclusion,scope,independentReference:false,
+        format:'ThreadPickAuditReport/1',version:'0.6.2',state:statusCode,conclusion,scope,independentReference:false,
         checkpoint:{status:cpStatus,reason,detail:cpLabel,reloaded:job.step==='resume',
           count:job.count||0,scrollPercent:job.count?Math.round(job.ratio*100):null,
           matchesA,matchesB,continued:!!seed&&second.forward>job.count},
@@ -1459,9 +1499,11 @@ void (function localChatMarkdown() {
       await delay(35);
       const a=normal.ordered(),b=slow.ordered(),initial=reconcile(a,b);
       const counts=[a.rows.length,b.rows.length];
+      const witnesses=[];let revisit=false;
       if(audit){
         const check=audit.coverage(initial.rows);
-        for(const n of [...check.formulas.prompts,...check.formulas.degraded]){
+        revisit=capture&&check.unanswered.length>0;
+        for(const n of [...check.formulas.prompts,...check.formulas.degraded,...check.unanswered,...check.interrupted]){
           const row=initial.rows[n-1];
           if(row.uid||int(row.num))initial.targets.push(row);
           else if(Number.isFinite(row.ratio))initial.targets.push({ratio:row.ratio});
@@ -1476,7 +1518,12 @@ void (function localChatMarkdown() {
         for(const shift of unique([-.32,0,.32].map(n=>Math.round(Math.max(0,Math.min(maximum(),base+sc.clientHeight*n)))))){
           move(shift);await delay(shift===Math.round(base)?550:280);
           // A random jump is not evidence of a new unnumbered message.
-          const anchored=view(true).filter(r=>r.uid||int(r.num));
+          const live=view(true);
+          if(revisit && !live.some(r=>r.uid||int(r.num))) {
+            const nearby=live.filter(r=>r.bottom>=originY()-2*sc.clientHeight&&r.top<=originY()+3*sc.clientHeight);
+            if(nearby.some(r=>r.role==='user'))witnesses.push(createLog().add(nearby,frame(),true));
+          }
+          const anchored=live.filter(r=>r.uid||int(r.num));
           const seen=slow.add(anchored,frame());
           // Re-read as an independent witness. The slow log may already contain these rows.
           if(seen.length)collect(repairs);
@@ -1494,13 +1541,16 @@ void (function localChatMarkdown() {
         if(repaired>0)report.notes.push('定点补扫额外找回 '+repaired+' 个区块。');
       }
       if(capture){
+        const fills=gapWitnesses(report.rows,witnesses);
+        for(const {i,chunk} of fills)report.rows.splice(i+1,0,...chunk);
+        if(fills.length)report.findings.push('依据两次相同补扫和唯一相邻区块补回回复，请复核。');
         const extra=(report.extra||[]).map(r=>({text:r.text}));
         const rows=report.rows.map(r=>{
           if(r.conflict)extra.push({text:r.conflict});
           const m=!r.role&&r.text.match(/^(?:接续自|分支自|从以下对话分支|Branched from|Continued from)\s*\[.*?\]\(https?:\/\/[^/]+\/(?:[\w-]+\/)*c\/([\w-]+)\/?(?:[?#][^)]*)?\)$/i);
-          return {role:r.role||'',mid:r.mid||'',text:r.text,flags:r.flags,marker:!!m&&links.has(m[1])};
+          return {role:r.role||'',mid:r.mid||'',text:r.text,flags:r.flags,marker:!!m&&links.has(m[1]),markerId:m&&links.has(m[1])?m[1]:null};
         });
-        capture.finish({id,title,rows,extra,issues:report.findings.length,markers:[...links.values()],
+        capture.finish({id,title,rows,extra,issues:report.findings.length,markers:[...links.values()],gapRepairs:fills.map(f=>({after:f.i+1,count:f.chunk.length})),
           forward:counts[0],reverse:counts[1],repairPositions:spots.length});
         return;
       }

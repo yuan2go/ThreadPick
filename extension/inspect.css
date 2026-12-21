@@ -99,3 +99,6 @@ input {
 #branch-result { overflow-wrap: anywhere; max-height: 22rem; overflow-y: auto; }
 #trace-rounds { border: 1px solid #bdcec7; border-radius: 6px; padding: 9px; }
 #trace-result { overflow-wrap: anywhere; max-height: 22rem; overflow-y: auto; }
+
+#bundle-ids {min-height:100px}
+#bundle label {display:block; margin:12px 0}

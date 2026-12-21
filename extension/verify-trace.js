@@ -65,6 +65,9 @@ export async function verifyTrace(html, focus = []) {
       !tail.includes('</article>')
     )
       throw Error('页面显示、复制文本或索引不一致，区块 ' + (i + 1) + '。');
+    // In older files these scan flags were not included in the Markdown index.
+    const hint = tail.split('</article>', 1)[0].match(/<div class="hint">([^<]*)<\/div>/)?.[1];
+    if (hint) row.flags = hint.split(' · ');
     if (row.mid && ids.has(row.mid)) throw Error('消息 ID 重复，区块 ' + (i + 1) + '。');
     if (row.mid) ids.add(row.mid);
   }
@@ -92,6 +95,7 @@ export async function verifyTrace(html, focus = []) {
     )
       throw Error('第 ' + (i + 1) + ' 层上游 ID 或分叉点不一致。');
     else if (i === layers.length - 1 && (l.parentId || l.sourceHint)) warnings.push('仍有上游未读取。');
+    if (l.http === 404) warnings.push('第 ' + (i + 1) + ' 层结构化请求返回 404。');
     if (l.mode !== 'mapping') warnings.push('第 ' + (i + 1) + ' 层仅有页面证据。');
     if (
       l.noId ||

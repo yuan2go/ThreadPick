@@ -34,6 +34,17 @@
         <button id="trace-check" type="button">复查文件</button>
         <output id="trace-result" aria-live="polite"></output>
       </section>
+      <section id="bundle">
+        <h2>从备份导出多层会话和原文件</h2>
+        <p>从当前分支往上，每行填写一个会话链接或 ID。按此顺序核对，分别保存每层的可见路径。只在本机读取所选备份。没有可靠重叠时保留分层文件和中断说明。</p>
+        <label>当前分支、父分支、原会话<textarea id="bundle-ids" rows="4" placeholder="每行一个会话链接或 ID"></textarea></label>
+        <label>同批备份 ZIP 或 conversations.json 分卷<input type="file" id="bundle-source" multiple accept=".zip,.json,.jsonl" /></label>
+        <label>可选 · 这些会话的原文件（按名称匹配）<input type="file" id="bundle-assets" multiple /></label>
+        <p>仅按文件 ID 或所属会话目录从备份匹配。单独选择的原文件按唯一同名匹配，无法证明版本。请只选择属于这些会话的文件。未取回的引用列入清单。</p>
+        <button id="bundle-start" type="button">生成本地 ZIP</button>
+        <button id="bundle-save" type="button" hidden>保存 ZIP</button>
+        <output id="bundle-result" aria-live="polite"></output>
+      </section>
       <section id="branches">
         <h2>多分支核对</h2>
         <p>在每个需要的会话按 Alt + Shift + U，再一次选入所有验收 ZIP 或带索引的 Markdown。原对话、各层分支和同级分支分别保留，不按标题合并。</p>

@@ -565,3 +565,28 @@ test('trace capture sees an isolated source banner, ignores messages, sidebar an
  assert.deepEqual(Array.from(s.trace.markers,m=>m.id),['upstream']);
  assert(s.trace.rows.some(r=>r.marker));
 });
+
+test('decorative banner text and standalone nested math do not hide the source or simulate a lost formula',async t=>{
+ const s=await page({audit:worker(),capture:true,direct:false,decorate(entry,body,i){
+   if(i===2)entry.ownerDocument.querySelector('#stage').insertAdjacentHTML('beforeend',
+    '<div>接续自<span aria-hidden="true">↪</span><a href="/c/up"><span>Earlier</span><svg><title>open</title></svg></a></div>'+
+    '<div class="katex-display"><span class="katex" data-tex="y=x"><math></math></span></div>');
+ }});
+ t.after(()=>s.window.close());
+ assert.deepEqual(Array.from(s.trace.markers,m=>m.id),['up']);
+ const math=s.trace.rows.find(r=>r.text.includes('y=x'));
+ assert(math);
+ assert(!math.flags.some(f=>f.includes('公式节点未能定位')));
+});
+test('anonymous gap repair needs unique flanks and two consistent witnesses',()=>{
+ const item=(role,text)=>({role,text,flags:[]});
+ const left=[item('assistant','left answer'),item('user','again')];
+ const right=[item('user','status'),item('assistant','current answer')];
+ const rows=[...left,...right],live=[...left,item('assistant','omitted'),...right];
+ const fill=windows=>algorithm.gapWitnesses(rows,windows);
+ assert.equal(fill([live]).length,0);
+ assert.equal(fill([live,live]).length,0);
+ assert.equal(fill([live,[...live]])[0].chunk[0].text,'omitted');
+ assert.equal(fill([live,[...live],[...left,item('assistant','changed'),...right]]).length,0);
+ assert.equal(algorithm.gapWitnesses([...rows,...rows],[live,[...live]]).length,0);
+});

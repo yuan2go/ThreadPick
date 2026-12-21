@@ -219,10 +219,30 @@ async function run() {
   q('cancel').hidden = false;
   q('result').textContent = '';
   try {
-    const result = await trace(leaf, load, (id, n) => {
-      q('stage').textContent = '正在核对第 ' + n + ' 层';
-      q('result').textContent += '第 ' + n + ' 层 · ' + id + '\n';
-    });
+    const result = await trace(
+      leaf,
+      load,
+      (id, n) => {
+        q('stage').textContent = '正在核对第 ' + n + ' 层';
+        q('result').textContent += '第 ' + n + ' 层 · ' + id + '\n';
+      },
+      async (from, to, row) => {
+        guard();
+        await chrome.tabs.update(own.id, { active: true });
+        guard();
+        return window.confirm(
+          '区块 ' +
+            row +
+            ' 有独立的接续链接，但页面未确认其来源。请仅在确认是上游时继续。\\n当前会话 ' +
+            from +
+            '\\n拟读取 ' +
+            site +
+            '/c/' +
+            to +
+            '\\n取消将保留现有内容并标记追溯中断。',
+        );
+      },
+    );
     guard();
     const { html, report } = await exportTrace(result);
     guard();
@@ -232,7 +252,9 @@ async function run() {
     q('info').textContent =
       '读取 ' +
       report.layers.length +
-      ' 层，合并 ' + report.mergedLayers + ' 层，共 ' +
+      ' 层，合并 ' +
+      report.mergedLayers +
+      ' 层，共 ' +
       report.final +
       ' 个区块。打开 HTML 阅读，可另存 Markdown 和核对报告。';
     q('result').textContent += report.warnings.join('\n');
