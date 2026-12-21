@@ -85,7 +85,9 @@ async function checkPopup(source, launch, unlocked) {
           url.pathname.endsWith('/original') ? original : demo });
       }
       if (!req.isNavigationRequest()) return route.abort();
-      return route.fulfill({ contentType: 'text/html;charset=utf-8', body:
+      return route.fulfill({ contentType: 'text/html;charset=utf-8',
+        headers: url.pathname === '/app/trusted' ? { 'Content-Security-Policy': "require-trusted-types-for 'script'" } : {},
+        body:
         '<title>Offline</title><main><user-query>问题<button><img alt="photo.png" ' +
         'src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=">' +
         '</button></user-query><model-response>' +
@@ -104,6 +106,38 @@ async function checkPopup(source, launch, unlocked) {
     };
     await open('/');
     await page.locator('#unsupported').waitFor();
+    if (unlocked) {
+      for (const path of ['/c/dock', '/app/trusted']) {
+        await open(path);
+        const pill = tab.locator('[data-threadpick-dock]');
+        await pill.waitFor();
+        await page.locator('#conversation').waitFor();
+        if (path.includes('trusted')) {
+          assert.ok(await tab.evaluate(() => {
+            try { document.createElement('div').innerHTML = 'blocked'; } catch { return true; }
+            return false;
+          }));
+        }
+        const box = await pill.boundingBox();
+        await pill.click({ position: { x: box.width - 14, y: box.height / 2 } });
+        await pill.waitFor({ state: 'detached' });
+        await page.waitForFunction(() => !document.querySelector('#dock').checked);
+        await page.check('#dock');
+        await pill.waitFor();
+        await pill.click();
+        for (let i = 0; i < 6; i++) await tab.keyboard.press('Tab');
+        await tab.keyboard.press('Enter');
+        await pill.waitFor({ state: 'detached' });
+        await page.click('#settings');
+        await page.check('#settings-dock');
+        await pill.waitFor();
+        await page.uncheck('#settings-dock');
+        await pill.waitFor({ state: 'detached' });
+        await page.check('#settings-dock');
+        await pill.waitFor();
+      }
+      console.log('PASS MV3 dock hide, popup sync and Trusted Types');
+    }
     await open('/c/' + demo.id + '?private=omit');
     const dock = tab.locator('html > div').first();
     await dock.waitFor();
@@ -111,8 +145,11 @@ async function checkPopup(source, launch, unlocked) {
     await page.locator('#conversation').waitFor();
     assert.equal(await page.isVisible('#upgrade'), !unlocked);
     assert.equal(await page.isVisible('#plan'), !unlocked);
+    assert.equal(await page.isVisible('#beta'), unlocked);
+    assert.equal(await page.locator('#formats > button').count(), 4);
     if (unlocked) assert.equal(await page.locator('[data-feature]:visible').count(), 0);
     else {
+      await page.click('#branches summary');
       await page.click('#inspect');
       await page.locator('#sheet').waitFor();
       assert.deepEqual(requests, []);
@@ -124,9 +161,11 @@ async function checkPopup(source, launch, unlocked) {
       await page.click('#activate');
       await page.getByText('Pro 已激活', { exact: false }).waitFor();
       await page.click('#back');
+      await page.click('#branches summary');
     }
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 380);
-    if (process.env.POPUP_PREVIEW) {
+    assert.ok(await page.evaluate(() => document.documentElement.scrollHeight <= 600), 'default popup fits without scrolling');
+    if (unlocked && process.env.POPUP_PREVIEW) {
       await page.screenshot({ path: 'target/light.png' });
       await page.click('#theme');
       await page.screenshot({ path: 'target/dark.png', animations: 'disabled' });
@@ -139,6 +178,7 @@ async function checkPopup(source, launch, unlocked) {
     assert.doesNotMatch(md, /fixture-only|private=omit/);
     assert.equal(await page.locator('#branch-mode').inputValue(), 'current');
     assert.equal(await page.isChecked('#trace-upstream'), false);
+    await page.click('#branches summary');
     await page.click('#inspect');
     await page.selectOption('#branch-mode', 'leaf:alternate');
     const alternate = await download('md');
@@ -202,14 +242,21 @@ async function checkPopup(source, launch, unlocked) {
     assert.deepEqual(requests, [...pair, ...pair, ...pair, ...pair,
       ['/backend-api/conversation/original', 'fixture=session', 'Bearer fixture-only', undefined]]);
     console.log('PASS MV3 popup: isolated fetch, scoped Bearer, branch selection, upstream HTML, Gemini and share controls');
-    // Click by viewport position because page scripts cannot query a closed shadow tree.
+    // The dock moves keyboard focus to Markdown in its closed shadow tree.
+    await tab.evaluate(() => history.pushState(null, '', '/app/next'));
+    await tab.waitForFunction(() => location.pathname === '/app/next');
     await dock.click();
-    const { width, height } = tab.viewportSize();
     const [fromDock] = await Promise.all([
       tab.waitForEvent('download'),
-      tab.mouse.click(width - 110, height / 2 - 54),
+      tab.keyboard.press('Enter'),
     ]);
+    assert.match(fromDock.suggestedFilename(), /\.md$/);
+    assert.match(fromDock.suggestedFilename(), /-next\.md$/);
     assert.match(readFileSync(await fromDock.path(), 'utf8'), /回答/);
+    // The old popup must reject a changed conversation. Reopen on the new URL.
+    await page.click('#export');
+    await page.getByText('会话已切换，请重新打开扩展。').waitFor();
+    await page.goto(popup);
     if (unlocked) assert.deepEqual(await worker.evaluate(() => chrome.storage.local.get(['license', 'licenseTestMode'])), {});
     await page.click('#batch');
     await page.check('#tabs input');
@@ -229,6 +276,7 @@ async function checkPopup(source, launch, unlocked) {
     await vault.click('button');
     await vault.getByText('已保存 fixture.md').waitFor();
     assert.match(await vault.evaluate(() => window.saved), /回答/);
+    assert.match(await vault.evaluate(() => window.saved), /^---\ntitle: [\s\S]*> \[!note\]- 思考过程/);
     await page.selectOption('#destination', 'notion');
     await page.evaluate(() => {
       Object.defineProperty(navigator, 'clipboard', { value: {
@@ -245,6 +293,69 @@ async function checkPopup(source, launch, unlocked) {
     await print.waitForSelector('article');
     await print.waitForFunction(() => document.title === 'Print called');
     assert.equal(await print.locator('article').count(), 2);
+    assert.equal(await print.locator('.print-bar button').isVisible(), true);
+    await print.emulateMedia({ media: 'print', colorScheme: 'dark' });
+    assert.equal(await print.locator('.print-bar').isVisible(), false);
+    assert.equal(await print.evaluate(() => getComputedStyle(document.body).backgroundColor), 'rgb(255, 255, 255)');
+    const pdf = await print.pdf({ preferCSSPageSize: true });
+    assert.equal(pdf.subarray(0, 5).toString(), '%PDF-');
+    if (unlocked) {
+      // Exercise the packaged task rather than filtering fixture output in the test.
+      await tab.goto(origin + '/app/range');
+      await tab.evaluate(() => {
+        document.querySelector('main').innerHTML =
+          '<user-query>omitPrompt1</user-query><model-response>omitAnswer1</model-response>' +
+          '<user-query>omitPrompt2</user-query><model-response>keepAnswer2' +
+          '<pre><code class="language-js">' + 'x'.repeat(3000) + '</code></pre>' +
+          '<ul><li>list entry</li></ul><table><tr><th>Column</th></tr><tr><td>value</td></tr></table></model-response>' +
+          '<user-query>omitPrompt3</user-query><model-response>omitAnswer3</model-response>';
+      });
+      await page.goto(popup);
+      await page.click('#md');
+      await page.click('#obsidian');
+      await page.check('#assistant');
+      await page.check('#range');
+      await page.fill('#start', '2');
+      await page.fill('#end', '2');
+      async function filtered(id, suffix) {
+        await page.click('#' + id);
+        const [file] = await Promise.all([tab.waitForEvent('download'), page.click('#export')]);
+        assert.ok(file.suggestedFilename().endsWith('-R2-2-仅助手.' + suffix));
+        const data = readFileSync(await file.path(), 'utf8');
+        assert.match(data, /keepAnswer2/);
+        assert.doesNotMatch(data, /omitPrompt|omitAnswer|offline-canvas/);
+        return data;
+      }
+      assert.match(await filtered('md', 'md'), /^---\ntitle: [\s\S]*messages: 1\n/);
+      await page.click('#notion');
+      await page.evaluate(() => {
+        Object.defineProperty(navigator, 'clipboard', { value: {
+          async write([item]) {
+            window.markdown = await (await item.getType('text/plain')).text();
+            window.blocks = await (await item.getType('text/html')).text();
+          },
+        } });
+      });
+      await page.click('#copy');
+      await page.waitForFunction(() => window.blocks?.includes('keepAnswer2'));
+      const [blocks, markdown] = await page.evaluate(() => [window.blocks, window.markdown]);
+      assert.doesNotMatch(blocks + markdown, /omitPrompt|omitAnswer|<!-- ThreadPick|conversation_id:/);
+      assert.match(blocks, /language-js[\s\S]*<ul>[\s\S]*<thead>/);
+      await filtered('html', 'html');
+      await filtered('zip', 'zip');
+      await page.click('#pdf');
+      const [proof] = await Promise.all([ctx.waitForEvent('page'), page.click('#export')]);
+      await proof.waitForFunction(() => document.title === 'Print called');
+      await proof.emulateMedia({ media: 'print', colorScheme: 'dark' });
+      assert.equal(await proof.locator('article').count(), 1);
+      assert.match(await proof.innerText('header'), /第 2 至 2 轮 · 仅助手/);
+      assert.doesNotMatch(await proof.innerText('body'), /omitPrompt|omitAnswer/);
+      assert.ok(await proof.locator('pre').evaluate(n => n.textContent.length === 3000 && n.scrollWidth <= n.clientWidth + 1));
+      assert.equal(await proof.locator('thead').evaluate(n => getComputedStyle(n).display), 'table-header-group');
+      assert.ok((await proof.pdf({ preferCSSPageSize: true })).length > 1000);
+      console.log('PASS MV3 filtered exports: Obsidian, Notion blocks, HTML, ZIP and A4 print with wrapped code');
+    }
+
     await tab.evaluate(() => history.pushState(null, '', '/'));
     await dock.waitFor({ state: 'detached' });
     console.log('PASS MV3 dock, SPA, batch, Vault, Notion, print', unlocked ? 'without activation' : 'after Free gate and Pro activation');

@@ -13,7 +13,7 @@ function vault(job) {
   button.addEventListener('click', async () => {
     button.disabled = true;
     try {
-      const md = toMarkdown(job.conv, job);
+      const md = toMarkdown(job.conv, { ...job, preset: 'obsidian' });
       if (!picker) return download(job.conv, 'md', md);
       const file = await window.showSaveFilePicker({
         id: 'threadpick-vault', suggestedName: filename(job.conv, 'md'),
@@ -36,15 +36,25 @@ async function show() {
   if (!job) throw Error('导出任务已过期，请重新导出。');
   const state = await readEntitlements();
   if (!canUse(job.vault ? EXPORT_FEATURES.notes : EXPORT_FEATURES.pdf, state) ||
+      (job.vault && !canUse('export_obsidian', state)) ||
+      (job.conv.rangeRequested && !canUse('range_filter', state)) ||
+      (job.conv.assistantOnly && !canUse('assistant_filter', state)) ||
       (job.includeThinking && !canUse('include_thinking', state)) ||
       (job.conv.branches && !canUse('branch_all_export', state)) ||
       (job.conv.branchLabel && !canUse('branch_select', state)) ||
       (job.conv.lineage && !canUse('upstream_trace', state))) throw Error('请先激活 Pro。');
   const page = new DOMParser().parseFromString(toHTML(job.conv, job), 'text/html');
-  document.title = job.conv.title;
+  document.title = job.vault ? job.conv.title : filename(job.conv, 'pdf').slice(0, -4);
   document.head.append(page.querySelector('style'));
   document.body.replaceWith(page.body);
   if (job.vault) return vault(job);
+  const bar = document.createElement('div');
+  bar.className = 'print-bar';
+  const print = document.createElement('button');
+  print.textContent = '保存为 PDF / 打印';
+  print.addEventListener('click', () => window.print());
+  bar.append('ThreadPick · A4 打印预览', print);
+  document.body.prepend(bar);
   document.querySelectorAll('details').forEach(node => { node.open = true; });
   await document.fonts.ready;
   window.print();

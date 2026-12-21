@@ -19,14 +19,23 @@ const gem = 'https://gemini.google.com/app/demo';
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
 test('popup CSP and packaged MV3 resources', () => {
-  const { document } = new JSDOM(read('popup.html')).window;
-  for (const node of document.querySelectorAll('script,link')) {
-    const file = node.getAttribute('src') || node.getAttribute('href');
-    assert.match(file, /^[\w./-]+$/);
-    assert.equal(node.textContent.trim(), '');
+  const config = readFileSync('frontend/vite.config.ts', 'utf8').split('function downloads()')[1].split('function assets')[0];
+  for (const page of ['popup.html', 'print.html']) {
+    const { document } = new JSDOM(read(page)).window;
+    for (const node of document.querySelectorAll('script,link')) {
+      const file = node.getAttribute('src') || node.getAttribute('href');
+      assert.ok(file && /^[\w.-]+$/.test(file));
+      assert.ok(config.includes("'" + file + "'"));
+      assert.ok(read(file).length);
+      assert.equal(node.textContent.trim(), '');
+    }
+    for (const node of document.querySelectorAll('*')) {
+      assert.ok(!node.getAttributeNames().some(key => /^on/i.test(key)));
+    }
   }
-  for (const node of document.querySelectorAll('*')) {
-    assert.ok(!node.getAttributeNames().some(key => /^on/i.test(key)));
+  for (const file of ['popup.css', 'content/floating-dock.js', 'print.js']) {
+    const code = read(file).replace("createElementNS('http://www.w3.org/2000/svg', tag)", '');
+    assert.doesNotMatch(code, /https?:\/\/|<script|\son\w+\s*=/i);
   }
   const manifest = JSON.parse(read('manifest.json'));
   assert.deepEqual(manifest.icons, manifest.action.default_icon);
@@ -35,7 +44,6 @@ test('popup CSP and packaged MV3 resources', () => {
   assert.deepEqual(dock.matches, ['https://chatgpt.com/*','https://chat.openai.com/*','https://gemini.google.com/*']);
   assert.equal(dock.run_at, 'document_idle');
   assert.ok(dock.js.includes('content/floating-dock.js'));
-  const config = readFileSync('frontend/vite.config.ts', 'utf8').split('function downloads()')[1].split('function assets')[0];
   const files = readdirSync('extension', { recursive: true }).map(p => p.replaceAll('\\', '/'));
   for (const file of [manifest.action.default_popup, manifest.options_page, manifest.background.service_worker,
     ...Object.values(manifest.icons), ...dock.js, ...manifest.web_accessible_resources.flatMap(x => x.resources),
@@ -94,7 +102,7 @@ test('ChatGPT Free gates, opt-in mock activation, range validation and filtered 
   assert.equal(el('platform').textContent, 'ChatGPT');
   assert.match(el('engine').textContent, /API/);
   assert.equal(el('plan').textContent, 'FREE');
-  for (const id of ['pdf','zip','notes','range','batch','inspect','trace-upstream']) {
+  for (const id of ['obsidian','notion','pdf','zip','notes','range','batch','inspect','trace-upstream']) {
     el(id).click();
     assert.equal(el('sheet').open, true);
     assert.equal(el('md').getAttribute('aria-pressed'), 'true');
@@ -156,6 +164,8 @@ test('ChatGPT Free gates, opt-in mock activation, range validation and filtered 
 
 test('open build has no paywall, badges or license requirement for any popup control', async t => {
   const { el, window, storage } = await popup(t, chat);
+  assert.equal(el('beta').hidden, false);
+  assert.equal(el('formats').childElementCount, 4);
   for (const id of ['plan','upgrade','license']) assert.ok(el(id).hidden);
   assert.equal(window.document.querySelectorAll('[data-feature]:not([hidden])').length, 0);
   for (const id of ['pdf','zip','notes','html','md']) {
@@ -225,6 +235,15 @@ test('unsupported URL hides all conversation controls', async t => {
     ['https://chatgpt.com/', 'https://gemini.google.com/']);
 });
 
+test('dock avoids Trusted Types sinks and print permits long articles across pages', () => {
+  assert.doesNotMatch(read('content/floating-dock.js'), /innerHTML|outerHTML|insertAdjacentHTML/);
+  const print = read('popup-html.js').split('@media print')[1];
+  assert.match(print, /article \{ padding: 3mm 0; break-inside: auto/);
+  assert.match(print, /article > h2, summary, .code-block small \{ break-after: avoid/);
+  assert.match(print, /tr, blockquote \{ break-inside: avoid/);
+  assert.match(print, /\.code-block \{ break-inside: auto/);
+});
+
 test('closed dock tracks SPA navigation, user preference and Free PDF gate', async t => {
   restrictedBuild(t);
   const { window } = new JSDOM('<main></main>', { url: chat, runScripts: 'outside-only' });
@@ -243,11 +262,22 @@ test('closed dock tracks SPA navigation, user preference and Free PDF gate', asy
   window.exporter = exporter;
   await window.eval(read('content/floating-dock.js').replace("import(chrome.runtime.getURL('export.js'))", 'window.exporter'));
   assert.equal(host.shadowRoot, null);
+  for (const key of ['md','html','pdf','zip','copy','notion','hide']) assert.ok(root.getElementById(key));
   assert.ok(host.isConnected);
   root.getElementById('toggle').click();
   root.getElementById('pdf').click();
   await tick();
   assert.match(root.querySelector('output').textContent, /升级 Pro/);
+  await storage.local.set({ license: { plan: 'pro', mode: 'remote' } });
+  let sent;
+  window.chrome.runtime.sendMessage = async job => { sent = job; return { running: true }; };
+  root.getElementById('notion').click();
+  await tick();
+  assert.equal(sent.type, 'threadpick-dock-export');
+  assert.equal(sent.target.url, chat);
+  assert.equal(sent.format, 'copy');
+  assert.equal(sent.options.preset, 'notion');
+  assert.equal(root.querySelector('aside').hidden, true);
   window.history.pushState({}, '', '/');
   poll();
   assert.equal(host.isConnected, false);
@@ -259,4 +289,29 @@ test('closed dock tracks SPA navigation, user preference and Free PDF gate', asy
   assert.equal(host.isConnected, false);
   await storage.local.set({ dockEnabled: true });
   assert.ok(host.isConnected);
+});
+
+test('Markdown presets survive reopening, copy uses selected preset, and theme can follow the system again', async t => {
+  const { el, storage, copied } = await popup(t, chat);
+  el('obsidian').click();
+  assert.equal(el('obsidian').getAttribute('aria-pressed'), 'true');
+  assert.equal(storage.state.preset, 'obsidian');
+  el('copy').click();
+  await tick();
+  assert.match(copied(), /^---\ntitle: /);
+  el('html').click();
+  assert.equal(el('standard').parentElement.hidden, true);
+  el('md').click();
+  assert.equal(el('obsidian').getAttribute('aria-pressed'), 'true');
+  el('notion').click();
+  el('theme').click();
+  assert.equal(el('system-theme').checked, false);
+  el('system-theme').click();
+  assert.equal(storage.state.theme, null);
+  const next = await popup(t, chat, storage);
+  assert.equal(next.el('notion').getAttribute('aria-pressed'), 'true');
+  assert.equal(next.el('system-theme').checked, true);
+  next.el('copy').click();
+  await tick();
+  assert.doesNotMatch(next.copied(), /conversation_id|<!-- ThreadPick/);
 });

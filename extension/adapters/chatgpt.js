@@ -144,7 +144,7 @@ globalThis.threadPickChatGPT = (() => {
     const branches = inspectOnly || branchMode !== 'current' ? threadPickBranches(doc, target.id).branches : null;
     if (inspectOnly) {
       return { branches: branches.map(metadata),
-        hasUpstreamHint: !!relation(doc, threadPickMainline(doc, target.id), true).id };
+        hasUpstreamHint: !!relation(doc, threadPickMainline(doc, target.id)).id };
     }
     const selected = branchMode === 'selected' && branches.find(b => b.leafId === branchLeafId);
     if (branchMode === 'selected' && !selected) throw Error('所选分支已不存在，请重新读取分支列表。');
@@ -165,7 +165,7 @@ globalThis.threadPickChatGPT = (() => {
       const parents = [];
       let childPath = path;
       result.lineage = [{ id: target.id, title, url: target.url, messageCount: messages.length }];
-      let next = relation(doc, path, true);
+      let next = relation(doc, path);
       for (let depth = 1; next.id || next.error; depth++) {
         const stop = reason => warnings.add(`第 ${depth} 层上游会话追溯中断（${reason}）。`);
         if (next.error) { stop(next.error); break; }
@@ -191,7 +191,7 @@ globalThis.threadPickChatGPT = (() => {
           parents.unshift({ messages: rows, title: name });
           childPath = parentRows;
           result.lineage.unshift({ id, title: name, url: location.origin + '/c/' + id, messageCount: rows.length });
-          next = relation(parent, parentRows, false);
+          next = relation(parent, parentRows);
         } catch (error) {
           stop(error.message);
           break;

@@ -1,6 +1,6 @@
 // One live scan per conversation. Keep independent layer snapshots even when
 // the evidence is insufficient to form a single trustworthy merged path.
-import { selectLayer, trace, exportTrace } from './lineage.js';
+import { atFork, confirmDetached, selectLayer, trace, exportTrace } from './lineage.js';
 import { readExport } from './reader.js';
 
 const api = globalThis.threadPickAudit;
@@ -32,7 +32,10 @@ export function validateRoute(config) {
     throw Error('请按当前分支到原会话的顺序填写不重复的链接或 ID。');
   return { ids, focus: [...new Set(focus)], pageOnly };
 }
-export function parseRoute(input) {
+export function parseRoute(input, { focus = [], pageOnly = true } = {}) {
+  if (!input && typeof input !== 'string') throw Error('无效的追溯配置。');
+  if (typeof input !== 'string') return validateRoute({ focus, pageOnly, ...input });
+  if (input.trim().startsWith('{')) return parseRoute(JSON.parse(input), { focus, pageOnly });
   const ids = input
     .trim()
     .split(/\s+/)
@@ -41,7 +44,7 @@ export function parseRoute(input) {
       (s) =>
         s.match(/^(?:https:\/\/chatgpt\.com\/(?:[\w-]+\/)*c\/)?([\w-]{1,150})\/?(?:[?#]\S*)?$/)?.[1],
     );
-  return validateRoute({ ids, pageOnly: true });
+  return validateRoute({ ids, focus, pageOnly });
 }
 function applyPlan(input, id, route) {
   const index = route.ids.indexOf(id);
@@ -115,11 +118,7 @@ function indexPage(summary, files) {
         (r.path ? link(r.path, r.name, true) : escape(r.name)) +
         '　<small>' +
         escape(
-          r.state === 'saved'
-            ? r.kind === 'local_snapshot'
-              ? '本地固定副本'
-              : '已保存'
-            : '未取回 · ' + r.state,
+          r.category + (r.path ? '' : ' · ' + r.state),
         ) +
         '</small></li>',
     )
@@ -172,6 +171,187 @@ function decode(data) {
   const binary = atob(data);
   return Uint8Array.from(binary, (c) => c.charCodeAt(0));
 }
+function sandboxPath(raw) {
+  if (!raw) return;
+  try {
+    const path = new URL(raw);
+    if (path.protocol === 'sandbox:' && path.pathname.startsWith('/mnt/data/'))
+      return 'sandbox:' + path.pathname;
+  } catch {}
+}
+
+// Persist only visible projection fields, never a response object, credential
+// or short-lived asset URL embedded in Markdown.
+function safeText(value) {
+  return String(value || '').replace(/(?:https?:\/\/|blob:https?:\/\/|\/backend-api\/)[^\s<>"')]+/gi, raw => {
+    try {
+      const u = new URL(raw, 'https://chatgpt.com');
+      if (u.username || u.password || u.protocol === 'blob:' ||
+          /(^|\.)oaiusercontent\.com$/i.test(u.hostname) ||
+          /^\/(?:backend-api\/(?:estuary|files)|files)\//.test(u.pathname) ||
+          /[?&](?:sig|signature|token|access_token|x-amz-signature|x-goog-signature)=/i.test(u.search))
+        return '〔临时地址已移除〕';
+    } catch {}
+    return raw;
+  });
+}
+
+function visiblePage(dom, doc) {
+  const excluded = new Set();
+  if (doc && (doc.conversation_id || doc.id) === dom.id) {
+    for (const [key, node] of Object.entries(doc.mapping || {})) {
+      const msg = node?.message;
+      if (msg && !globalThis.threadPickTurns.isTurn(msg)) excluded.add(msg.id ?? key);
+    }
+  }
+  const positions = new Map(), rows = [];
+  for (const [i, row] of dom.rows.entries()) {
+    if (excluded.has(row.mid)) continue;
+    positions.set(i + 1, rows.length + 1);
+    const { role, mid, text, flags, marker, markerId, decoration } = row;
+    rows.push({ role, mid, text, flags, marker, markerId, decoration });
+  }
+  const refs = (dom.assets?.refs || []).flatMap(ref => {
+    const kept = ref.rows?.map(n => positions.get(n)).filter(Boolean) || [];
+    if (ref.rows?.length && !kept.length) return [];
+    return [{ ...ref, rows: kept, ambiguous: ref.ambiguous || ref.rows?.length > 1 }];
+  });
+  return { ...dom, rows, assets: { refs, math: dom.assets?.math || [] },
+    extra: (dom.extra || []).map(r => ({ text: safeText(r.text) })) };
+}
+
+// A page row is authoritative only at its captured position. Across views of this
+// layer allow a unique, typed message ID, never a filename or a prose match.
+function indexRows(rows) {
+  const index = new Map();
+  for (const row of rows) {
+    if (!valid(row.mid)) continue;
+    index.set(row.mid, index.has(row.mid) ? null : row);
+  }
+  return row => {
+    const match = index.get(row.mid);
+    return match && match.role === row.role ? match : null;
+  };
+}
+
+async function project(id, point, input, readFile, guard) {
+  const current = selectLayer(id, input, null);
+  let fork = null;
+  if (point) {
+    try { fork = selectLayer(id, input, point); }
+    catch { current.warnings.push('未能确认分叉点，仅保留当前视图。'); }
+  }
+  const dom = input.dom;
+  const web = (dom?.rows || []).filter(r => !r.marker || r.decoration);
+  const page = web.length > 0 && (current.metrics.mode === 'mapping' || web.some(r => r.decoration));
+  const currentById = indexRows(current.rows);
+  const webById = indexRows(web);
+  const refs = [], capturedPaths = new Map();
+  const serial = new Map();
+  const add = async (view, row, i, ref) => {
+    const key = row?.origins[0] || id + '/unplaced';
+    const ordinal = (serial.get(key) || 0) + 1;
+    serial.set(key, ordinal);
+    const item = {
+      view, origin: key, ordinal, mid: row?.mid || ref.mid || '', name: cleanName(safeText(ref.name)),
+      fileId: valid(ref.fileId) ? ref.fileId : undefined, reference: sandboxPath(ref.reference),
+      rows: row ? [i + 1] : [], state: ref.state, ambiguous: ref.ambiguous || !row,
+    };
+    if (item.ambiguous) item.state = 'ambiguous';
+    else if (ref.state === 'saved') {
+      if (!(ref.bytes instanceof Uint8Array) || ref.bytes.length < 1 || ref.bytes.length > 64 * 1024 * 1024 ||
+          ref.bytes.length !== ref.size || await sha256(ref.bytes) !== ref.sha256) item.state = 'integrity_error';
+      else Object.assign(item, { bytes: ref.bytes, sha256: ref.sha256, size: ref.size });
+    }
+    if (item.reference) {
+      if (!capturedPaths.has(key)) capturedPaths.set(key, []);
+      capturedPaths.get(key).push(item.reference);
+    }
+    refs.push(item);
+  };
+  for (const [i, row] of current.rows.entries()) row.origins = [id + '/current/' + i];
+  const selected = new Set(current.rows);
+  for (const [i, row] of web.entries()) {
+    if (!selected.has(row)) {
+      const match = webById(row) === row && currentById(row);
+      row.origins = match?.origins || [id + '/page/' + i];
+    }
+  }
+  const duplicate = new Set(), messageKeys = new Set();
+  for (const [key, node] of Object.entries(input.doc?.mapping || {})) {
+    const mid = node?.message?.id ?? key;
+    if (messageKeys.has(mid)) duplicate.add(mid);
+    messageKeys.add(mid);
+  }
+  for (const [i, row] of (fork?.rows || []).entries()) {
+    if (selected.has(row)) continue;
+    const match = !duplicate.has(row.mid) && currentById(row);
+    row.origins = match?.origins || [id + '/fork/' + i];
+  }
+  const pageRows = new Map((page ? web : current.rows).map((row, i) => [row, i]));
+  for (const ref of dom?.assets?.refs || []) {
+    const row = ref.rows?.length === 1 && dom.rows[ref.rows[0] - 1];
+    const pos = pageRows.get(row);
+    await add(page ? 'page' : 'current', pos !== undefined && (!ref.mid || ref.mid === row.mid) ? row : null, pos, ref);
+  }
+  const seen = new Set();
+  for (const [view, layer] of [['current', current], ['fork', fork]]) {
+    if (!layer) continue;
+    const mapping = new Map();
+    if (input.doc && layer.metrics.mode === 'mapping') {
+      const doc = atFork(input.doc, view === 'fork' ? point : null);
+      for (const { key, message } of globalThis.threadPickMainline(doc, id)) {
+        if (globalThis.threadPickTurns.isTurn(message)) mapping.set(message.id ?? key, message);
+      }
+    }
+    for (const [i, row] of layer.rows.entries()) {
+      guard();
+      const origin = row.origins[0];
+      if (seen.has(origin)) continue;
+      seen.add(origin);
+      const msg = mapping.get(row.mid);
+      const parts = msg?.content?.parts;
+      const files = Array.isArray(msg?.metadata?.attachments) ? [...msg.metadata.attachments] : [];
+      if (Array.isArray(parts)) for (const part of parts) {
+        if (part && typeof part === 'object' && (part.download_url || part.file_id || part.asset_pointer ||
+            part.image_url?.url || (part.url && (part.name || /file|image/.test(part.content_type || part.type)))))
+          files.push(part);
+      }
+      for (const file of files) {
+        guard();
+        const url = file?.download_url || file?.url || file?.image_url?.url;
+        const fileId = file?.id || file?.file_id ||
+          (typeof file?.asset_pointer === 'string' && file.asset_pointer.replace(/^file-service:\/\//, ''));
+        const name = cleanName(typeof file === 'string' ? file : file?.name || file?.filename || fileId || '未命名');
+        const ref = { name, fileId, reference: sandboxPath(url || file?.asset_pointer), state: 'reference_only' };
+        if (typeof url === 'string' && !ref.reference && readFile) {
+          const image = /image/.test(file.content_type || file.type);
+          Object.assign(ref, await readFile({ name, url, image }));
+        }
+        await add(view, row, i, ref);
+      }
+      const captured = [...(capturedPaths.get(origin) || [])];
+      for (const m of row.text.matchAll(/sandbox:\/mnt\/data\/([^)\s?#\]>"']+)|〔附件 · ([^〕]+)〕/g)) {
+        if (m[2] && files.length) continue;
+        const reference = m[1] && sandboxPath(m[0]);
+        const at = reference ? captured.indexOf(reference) : -1;
+        if (at >= 0) { captured.splice(at, 1); continue; }
+        let name = m[1] || m[2];
+        try { name = decodeURIComponent(name); } catch {}
+        await add(view, row, i, { name, reference, state: 'reference_only' });
+      }
+    }
+  }
+  for (const layer of [current, fork]) {
+    if (!layer) continue;
+    layer.title = safeText(layer.title);
+    for (const row of layer.rows) row.text = safeText(row.text);
+  }
+  for (const row of web) row.text = safeText(row.text);
+  return { current, fork, point, web: page ? web : [], extra: dom?.extra || [],
+    math: dom?.assets?.math || [], refs };
+}
+
 export async function liveArchive({
   leaf,
   load,
@@ -179,17 +359,15 @@ export async function liveArchive({
   confirm,
   route = { ids: [] },
   cached = [],
+  session,
   guard = () => {},
 }) {
   route = validateRoute(route);
-  if (route.ids[0] !== leaf) {
-    route = validateRoute({ ids: [] });
-    cached = [];
-  }
+  if (route.ids.length && route.ids[0] !== leaf) throw Error('起始会话与指定顺序不符。');
   const scans = new Map(),
     failed = new Set(),
     extraWarnings = [];
-  async function visit(id) {
+  async function visit(id, point = null) {
     guard();
     if (scans.has(id)) return scans.get(id);
     if (
@@ -200,15 +378,18 @@ export async function liveArchive({
       throw Error('会话不在本次范围。');
     progress(id, scans.size + failed.size + 1);
     try {
-      const input = applyPlan(await load(id), id, route);
+      const prepare = async (raw, readFile) => {
+        guard();
+        const planned = applyPlan(raw.dom ? { ...raw, dom: visiblePage(raw.dom, raw.doc) } : raw, id, route);
+        const input = route.ids.length ? planned : await confirmDetached(id, planned, confirm);
+        return project(id, point, input, readFile, guard);
+      };
+      const scan = async () => {
+        const raw = await load(id, point, prepare);
+        return raw.current ? raw : prepare(raw);
+      };
+      const input = session ? await session.layer(id, point, scan) : await scan();
       guard();
-      if (!input.dom && !input.doc) throw Error('未能读取有效正文。');
-      // Keep provenance through a join, including anonymous rows with identical text.
-      if (input.dom)
-        input.dom = {
-          ...input.dom,
-          rows: input.dom.rows.map((r, i) => ({ ...r, originRow: id + '/' + i })),
-        };
       scans.set(id, input);
       return input;
     } catch (e) {
@@ -217,7 +398,7 @@ export async function liveArchive({
       throw e;
     }
   }
-  const result = await trace(leaf, visit, undefined, route.ids.length ? undefined : confirm);
+  const result = await trace(leaf, visit, undefined, undefined, route.ids.length > 1);
   // Do not stop collecting the user's declared set if a parent is unavailable
   // or a join is ambiguous. Never use message text to broaden that set.
   for (const id of route.ids) {
@@ -229,6 +410,8 @@ export async function liveArchive({
       }
     }
   }
+  if (!scans.size) throw Error('未取得任何独立层。');
+  await session?.beforePack();
   const files = [],
     refs = [],
     snapshots = [],
@@ -244,7 +427,9 @@ export async function liveArchive({
     files.push([name, bytes]);
   }
   async function record(layer, ref, bytes, kind = 'live') {
-    const item = { layer, name: cleanName(ref.name), rows: ref.rows, state: ref.state, kind };
+    const { view, mid, fileId, reference, ordinal, origin } = ref;
+    const item = { layer, view, mid, fileId, reference, ordinal, origin,
+      name: cleanName(ref.name), rows: ref.rows, state: ref.state, kind, category: '缺失缺口' };
     if (ref.ambiguous) item.ambiguous = true;
     refs.push(item);
     if (!(bytes instanceof Uint8Array)) {
@@ -262,36 +447,26 @@ export async function liveArchive({
       stored.push({ path, size: bytes.length, sha256: hash });
       add(path, bytes);
     }
+    item.category = kind === 'local_snapshot' ? '仓库副本' : '已验证原件';
     Object.assign(item, { path: byHash.get(hash), sha256: hash, size: bytes.length, state: 'saved' });
   }
   const merged = new Map(),
-    byOrigin = new Map(),
-    byId = new Map();
+    byOrigin = new Map();
   result.rows.forEach((row, i) => {
-    if (row.originRow) byOrigin.set(row.originRow, i);
-    if (row.mid) byId.set(row.mid, i);
+    for (const origin of row.origins) byOrigin.set(origin, i);
   });
   function attach(map, i, ref, prefix = '') {
     if (i === undefined || !ref.path) return;
     const list = map.get(i) || [];
     const path = prefix + ref.path;
-    if (!list.some((f) => f.path === path && f.name === ref.name))
-      list.push({ path, name: ref.name, kind: ref.kind });
+    list.push({ path, name: ref.name, kind: ref.kind });
     map.set(i, list);
   }
   for (const [id, input] of scans) {
     guard();
     const number = route.ids.length ? route.ids.indexOf(id) + 1 : snapshots.length + 1;
     const folder = 'layers/' + String(number).padStart(2, '0');
-    let layer;
-    try {
-      layer = selectLayer(id, input, null);
-    } catch {
-      extraWarnings.push('第 ' + number + ' 层无法独立回读。');
-      continue;
-    }
-    const assets = input.dom?.assets || {};
-    const math = assets.math || [];
+    const { current: layer, math, web } = input;
     for (const [tex, node] of math) trees.set(tex, node);
     const mdParts = [];
     for (const [i, row] of layer.rows.entries()) {
@@ -307,8 +482,7 @@ export async function liveArchive({
     );
     const coverage = api.coverage(layer.rows, route.focus);
     // A mapping can be authoritative for order yet miss visible material.
-    const web = (input.dom?.rows || []).filter((r) => !r.marker || r.decoration);
-    const page = web.length > 0 && (layer.metrics.mode === 'mapping' || web.some((r) => r.decoration));
+    const page = web.length > 0;
     snapshots.push({
       id,
       layer: number,
@@ -321,32 +495,13 @@ export async function liveArchive({
       markdownSha256: await sha256(enc.encode(md)),
       mathML: math.length,
     });
-    const pageIndex = new Map(web.map((r, i) => [r, i + 1]));
-    for (const ref of assets.refs || []) {
-      const rows = ref.rows.map((n) => pageIndex.get(input.dom.rows[n - 1])).filter(Boolean);
-      await record(number, { ...ref, rows }, ref.bytes);
-      refs.at(-1).source = page ? 'page.md' : 'ThreadPick.md';
+    if (input.fork) {
+      add(folder + '/fork.md', input.fork.rows.map((r, i) =>
+        '## ' + (i + 1) + ' · ' + r.role + '\n\n' + r.text).join('\n\n'));
     }
-    // Recover references still present in a mapping but absent from the live DOM.
-    for (const [i, row] of layer.rows.entries()) {
-      if (row.role === 'user') continue;
-      for (const m of row.text.matchAll(/sandbox:\/mnt\/data\/([^)\s?#\]>"']+)|〔附件 · ([^〕]+)〕/g)) {
-        let name = cleanName(m[1] || m[2]);
-        try {
-          name = cleanName(decodeURIComponent(name));
-        } catch {}
-        if (
-          !refs.some(
-            (f) =>
-              f.layer === number &&
-              f.name === name &&
-              (f.source === 'page.md'
-                ? f.rows.some((n) => web[n - 1]?.mid && web[n - 1].mid === row.mid)
-                : f.rows.includes(i + 1)),
-          )
-        )
-          await record(number, { name, state: 'reference_only', rows: [i + 1] });
-      }
+    for (const ref of input.refs) {
+      await record(number, ref, ref.bytes);
+      refs.at(-1).source = { page: 'page.md', current: 'ThreadPick.md', fork: 'fork.md' }[ref.view];
     }
     // Optional local file copies must match a precise linked URL. Do not fetch external links.
     for (const f of cached) {
@@ -360,29 +515,23 @@ export async function liveArchive({
         source = 'page.md';
       }
       if (!rows.length) continue;
-      await record(number, { ...f, rows }, decode(f.base64), 'local_snapshot');
-      Object.assign(refs.at(-1), { revision: f.revision, source });
+      for (const n of rows) {
+        const row = (source === 'page.md' ? web : layer.rows)[n - 1];
+        const origin = row.origins[0];
+        await record(number, { ...f, rows: [n], origin, mid: row.mid,
+          view: source === 'page.md' ? 'page' : 'current',
+          ordinal: refs.filter(r => r.origin === origin).length + 1 }, decode(f.base64), 'local_snapshot');
+        Object.assign(refs.at(-1), { revision: f.revision, source });
+      }
     }
-    const selectedFiles = new Map(),
-      pageFiles = new Map();
-    const layerIndex = new Map(layer.rows.map((r, i) => [r, i]));
-    const layerIds = new Map(layer.rows.flatMap((r, i) => (r.mid ? [[r.mid, i]] : [])));
+    const selectedFiles = new Map(), pageFiles = new Map();
+    const positions = rows => new Map(rows.map((r, i) => [r.origins[0], i]));
+    const local = positions(layer.rows), pagePositions = positions(web);
     for (const ref of refs) {
       if (ref.layer !== number || !ref.path || ref.ambiguous) continue;
-      const fromPage = ref.source === 'page.md';
-      for (const n of ref.rows) {
-        const row = (fromPage ? web : layer.rows)[n - 1];
-        if (!row) continue;
-        if (fromPage) attach(pageFiles, n - 1, ref, '../../');
-        else if (page && pageIndex.has(row)) attach(pageFiles, pageIndex.get(row) - 1, ref, '../../');
-        const local = layerIndex.get(row) ?? layerIds.get(row.mid);
-        attach(selectedFiles, local, ref, '../../');
-        // No fuzzy matching, and never link an excluded parent tail by text.
-        if (number <= result.report.mergedLayers) {
-          const dest = byOrigin.get(row.originRow) ?? byId.get(row.mid);
-          if (dest !== undefined && result.rows[dest].role === row.role) attach(merged, dest, ref);
-        }
-      }
+      attach(selectedFiles, local.get(ref.origin), ref, '../../');
+      attach(pageFiles, pagePositions.get(ref.origin), ref, '../../');
+      attach(merged, byOrigin.get(ref.origin), ref);
     }
     add(
       folder + '/ThreadPick.html',
@@ -414,7 +563,7 @@ export async function liveArchive({
           markdown,
           scope: '网页对照稿',
           warnings: layer.warnings,
-          extra: input.dom.extra,
+          extra: input.extra,
           math,
           continuous: true,
         }),
@@ -427,7 +576,7 @@ export async function liveArchive({
   result.math = [...trees].filter(([tex]) => mergedText.includes(tex));
   report.coverage = api.coverage(result.rows, route.focus);
   const unresolved = refs.filter((r) => r.state !== 'saved').length;
-  if (refs.some((r) => r.ambiguous)) extraWarnings.push('文件所在区块有重复文字，请从文件清单核对。');
+  if (refs.some((r) => r.ambiguous)) extraWarnings.push('文件所在区块无法唯一定位，请从文件清单核对。');
   if (unresolved) extraWarnings.push('有 ' + unresolved + ' 条文件引用未能保存原件，详见 files.json。');
   if (refs.some((r) => r.kind === 'local_snapshot'))
     extraWarnings.push('部分引用使用本地固定版本，未核实外部链接现有版本。');
@@ -451,10 +600,12 @@ export async function liveArchive({
   if (report.warnings.length) report.state = 'review';
   guard();
   // The single-file download stays portable without broken local links.
-  const { html, md } = await exportTrace(result);
+  const { html, md } = result.rows.length ? await exportTrace(result) : {
+    html: '<!doctype html><meta charset="utf-8"><h1>' + escape(result.title) + '</h1>',
+    md: '# ' + result.title + '\n',
+  };
   const packedHtml = merged.size ? (await exportTrace({ ...result, downloads: merged })).html : html;
-  const check = readExport(md, leaf);
-  if (check.rows.length !== report.final) throw Error('合并后回读失败。');
+  if (result.rows.length && readExport(md, leaf).rows.length !== report.final) throw Error('合并后回读失败。');
   const status =
     '独立保存 ' +
     snapshots.length +
@@ -488,5 +639,6 @@ export async function liveArchive({
     hashes.push((await sha256(bytes)) + '  ' + name);
   }
   add('SHA256SUMS.txt', hashes.join('\n') + '\n');
+  guard();
   return { blob: api.pack(files), summary, html, report };
 }

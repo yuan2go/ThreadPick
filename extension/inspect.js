@@ -350,15 +350,72 @@ bundleField('save').onclick=()=>{
   setTimeout(()=>URL.revokeObjectURL(a.href),60000);
 };
 
-import {parseRoute} from './live.js';
+import {parseRoute, sha256} from './live.js';
+import {traceJobs} from './trace-store.js';
 const routeInput=document.querySelector('#live-plan');
 const routeState=document.querySelector('#live-state');
-routeInput.value=JSON.parse(localStorage.getItem('threadpick.route')||'null')?.ids.join('\n')||'';
+const savedRoute=JSON.parse(localStorage.getItem('threadpick.route')||'null');
+const focus=document.querySelector('#live-focus'), pageOnly=document.querySelector('#live-page');
+routeInput.value=savedRoute?.ids.join('\n')||'';
+focus.value=savedRoute?.focus?.join(',')||'';
+pageOnly.checked=savedRoute?.pageOnly ?? true;
 document.querySelector('#live-save').onclick=()=>{
   try{
-    const plan=parseRoute(routeInput.value);
+    const plan=parseRoute(routeInput.value, { focus: focus.value.split(/[,，\s]+/).filter(Boolean).map(Number), pageOnly: pageOnly.checked });
     if(plan.ids.length)localStorage.setItem('threadpick.route',JSON.stringify(plan));
     else localStorage.removeItem('threadpick.route');
     routeState.textContent=plan.ids.length?'已保存 '+plan.ids.length+' 层。请在第一条会话按 Alt + Shift + L。':'已清除本机设置。';
   }catch(e){routeState.textContent=e.message;}
+};
+
+const field = name => document.getElementById('trace-' + name);
+async function listTraces(clear) {
+  try {
+    const jobs = await traceJobs(clear);
+    field('jobs').textContent = jobs.map(job =>
+      (job.busy ? '运行中' : '可恢复') + ' · ' + job.count + ' 层 · ' +
+      new Date(job.expires).toLocaleString() + ' 过期').join('\n') || '没有跨层断点。';
+  } catch { field('jobs').textContent = '无法访问本机断点。'; }
+}
+field('list').onclick = () => listTraces(false);
+field('clear').onclick = () => listTraces(true);
+listTraces(false);
+
+const gap = field('gap'), matchResult = field('match-result');
+function resetMatch() {
+  matchResult.textContent = '';
+  field('expected').value = '';
+  field('supplement').value = '';
+}
+field('inventory').onchange = async () => {
+  resetMatch();
+  gap.replaceChildren();
+  const file = field('inventory').files[0];
+  if (!file) return;
+  try {
+    if (file.size > 16 * 1024 * 1024) throw Error();
+    const { format, references } = JSON.parse(await file.text());
+    if (file !== field('inventory').files[0]) return;
+    if (format !== 'ThreadPickLive/1') throw Error();
+    for (const r of references) {
+      if (r.state === 'saved') continue;
+      gap.add(new Option([r.layer, r.view, r.mid || r.origin, r.ordinal, r.reference || r.name].join(' · ')));
+    }
+    if (!gap.length) matchResult.textContent = '未发现缺失引用。';
+  } catch { matchResult.textContent = '请提供有效的 files.json。'; }
+};
+gap.onchange = resetMatch;
+field('supplement').onchange = field('expected').oninput = () => { matchResult.textContent = ''; };
+field('match').onclick = async () => {
+  const file = field('supplement').files[0], reference = gap.value;
+  const expected = field('expected').value.trim().toLowerCase();
+  if (!reference || !file || file.size > 64 * 1024 * 1024) {
+    matchResult.textContent = '请选择缺口和不超过 64 MiB 的本机文件。';
+    return;
+  }
+  const hash = await sha256(await file.arrayBuffer());
+  if (file !== field('supplement').files[0] || reference !== gap.value ||
+      expected !== field('expected').value.trim().toLowerCase()) return;
+  matchResult.textContent = [reference, hash === expected && file.size ? '已验证原件' : '未核实补件',
+    file.size + ' 字节', hash].join('\n');
 };

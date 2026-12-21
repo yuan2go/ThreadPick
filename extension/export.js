@@ -1,9 +1,10 @@
-import { identify, validate, toMarkdown as renderMarkdown, filename } from './adapters/schema.js';
+import { identify, validate, filterConversation, toMarkdown as renderMarkdown, filename } from './adapters/schema.js';
 import { toHTML } from './popup-html.js';
 import { readExport } from './reader.js';
 
 export { identify, validate, toHTML };
-export { EXPORT_FEATURES, getEntitlementState, canUse, showProBadge } from './entitlements.js';
+export { roundCount } from './adapters/schema.js';
+export { EXPORT_FEATURES, PRESET_FEATURES, getEntitlementState, canUse, showProBadge } from './entitlements.js';
 
 // Chrome serializes this function. It runs in the same isolated world as the adapter files.
 export async function capture(target, includeThinking, requestId, onProgress, options = {}) {
@@ -42,7 +43,7 @@ export async function capture(target, includeThinking, requestId, onProgress, op
 // Check the exact offset table that inspection and handoff will consume.
 export function toMarkdown(conv, options) {
   const text = renderMarkdown(conv, options);
-  if (options?.indexed) {
+  if (options?.indexed && options.preset !== 'notion') {
     const { rows } = readExport(text, conv.id);
     if (rows.length !== conv.messages.length || rows.some((row, i) => row.role !== conv.messages[i].role)) {
       throw Error('Markdown 消息索引与会话不一致，已停止导出。');
@@ -60,38 +61,13 @@ export function download(conv, format, text) {
   setTimeout(() => URL.revokeObjectURL(link.href), 60000);
 }
 
-// A user message starts a round. Keep any leading assistant messages as their own round.
-export function roundCount(messages) {
-  return Number(messages[0]?.role === 'assistant') + messages.filter(m => m.role === 'user').length;
-}
-
-export function selectMessages(conv, options) {
-  const { start = 1, end = roundCount(conv.messages), assistant = false } = options;
-  if (!Number.isInteger(start) || !Number.isInteger(end) || start < 1 || start > end ||
-      end > roundCount(conv.messages)) throw Error('指定轮次超出当前会话范围。');
-  if (!assistant && options.start === undefined && options.end === undefined) return conv;
-  function filter(rows) {
-    let round = 0;
-    return rows.filter(m => {
-      if (!round || m.role === 'user') round++;
-      return round >= start && round <= (options.end ?? Infinity) && (!assistant || m.role === 'assistant');
-    });
-  }
-  const messages = filter(conv.messages);
-  if (!messages.length) throw Error('所选范围内没有可导出的消息。');
-  const branches = conv.branches?.map(b => {
-    const rows = b.isCurrent ? messages : filter(b.messages);
-    if (!rows.length) throw Error('分支 ' + b.index + ' 在当前筛选范围内没有消息，请调整筛选条件。');
-    return { ...b, messages: rows, messageCount: rows.length };
+// Accept legacy callers with start/end/assistant and the schema's public option names.
+export function selectMessages(conv, options = {}) {
+  return filterConversation(conv, {
+    startRound: options.startRound ?? options.start,
+    endRound: options.endRound ?? options.end,
+    assistantOnly: options.assistantOnly ?? options.assistant,
   });
-  if (messages.length === conv.messages.length &&
-      !branches?.some((b, i) => b.messages.length !== conv.branches[i].messages.length)) return conv;
-  const scope = assistant && options.end === undefined ? '仅导出助手回复。' :
-    '仅导出第 ' + start + ' 至 ' + end + ' 轮' + (assistant ? '的助手回复' : '') + '。';
-  const selected = { ...conv, messages, filtered: true, warnings: [...conv.warnings, scope] };
-  if (branches) selected.branches = branches;
-  if (selected.branchLabel) selected.branchLabel = selected.branchLabel.split('「')[0].split(' · 共')[0];
-  return selected;
 }
 
 export function report(conv, count) {

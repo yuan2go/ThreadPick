@@ -1,7 +1,8 @@
 // One module instance per top-frame isolated world. No ports or popup heartbeat.
 import { identify, validate, capture, toHTML, toMarkdown, download, openOutput,
   report, selectMessages, roundCount, writeClipboard } from './export.js';
-import { canUse, EXPORT_FEATURES, readEntitlements } from './entitlements.js';
+import { toNotionHTML } from './popup-html.js';
+import { canUse, EXPORT_FEATURES, PRESET_FEATURES, readEntitlements } from './entitlements.js';
 
 let active;
 
@@ -41,8 +42,13 @@ function progressPill(stop, dismiss, copy) {
 
 function permitted(format, options, state) {
   const feature = { range: 'range_filter', inspect: 'branch_select', ...EXPORT_FEATURES }[format];
-  return !!feature && [feature, options.batch && 'batch_export', options.includeThinking && 'include_thinking',
-    options.assistant && 'assistant_filter', options.start && 'range_filter',
+  const preset = options.preset ?? 'standard';
+  if (!Object.hasOwn(PRESET_FEATURES, preset)) return false;
+  return !!feature && [feature, preset !== 'standard' && PRESET_FEATURES[preset],
+    format === 'notes' && options.destination !== 'notion' && 'export_obsidian',
+    options.batch && 'batch_export', options.includeThinking && 'include_thinking',
+    (options.assistant || options.assistantOnly) && 'assistant_filter',
+    ['start', 'end', 'startRound', 'endRound'].some(key => options[key] !== undefined) && 'range_filter',
     options.branchMode === 'selected' && 'branch_select', options.branchMode === 'all' && 'branch_all_export',
     options.traceUpstream && 'upstream_trace'].every(key => !key || canUse(key, state));
 }
@@ -69,6 +75,7 @@ export async function runExport({ target, format, options }, signal, progress) {
 
   const selected = selectMessages(conv, options);
   const count = selected.messages.length;
+  const preset = format === 'notes' ? 'notion' : options.preset ?? 'standard';
   let payload;
   if (format === 'pdf' || (format === 'notes' && options.destination !== 'notion')) {
     await openOutput(selected, includeThinking, format === 'notes');
@@ -77,7 +84,7 @@ export async function runExport({ target, format, options }, signal, progress) {
     check();
     // A separate Canvas panel has no reliable message ID. Never attach it to a
     // filtered export, alternate branch, or unrelated turn.
-    if (!selected.filtered && !selected.branches && !selected.branchLabel && !options.assistant && !options.start) {
+    if (!selected.filtered && !selected.branches && !selected.branchLabel && !selected.assistantOnly && !selected.rangeRequested) {
       selected.panels = globalThis.threadPickDOM.canvasPanels();
     }
     const blob = await archive(selected, { includeThinking, signal, progress });
@@ -86,20 +93,23 @@ export async function runExport({ target, format, options }, signal, progress) {
   } else if (format === 'html') {
     download(selected, format, toHTML(selected, { includeThinking }));
   } else {
-    const md = toMarkdown(selected, { includeThinking, indexed: format === 'md' });
+    const md = toMarkdown(selected, { includeThinking, preset, indexed: format === 'md' && preset === 'standard' });
     if (format === 'md') download(selected, format, md);
     else {
       payload = { md };
-      if (format === 'notes') {
-        const html = new DOMParser().parseFromString(toHTML(selected, { includeThinking }), 'text/html');
-        html.querySelector('nav').remove();
-        html.querySelectorAll('details').forEach(detail => { detail.open = true; });
-        payload.html = html.body.innerHTML;
-      }
+      if (preset === 'notion') payload.html = toNotionHTML(selected, { includeThinking });
     }
   }
-  const summary = format === 'zip' ? { ...conv, warnings: selected.warnings } : conv;
-  return { stats, count, payload, text: report(summary, count), warn: !!(conv.partial || summary.warnings.length) };
+  const exportedUsers = selected.messages.filter(m => m.role === 'user').length;
+  stats.users = exportedUsers;
+  stats.assistants = count - exportedUsers;
+  const warn = !!(selected.partial || selected.warnings.length);
+  const text = warn ? report({ ...conv, warnings: selected.warnings }, count) :
+    '✓ 导出完成 · ' + count + ' 条（用户 ' + exportedUsers + ' / 助手 ' + stats.assistants + '）· 来源：' +
+    selected.source.toUpperCase() + (selected.filtered ? ' · 已筛选' : '') +
+    (selected.branches ? ' · 共 ' + selected.branches.length + ' 条分支，统计当前分支' : '') +
+    (selected.lineage ? ' · 上游 ' + (selected.lineage.length - 1) + ' 层' : '');
+  return { stats, count, payload, text, warn };
 }
 
 export function start({ target, format, options, requestId }) {

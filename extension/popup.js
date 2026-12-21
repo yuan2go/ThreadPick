@@ -1,11 +1,11 @@
 import { activate } from './license.js';
-import { ENTITLEMENT_CONFIG, EXPORT_FEATURES, canUse, getEntitlementState,
+import { ENTITLEMENT_CONFIG, EXPORT_FEATURES, PRESET_FEATURES, canUse, getEntitlementState,
   shouldShowUpgradePrompt, showProBadge } from './entitlements.js';
 import { identify, writeClipboard } from './export.js';
 
 const el = id => document.getElementById(id);
 const on = (id, fn, event = 'click') => el(id).addEventListener(event, fn);
-const formats = { md: '一键导出 Markdown', zip: '导出完整归档 (.zip)', html: '一键导出离线网页', pdf: '打印 / 另存为 PDF', notes: '导出到 Obsidian' };
+const formats = { md: '一键导出 Markdown', zip: '一键导出完整归档', html: '一键导出离线网页', pdf: '一键导出出版级 PDF', notes: '保存到 Obsidian Vault' };
 
 function showSheet(id) {
   const sheet = el(id);
@@ -33,6 +33,9 @@ function feedback(text, state = 'busy') {
   el('feedback').className = state;
   el('feedback').querySelector('progress').hidden = state !== 'busy';
   el('status').textContent = text;
+  if (text && el('feedback').getBoundingClientRect().bottom > document.defaultView.innerHeight - 52) {
+    el('feedback').scrollIntoView({ block: 'center' });
+  }
 }
 
 function counts(users, assistants, preview = false) {
@@ -73,10 +76,10 @@ async function follow(tabId, target, status, progress) {
 async function start() {
   const [[tab], prefs] = await Promise.all([
     chrome.tabs.query({ active: true, currentWindow: true }),
-    chrome.storage.local.get(['theme','dockEnabled','license','licenseTestMode','format','thinking','assistant','destination']),
+    chrome.storage.local.get(['theme','dockEnabled','license','licenseTestMode','format','preset','thinking','assistant','destination']),
   ]);
   const target = identify(tab?.url);
-  let state, format, rounds, pendingCopy;
+  let state, format, preset, rounds, pendingCopy;
   const mode = el('branch-mode'), trace = el('trace-upstream');
   const toggles = { thinking: 'include_thinking', assistant: 'assistant_filter' };
   const branchFeature = () => mode.value === 'all' ? 'branch_all_export' :
@@ -88,6 +91,7 @@ async function start() {
   }
   const scheme = document.defaultView.matchMedia?.('(prefers-color-scheme: dark)');
   function theme() {
+    el('system-theme').checked = !prefs.theme;
     document.documentElement.dataset.theme = prefs.theme || (scheme?.matches ? 'dark' : 'light');
   }
   function save(values) {
@@ -96,6 +100,10 @@ async function start() {
   }
   theme();
   scheme?.addEventListener('change', theme);
+  on('system-theme', () => {
+    save({ theme: el('system-theme').checked ? null : document.documentElement.dataset.theme });
+    theme();
+  }, 'change');
   on('theme', () => {
     save({ theme: document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark' });
     theme();
@@ -117,8 +125,16 @@ async function start() {
     el('key').focus();
   });
   on('advanced', () => chrome.runtime.openOptionsPage());
-  el('dock').checked = prefs.dockEnabled !== false;
-  on('dock', () => save({ dockEnabled: el('dock').checked }), 'change');
+  function showDock(enabled) {
+    el('dock').checked = el('settings-dock').checked = enabled;
+  }
+  showDock(prefs.dockEnabled !== false);
+  for (const key of ['dock', 'settings-dock']) on(key, () => {
+    showDock(el(key).checked);
+    const enabled = el(key).checked;
+    save({ dockEnabled: enabled });
+    if (target) chrome.tabs.sendMessage(tab.id, { type: 'threadpick-dock-toggle', enabled }).catch(() => {});
+  }, 'change');
   for (const [id, feature] of Object.entries(toggles)) {
     on(id, () => {
       if (el(id).checked && !allowed(feature)) el(id).checked = false;
@@ -126,15 +142,29 @@ async function start() {
     }, 'change');
   }
   if (prefs.destination === 'notion') el('destination').value = 'notion';
+  function updatePreset(value) {
+    preset = value;
+    for (const key of Object.keys(PRESET_FEATURES)) el(key).setAttribute('aria-pressed', String(key === preset));
+    el('copy').title = '复制 ' + el(preset).textContent;
+    pendingCopy = null;
+    feedback('');
+  }
+  for (const key of Object.keys(PRESET_FEATURES)) on(key, () => {
+    if (!allowed(PRESET_FEATURES[key])) return;
+    updatePreset(key);
+    save({ preset: key });
+  });
   function choose(id) {
-    if (!allowed(EXPORT_FEATURES[id])) return;
+    if (!allowed(EXPORT_FEATURES[id], id === 'notes' && el('destination').value === 'vault' && 'export_obsidian')) return;
     format = id;
     for (const name of Object.keys(formats)) el(name).setAttribute('aria-pressed', String(id === name));
     el('destination').hidden = id !== 'notes';
+    document.querySelector('.presets').hidden = id !== 'md';
     el('action').textContent = id === 'notes' && el('destination').value === 'notion' ?
       '复制 Notion 块' : formats[id];
-    pendingCopy = null;
-    feedback('');
+    updatePreset(id === 'notes' ? (el('destination').value === 'vault' ? 'obsidian' : 'notion') :
+      id === 'md' && Object.hasOwn(PRESET_FEATURES, prefs.preset) && canUse(PRESET_FEATURES[prefs.preset], state)
+        ? prefs.preset : 'standard');
   }
   for (const id of Object.keys(formats)) on(id, () => {
     choose(id);
@@ -149,6 +179,7 @@ async function start() {
     state = getEntitlementState({ license: prefs.license, licenseTestMode: prefs.licenseTestMode });
     const { unlockAll, plan, licenseActive } = state;
     el('plan').hidden = unlockAll && !ENTITLEMENT_CONFIG.showProBadgesWhenUnlocked;
+    el('beta').hidden = !el('plan').hidden;
     el('plan').textContent = plan.toUpperCase();
     el('plan').className = plan === 'free' ? 'free' : '';
     el('upgrade').hidden = unlockAll || licenseActive;
@@ -167,6 +198,7 @@ async function start() {
     if (!canUse('branch_select', state)) mode.length = 2;
     if (!mode.value || (branchFeature() && !canUse(branchFeature(), state))) mode.value = 'current';
     if (!canUse('upstream_trace', state)) trace.checked = false;
+    showScope();
     if (!canUse('range_filter', state)) {
       el('range').checked = false;
       el('bounds').hidden = true;
@@ -198,7 +230,7 @@ async function start() {
   });
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== 'local') return;
-    if (changes.dockEnabled) el('dock').checked = changes.dockEnabled.newValue !== false;
+    if (changes.dockEnabled) showDock(changes.dockEnabled.newValue !== false);
     if (changes.license || changes.licenseTestMode) {
       for (const key of ['license','licenseTestMode']) if (changes[key]) prefs[key] = changes[key].newValue;
       entitlement();
@@ -249,7 +281,12 @@ async function start() {
     }
   }).catch(() => {}); // A tab opened before installation may have no dock yet.
 
+  function showScope() {
+    el('scope').textContent = (mode.value === 'all' ? '全部分支' : mode.value === 'current' ?
+      '当前分支' : '分支 ' + (mode.selectedIndex - 1)) + (trace.checked ? ' + 上游' : '');
+  }
   function resetBranch() {
+    showScope();
     pendingCopy = null;
     rounds = undefined;
     el('range').checked = false;
@@ -361,7 +398,9 @@ async function start() {
   }, 'change');
 
   async function run(kind) {
+    const usePreset = ['md', 'copy', 'notes'].includes(kind) ? preset : 'standard';
     if (!allowed(EXPORT_FEATURES[kind], branchFeature(), trace.checked && 'upstream_trace',
+        usePreset !== 'standard' && PRESET_FEATURES[usePreset],
         el('range').checked && 'range_filter', el('thinking').checked && 'include_thinking',
         el('assistant').checked && 'assistant_filter')) return;
     if (!checkRange()) return;
@@ -374,7 +413,7 @@ async function start() {
       if (retry) await assertActive(tab);
       const result = retry ? await send(tab.id, target, 'threadpick-export-status', retry.requestId) :
         await launch(kind, {
-          ...choices(), assistant: el('assistant').checked, destination: el('destination').value,
+          ...choices(), preset: usePreset, assistant: el('assistant').checked, destination: el('destination').value,
           includeThinking: el('thinking').checked,
           ...(el('range').checked && { start: el('start').valueAsNumber, end: el('end').valueAsNumber }),
         });

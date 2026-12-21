@@ -29,19 +29,7 @@ export function recover(doc, id, gap = false) {
   let excluded = 0;
   for (const [node, m] of path.reverse()) {
     const role = m?.author?.role;
-    if (
-      !['user', 'assistant'].includes(role) ||
-      m.metadata?.is_visually_hidden_from_conversation ||
-      (m.recipient && m.recipient !== 'all') ||
-      (m.channel && m.channel !== 'final') ||
-      [
-        'thoughts',
-        'reasoning_recap',
-        'model_editable_context',
-        'user_editable_context',
-        'tool_result',
-      ].includes(m.content?.content_type)
-    ) {
+    if (!globalThis.threadPickTurns.isTurn(m)) {
       excluded++;
       continue;
     }

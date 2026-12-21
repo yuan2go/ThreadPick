@@ -422,6 +422,19 @@
     if (duplicateRounds.length) warnings.push('完成段标题重复，待核对轮次 ' + brief(duplicateRounds.map(r=>r.round)) + '。');
     if (repeatedFormulas.length) warnings.push('相同算式多次出现，可能为正常引用，区块 ' + brief([...new Set(repeatedFormulas.flatMap(f=>f.rows))]) + '。');
     const missing = focus.filter((n) => !hits.has(n));
+    const headingOnly = focus.filter(n => hits.has(n) && [...hits.get(n)].every(index => {
+      const lines = rows[index - 1].text.split(/\r?\n/).map(line => line.trim());
+      const start = lines.findIndex(line => {
+        const match = line.match(heading);
+        return match && Number(match[1] || match[2]) === n;
+      });
+      for (const line of lines.slice(start + 1)) {
+        if (heading.test(line)) break;
+        if (/[\p{L}\p{N}]/u.test(line)) return false;
+      }
+      return true;
+    }));
+    if (headingOnly.length) warnings.push('仅检测到完成标题，缺少可核对的正文，轮次 ' + brief(headingOnly) + '。');
     if (placement.length) warnings.push('公式节点位置待复核，区块 ' + brief(placement) + '。');
     if (unanswered.length) warnings.push('相邻用户消息之间未见回复，前一条在区块 ' + brief(unanswered) + '。');
     if (interrupted.length) warnings.push('检测到回复中断提示，区块 ' + brief(interrupted) + '。');
@@ -437,6 +450,7 @@
       gaps,
       wide,
       missing,
+      headingOnly,
       mentionedOnly: [...new Set([...gaps, ...focus])].filter((n) => !hits.has(n) && mentions.has(n)),
       duplicateRounds, repeatedFormulas, formulaPositions,
       unanswered, interrupted, placement, sourceRows,

@@ -57,7 +57,7 @@ function relation(doc, markers) {
   };
 }
 
-function atFork(doc, point) {
+export function atFork(doc, point) {
   if (!point) return doc;
   const keys = Object.keys(doc.mapping || {}).filter(
     (k) => k === point || doc.mapping[k]?.message?.id === point,
@@ -102,6 +102,11 @@ function insertsMath(from, to) {
 }
 
 export function selectLayer(id, input, point) {
+  if (input.current) {
+    const layer = point ? input.fork : input.current;
+    if (layer?.id !== id || (point && input.point !== point)) throw Error('分叉层不可用。');
+    return layer;
+  }
   const { dom, doc } = input;
   let page = (dom?.rows || []).filter((r) => !r.marker);
   if (dom && dom.id !== id) throw Error('网页会话 ID 不匹配。');
@@ -311,7 +316,7 @@ function joinInherited(a, b, limit) {
 
 // Text candidates are not navigation authority. Only a live, detached block
 // with a matching same-site URL can be proposed and it needs explicit approval.
-async function confirmDetached(id, input, confirm) {
+export async function confirmDetached(id, input, confirm) {
   const dom = input?.dom;
   if (!confirm || !dom || dom.id !== id || dom.markers?.length || !branchTitle.test(dom.title || ''))
     return input;
@@ -363,6 +368,9 @@ export function join(parent, child, inherited) {
       if (insertsMath(up, down)) fixes.set(pos, r);
       else if (insertsMath(down, up)) fixes.set(pos, a[pos]);
       else return reject('共同消息有作者或正文冲突。');
+    } else if (r.origins && a[pos].origins) {
+      // Only a verified, ordered ID overlap may carry both rows' references.
+      fixes.set(pos, { ...a[pos], origins: [...a[pos].origins, ...r.origins] });
     }
     last = pos;
     n++;
@@ -431,7 +439,7 @@ export function join(parent, child, inherited) {
   };
 }
 
-export async function trace(leaf, load, progress = () => {}, confirm) {
+export async function trace(leaf, load, progress = () => {}, confirm, keepIndependent = false) {
   if (!valid(leaf)) throw Error('会话 ID 不合法。');
   const visited = new Set(),
     layers = [],
@@ -456,7 +464,8 @@ export async function trace(leaf, load, progress = () => {}, confirm) {
       const input = await confirmDetached(id, await load(id, point), confirm);
       layer = selectLayer(id, input, point);
     } catch (e) {
-      if (!rows.length || e.name === 'AbortError') throw e;
+      if (e.name === 'AbortError' || (!rows.length && !keepIndependent)) throw e;
+      if (!rows.length) title = '起始会话不可用 · 仅保留独立副本';
       warnings.push('第 ' + visited.size + ' 层无法读取或定位，追溯中断。');
       stopped = true;
       break;
@@ -511,7 +520,7 @@ export async function trace(leaf, load, progress = () => {}, confirm) {
     state: warnings.length || stopped ? 'review' : 'aligned',
     scope,
     layers,
-    mergedLayers: 1 + joins.filter((j) => !j.skipped).length,
+    mergedLayers: layers.length ? 1 + joins.filter((j) => !j.skipped).length : 0,
     joins,
     stopped,
     final: rows.length,

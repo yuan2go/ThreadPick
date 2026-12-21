@@ -10,7 +10,9 @@
   --card: #FFFFFF;
   --line: #E2E8F0;
   --text: #0F172A;
-  --muted: #64748B;
+  --muted: #52647A;
+  --track: #CBD5E1;
+  --soft: #F1F5F9;
   --accent: #0F766E;
   --gold: #92400E;
   --sky: #0369A1;
@@ -27,7 +29,9 @@
   --card: #1E293B;
   --line: #334155;
   --text: #F8FAFC;
-  --muted: #94A3B8;
+  --muted: #B0BDD0;
+  --track: #475569;
+  --soft: #162235;
   --accent: #5EEAD4;
   --gold: #FCD34D;
   --sky: #7DD3FC;
@@ -36,7 +40,7 @@
 * { box-sizing: border-box }
 [hidden] { display: none !important }
 body {
-  margin: 0; width: 380px; max-height: 600px; overflow-x: hidden; scrollbar-width: thin;
+  margin: 0; width: 380px; overflow-x: hidden; scrollbar-width: thin;
   background: var(--bg); color: var(--text);
   font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
   font-variant-numeric: tabular-nums;
@@ -54,12 +58,14 @@ button:disabled { opacity: .55; cursor: default }
 .primary { background: var(--brand); border-color: transparent; color: white; flex: 1 }
 .primary:hover { background: var(--hover); color: white }
 header, footer, .row, label, #formats span { display: flex; align-items: center; gap: 6px }
-header, footer { padding: 12px 16px; background: var(--card); border-bottom: 1px solid var(--line) }
+header, footer { padding: 8px 15px; background: var(--card); border-bottom: 1px solid var(--line) }
 #logo { width: 28px; height: 28px; stroke: none }
 header strong { font-size: 17px; letter-spacing: -.55px }
 header button, footer button, #close, #back { padding: 6px; color: var(--muted); border: none; background: transparent }
 b { background: var(--pro-bg); color: var(--gold); font-size: 10px; padding: 2px 5px; border-radius: 6px; font-weight: 700 }
 #plan { margin-right: auto }
+#beta { background: var(--brand-bg); color: var(--accent); margin-left: 3px; font-size: 10px; letter-spacing: .15px; border-radius: 12px; padding: 3px 8px }
+#theme svg, #settings svg { width: 18px; height: 18px }
 #plan[hidden] ~ #theme { margin-left: auto }
 #plan.free { background: var(--line); color: var(--muted) }
 #upgrade { background: var(--gradient); color: #421c00; padding: 5px 10px; border-radius: 20px; font-size: 11px; gap: 3px }
@@ -67,43 +73,58 @@ b { background: var(--pro-bg); color: var(--gold); font-size: 10px; padding: 2px
 #upgrade:hover { box-shadow: 0 2px 10px #f59e0b66 }
 #sun, :root[data-theme="dark"] #moon { display: none }
 :root[data-theme="dark"] #sun { display: block }
-main { padding: 16px }
-.card, #formats button { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 12px }
-.context { color: var(--muted); font-size: 11px }
-#platform { color: var(--accent); background: var(--brand-bg); padding: 3px 7px; font-size: 11px }
+main { padding: 9px 15px 7px }
+.card, #formats button { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px; box-shadow: 0 1px 2px #0f172a05 }
+.context { color: var(--muted); font-size: 11px; padding-block: 8px }
+#platform { color: var(--accent); background: var(--brand-bg); padding: 2px 7px; font-size: 11px }
 #platform::before { content: ''; background: currentColor; width: 6px; height: 6px; display: inline-block; border-radius: 50%; margin: 0 5px 1px 0 }
 #platform.gemini { color: var(--sky); background: var(--blue-bg) }
-#engine { font-size: 10px; padding: 2px 5px; border: 1px solid var(--line); border-radius: 6px }
-#count, .context .row :last-child, #formats span :last-child, #close, #back { margin-left: auto }
-h1 { margin: 8px 0 3px; font-size: 14px; color: var(--text); overflow: hidden; white-space: nowrap; text-overflow: ellipsis }
-h2 { font-size: 12px; margin: 14px 0 7px }
+#engine { font-size: 11px }
+#count, .local, #close, #back { margin-left: auto }
+.local { display: flex; align-items: center; gap: 3px }
+.local svg { width: 13px; height: 13px; color: var(--accent) }
+h1 { margin: 6px 0 4px; font-size: 15px; color: var(--text); overflow: hidden; white-space: nowrap; text-overflow: ellipsis }
+.section-title { margin: 6px 0 5px }
+h2 { font-size: 13px; margin: 0 auto 0 0 }
+.section-title button { border: 0; background: transparent; gap: 4px; color: var(--muted); font-weight: 500; font-size: 11px; padding: 4px 2px }
+.section-title button:hover, .section-title button[aria-pressed="true"] { color: var(--accent); background: var(--brand-bg) }
+.section-title svg { width: 14px; height: 14px }
 #formats { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 8px }
-#formats button { display: block; text-align: left; padding: 10px; min-height: 66px }
+#formats button { position: relative; display: block; text-align: left; padding: 9px 10px; transition: border-color .14s, background .14s }
 #formats button:hover { border-color: var(--brand) }
-#formats #zip { grid-column: 1/-1; display: flex; align-items: center; justify-content: space-between; min-height: 36px }
-#formats #zip span { margin: 0 }
-#stop { float: right; padding: 3px 8px; margin-left: 8px; color: inherit; background: var(--card); border-radius: 6px }
-#formats [aria-pressed="true"] { background: var(--brand-bg); border-color: var(--brand); box-shadow: inset 0 0 0 1px var(--brand) }
-#formats span { font-size: 12px; margin-bottom: 4px }
+#formats button::after { position: absolute; content: ''; right: 10px; top: 14px; width: 12px; height: 12px; border: 1px solid var(--track); border-radius: 50% }
+#formats [aria-pressed="true"] { background: var(--brand-bg); border-color: var(--brand); box-shadow: inset 0 0 0 .5px var(--brand) }
+#formats [aria-pressed="true"]::after { content: '✓'; text-align: center; font: bold 10px/12px system-ui; background: var(--brand); color: white; border-color: var(--brand) }
+#formats span { font-size: 12px; gap: 4px; margin-bottom: 5px }
 small { font-size: 11px; font-weight: 400; color: var(--muted) }
-#formats span small { font-weight: 600 }
-#formats button > small { display: block; font-size: 10.5px; line-height: 14px }
-#notes > small { text-wrap: pretty }
-#md svg, #formats [aria-pressed="true"] span small { color: var(--accent) }
-#html svg { color: #0EA5E9 }
-#pdf svg { color: #F43F5E }
-#notes svg { color: #8B5CF6 }
+#formats span small { font-weight: 500 }
+#formats span b { font-size: 9px; padding: 1px 3px }
+#formats button > small { display: block; line-height: 15px }
+#formats svg { color: var(--icon); width: 23px; height: 23px; padding: 3px; border-radius: 6px; background: color-mix(in srgb,var(--icon) 11%,transparent); margin-right: 2px }
+#md { --icon: var(--accent) }
+#html { --icon: #2586E4 }
+#pdf { --icon: #F05266 }
+#zip { --icon: #9565E9 }
+.presets { display: flex; padding: 3px; margin-top: 7px; border-radius: 9px; background: var(--soft); border: 1px solid var(--line) }
+.presets button { flex: 1; background: transparent; border: 0; padding: 5px 2px; font-size: 11px; font-weight: 500; color: var(--muted); white-space: nowrap; border-radius: 6px }
+.presets button[aria-pressed="true"] { color: var(--accent); background: var(--card); box-shadow: 0 1px 4px #0f172a18; font-weight: 650 }
 select { width: 100%; margin-top: 8px }
-.options { padding: 2px 12px; margin-top: 12px }
-#branches { padding-top: 6px; border-bottom: 1px solid var(--line) }
+.options { padding: 1px 12px; margin-top: 8px }
+#branches { border-top: 1px solid var(--line) }
+summary { display: flex; align-items: center; cursor: pointer; gap: 6px; min-height: 33px; font-size: 12px; font-weight: 550 }
+summary::-webkit-details-marker { display: none }
+summary svg { color: var(--accent); width: 14px }
+#scope { color: var(--muted); margin-left: auto; font-weight: 400; font-size: 11px }
+summary::after { content: ''; width: 6px; height: 6px; border: solid var(--muted); border-width: 0 1.5px 1.5px 0; transform: translateY(-2px) rotate(45deg); margin: 0 3px }
+details[open] summary::after { transform: translateY(1px) rotate(225deg) }
 #branch-mode { flex: 1; margin: 0; text-overflow: ellipsis }
 #branch-mode, #inspect { padding: 6px 8px; font-size: 12px }
 #inspect { color: var(--accent); background: var(--brand-bg) }
-label { min-height: 36px; cursor: pointer; font-size: 12px }
+label { min-height: 32px; cursor: pointer; font-size: 12px }
 label + label { border-top: 1px solid var(--line) }
 input[type=checkbox] { cursor: pointer; accent-color: var(--brand) }
 label input[type=checkbox] {
-  appearance: none; padding: 2px; border: 0; background: var(--line);
+  appearance: none; padding: 2px; border: 0; background: var(--track);
   width: 32px; height: 18px; margin: 0 0 0 auto; transition: transform .2s;
 }
 label input:checked { background: var(--brand) }
@@ -113,13 +134,17 @@ label input:checked::before { transform: translateX(14px) }
 input[type=number] { width: 60px; padding: 5px }
 #limit { margin-left: 6px }
 #invalid { color: var(--gold) }
+#stop { float: right; padding: 3px 8px; margin-left: 8px; color: inherit; background: var(--card); border-radius: 6px }
+#feedback.done { font-weight: 600 }
 #feedback { margin-top: 10px; padding: 8px 10px; font-size: 11px; white-space: pre-line; max-height: 100px; overflow: auto; border-radius: 8px; background: var(--brand-bg); color: var(--accent); overflow-wrap: anywhere }
 #feedback.warn { color: var(--gold); background: var(--pro-bg) }
 progress { width: 100%; height: 5px; accent-color: var(--brand); display: block; margin-bottom: 5px }
-.actions { margin-top: 14px; gap: 8px }
+.actions { position: sticky; bottom: 0; z-index: 1; padding: 10px 0 2px; gap: 8px; background: var(--bg) }
+#export { box-shadow: 0 2px 5px #0d94881a; font-size: 14px; font-weight: 650 }
 .actions button { height: 40px }
 #copy { width: 86px }
-footer { justify-content: space-between; border-top: 1px solid var(--line); border-bottom: none; padding-block: 9px }
+footer { justify-content: space-between; border-top: 1px solid var(--line); border-bottom: none; padding-block: 3px }
+footer label { color: var(--muted); font-size: 11px; gap: 8px }
 footer button { padding: 4px 0; font-size: 11px; font-weight: 500 }
 #unsupported { text-align: center; padding: 40px 0 }
 #unsupported svg { width: 44px; height: 44px; color: var(--brand) }

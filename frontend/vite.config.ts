@@ -36,6 +36,7 @@ function downloads(): Plugin {
     'branches.js',
     'trace.html',
     'trace.js',
+    'trace-store.js',
     'media.js',
     'live.js',
     'route.json',
