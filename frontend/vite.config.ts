@@ -8,6 +8,17 @@ import { zipSync } from 'fflate';
 function downloads(): Plugin {
   const names = [
     'manifest.json',
+    'icons/16.png',
+    'icons/48.png',
+    'icons/128.png',
+    'popup.html',
+    'popup.css',
+    'popup.js',
+    'adapters/schema.js',
+    'adapters/dom.js',
+    'adapters/chatgpt.js',
+    'adapters/gemini.js',
+    'popup-html.js',
     'action.js',
     'audit.js',
     'page.js',

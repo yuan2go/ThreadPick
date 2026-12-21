@@ -38,11 +38,24 @@ async function launch(tab, audit) {
       target: { tabId: tab.id, documentIds: [result.documentId] },
       files,
     });
+    return true;
   } catch {
     await badge(tab.id, '!', '无法启动，请刷新会话并检查扩展权限').catch(() => {});
   }
 }
 chrome.action.onClicked.addListener((tab) => launch(tab, false));
+// With default_popup Chrome no longer emits onClicked. Keep the original panel accessible.
+chrome.runtime?.onMessage?.addListener((msg, sender, respond) => {
+  if (msg?.type !== 'threadpick-panel' || sender.id !== chrome.runtime.id ||
+      sender.url !== chrome.runtime.getURL('popup.html') || !Number.isInteger(msg.tabId)) return;
+  chrome.tabs.get(msg.tabId).then(tab => {
+    if (!tab.active || !allowed(tab.url)) return false;
+    const u = new URL(tab.url);
+    if (u.origin + u.pathname.replace(/\/$/, '') !== msg.url) return false;
+    return launch(tab, false);
+  }).then(ok => respond(!!ok), () => respond(false));
+  return true;
+});
 async function launchTrace(tab) {
   const url = new URL(tab.url);
   const id = url.pathname.match(/^\/(?:[\w-]+\/)*c\/([\w-]{1,150})\/?$/)?.[1];

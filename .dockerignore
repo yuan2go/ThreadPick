@@ -27,3 +27,8 @@
 !extension/*.css
 !extension/*.svg
 !extension/manifest.json
+!extension/route.json
+!extension/adapters/
+!extension/adapters/*.js
+!extension/icons/
+!extension/icons/*.png

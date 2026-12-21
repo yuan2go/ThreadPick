@@ -267,7 +267,7 @@ p,blockquote,ul,ol,.scroll,.code,pre{margin:0 0 17px}h2,h3,h4{line-height:1.45;m
     continuous=false,
     downloads,
   }) {
-    const safeSource = /^https:\/\/(?:chatgpt\.com|chat\.openai\.com)\/[\w/-]+$/.test(source)
+    const safeSource = /^https:\/\/(?:chatgpt\.com|chat\.openai\.com|gemini\.google\.com)\/[\w/-]+$/.test(source)
       ? source
       : '';
     const starts = [];

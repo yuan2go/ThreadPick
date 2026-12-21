@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8">
+    <title>拾谈 · 导出会话</title>
+    <link rel="stylesheet" href="popup.css">
+    <script type="module" src="popup.js"></script>
+  </head>
+  <body>
+    <header>
+      <img src="icons/48.png" alt="" width="26" height="26">
+      <strong>ThreadPick</strong><span>拾谈</span>
+      <b id="platform" hidden></b>
+    </header>
+    <main>
+      <section id="conversation" hidden>
+        <h1 id="title"></h1>
+        <div id="id"></div>
+        <label><input id="thinking" type="checkbox">包含思考过程（如有）</label>
+        <button id="md" class="primary">
+          <svg viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg>
+          导出 Markdown (.md)
+        </button>
+        <button id="html">
+          <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18M7 6.5h1"/></svg>
+          导出离线网页 (.html)
+        </button>
+        <button id="copy">
+          <svg viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="13" rx="2"/><path d="M15 5V3H4v13h1"/></svg>
+          复制 Markdown
+        </button>
+      </section>
+      <section id="unsupported" hidden>
+        <h1>请打开 ChatGPT 或 Gemini 的具体会话页面</h1>
+        <nav>
+          <a href="https://chatgpt.com/" target="_blank" rel="noreferrer">ChatGPT ↗</a>
+          <a href="https://gemini.google.com/" target="_blank" rel="noreferrer">Gemini ↗</a>
+        </nav>
+      </section>
+      <div role="status">
+        <p id="status">正在识别会话…</p>
+        <p id="stats"></p>
+        <p id="warnings"></p>
+      </div>
+    </main>
+    <footer>
+      <button id="legacy" hidden>打开 ChatGPT 扫描面板 / 导入断点</button>
+      <a href="inspect.html" target="_blank" rel="noopener">高级工具（断点验收 / 官方备份恢复 / 会话接力）→</a>
+    </footer>
+  </body>
+</html>
