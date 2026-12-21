@@ -97,3 +97,5 @@ input {
 #branches label { margin: 12px 0; }
 #focus { border: 1px solid #bdcec7; border-radius: 6px; padding: 9px; }
 #branch-result { overflow-wrap: anywhere; max-height: 22rem; overflow-y: auto; }
+#trace-rounds { border: 1px solid #bdcec7; border-radius: 6px; padding: 9px; }
+#trace-result { overflow-wrap: anywhere; max-height: 22rem; overflow-y: auto; }

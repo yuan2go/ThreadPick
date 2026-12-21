@@ -26,6 +26,14 @@
         <h2>一键追溯上游</h2>
         <p>在 chatgpt.com 的当前会话按 <kbd>Alt + Shift + L</kbd>（Mac 使用 Option），首次使用按提示授权。扩展自动在前台逐层核对来源，下载单份离线 HTML，可另存 Markdown 和报告。无法确认分叉点会标记待核对。</p>
       </section>
+      <section>
+        <h2>复查追溯 HTML</h2>
+        <p>选择一键追溯下载的原文件。离线比对显示正文、复制文本、Markdown 和分层报告，不运行文件中的脚本。</p>
+        <label>重点轮次（可选） <input id="trace-rounds" placeholder="例如 8,9" /></label>
+        <label>追溯文件 <input id="trace-file" type="file" accept=".html,.htm" /></label>
+        <button id="trace-check" type="button">复查文件</button>
+        <output id="trace-result" aria-live="polite"></output>
+      </section>
       <section id="branches">
         <h2>多分支核对</h2>
         <p>在每个需要的会话按 Alt + Shift + U，再一次选入所有验收 ZIP 或带索引的 Markdown。原对话、各层分支和同级分支分别保留，不按标题合并。</p>

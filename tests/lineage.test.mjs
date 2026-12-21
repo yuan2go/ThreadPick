@@ -183,3 +183,114 @@ test('unplaced upstream variants never leak beyond the selected fork', async () 
   assert(!html.includes('unrelated variant'));
   assert(md.includes('leaf appendix'));
 });
+
+import { verifyTrace, describeTrace } from '../extension/verify-trace.js';
+
+test('matching words do not erase two distinct exchanges at a known fork', () => {
+  const parent = [row(1), row(2)],
+    child = [row(3), row(4, parent[1].text)];
+  const res = join({ rows: parent, anchored: true }, child);
+  assert.deepEqual(res.rows, [...parent, ...child]);
+  assert.equal(res.overlap, 0);
+  assert(res.reason);
+  assert(join({ rows: parent }, child).skipped);
+  const unidentified = child.map((r) => ({ ...r, mid: '' }));
+  assert.deepEqual(join({ rows: parent }, unidentified).rows, parent);
+});
+
+test('count repeated headings and equations without treating a cross-reference as a completion', () => {
+  const c = globalThis.threadPickAudit.coverage(
+    [
+      row(1, 'R7 完成'),
+      row(2, '第8轮研究已完成\n$$x=y$$\n\\[x=y\\]\n$$open\nR9 完成\nR9 完成'),
+      row(4, '**第8轮**已完成\n参考 R7 结果\n\\(a=b\\) 和 $a=b$，$z$ $z$\n~~~\nR7 完成\n~~~'),
+    ],
+    [7, 8, 9],
+  );
+  assert.deepEqual(c.duplicateRounds, [
+    { round: 8, rows: [2, 3], count: 2 },
+    { round: 9, rows: [2], count: 2 },
+  ]);
+  assert.deepEqual(c.repeatedFormulas, [
+    { rows: [2], count: 2 },
+    { rows: [3], count: 2 },
+  ]);
+  assert.deepEqual(c.formulas, { display: 2, inline: 4, degraded: [2], prompts: [] });
+  assert.deepEqual(c.mentionedOnly, [7]);
+  assert.deepEqual(c.missing, [7]);
+});
+
+test('only restore missing math from the same ID and unchanged prose', async () => {
+  const src = source('leaf', [row(1), row(2, '定义为：'), row(3), row(4, 'original')]);
+  src.dom.rows = [row(1), row(2, '定义为：\n$$x=y$$'), row(3), row(4, 'edited\n$$a=b$$')];
+  const res = await trace('leaf', async () => src);
+  assert.deepEqual(res.report.layers[0].recoveredMath, [2]);
+  assert.deepEqual(res.report.layers[0].mathConflicts, [4]);
+  assert.equal(res.rows[1].text, src.dom.rows[1].text);
+  assert.equal(res.rows[3].text, 'original');
+  assert.equal(res.report.state, 'review');
+});
+
+test('offline verification checks rendered content, copied text, digest and branch accounting independently', async () => {
+  const data = {
+    a: source('a', [row(1), row(2, 'R8 完成\n$$x=y$$')]),
+    b: source('b', [row(3), row(4, 'R9 完成\n\\[x=y\\]')], 'a', 'm2'),
+  };
+  const { html } = await exportTrace(await trace('b', async (id) => data[id]));
+  const result = await verifyTrace(html, [8, 9]);
+  assert.equal(result.merged, 2);
+  assert.equal(result.final, 4);
+  assert.match(describeTrace(result, [8, 9]), /第 9 轮 · 完成段标题在区块 4/);
+  assert.equal(result.coverage.repeatedFormulas.length, 1);
+  const marker = '<script id="payload" type="application/json">';
+  function change(edit) {
+    const start = html.indexOf(marker) + marker.length,
+      end = html.indexOf('</script>', start);
+    const data = JSON.parse(html.slice(start, end));
+    edit(data);
+    return html.slice(0, start) + JSON.stringify(data) + html.slice(end);
+  }
+  await assert.rejects(
+    verifyTrace(html.replace('<pre class="math">x=y', '<pre class="math">gone')),
+    /区块 2/,
+  );
+  await assert.rejects(verifyTrace(change((d) => (d.texts[1] = 'x'))), /区块 2/);
+  await assert.rejects(
+    verifyTrace(change((d) => (d.markdown = d.markdown.replace('x=y', 'y=x')))),
+    /校验值/,
+  );
+  await assert.rejects(verifyTrace(change((d) => d.report.joins[0].added++)), /补入/);
+  await assert.rejects(verifyTrace(change((d) => (d.report.layers[0].parentId = 'wrong'))), /上游 ID/);
+  await assert.rejects(verifyTrace(html.slice(0, -20)), /完整/);
+  const legacy = await verifyTrace(change((d) => d.report.layers.forEach((l) => delete l.parentId)));
+  assert(legacy.warnings.some((m) => m.includes('旧版')));
+});
+
+test('a failed join counts as read but never as merged', async () => {
+  const data = {
+    leaf: source('leaf', [row(1), row(2)], 'a'),
+    a: source('a', [row(1), row(2, 'other')]),
+  };
+  const { html, report } = await exportTrace(await trace('leaf', async (id) => data[id]));
+  assert.equal(report.layers.length, 2);
+  assert.equal(report.mergedLayers, 1);
+  const checked = await verifyTrace(html);
+  assert.equal(checked.merged, 1);
+  assert(checked.warnings.some((w) => w.includes('未合并')));
+});
+
+test('same-ID overlaps keep only additional math, never changed math or prose', () => {
+  const full = row(2, '已知 $x$，所以 \\[x=y\\]'),
+    partial = row(2, '已知 $x$，所以');
+  for (const [up, down] of [
+    [full, partial],
+    [partial, full],
+  ]) {
+    const j = join({ rows: [row(1), up], anchored: true }, [down, row(3)]);
+    assert.deepEqual(j.rows, [row(1), full, row(3)]);
+    assert.deepEqual(j.mathRestored, [2]);
+    assert(j.reason);
+  }
+  assert(join({ rows: [full] }, [row(2, '已知 $y$，所以')]).skipped);
+  assert(join({ rows: [full] }, [row(2, '未知 $x$，所以')]).skipped);
+});

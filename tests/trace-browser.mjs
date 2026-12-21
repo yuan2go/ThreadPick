@@ -142,6 +142,18 @@ export async function traceBrowser(source, launch) {
       result.rows.map((r) => r.mid),
       [1, 2, 3, 4, 5, 6, 7, 8].map((i) => 'm' + i),
     );
+    await controller.goto(origin + '/inspect.html');
+    await controller.fill('#trace-rounds', '8,9');
+    await controller.setInputFiles('#trace-file', {
+      name: 'trace.html',
+      mimeType: 'text/html',
+      buffer: Buffer.from(html),
+    });
+    await controller
+      .locator('#trace-result')
+      .filter({ hasText: '合并 3 层，共 8 个区块' })
+      .waitFor({ timeout: 15000 });
+    assert.match(await controller.locator('#trace-result').innerText(), /第 8 轮/);
     assert.equal(sourcePage.url(), site + '/c/leaf');
     assert(!ctx.pages().some((p) => [site + '/c/root', site + '/c/middle'].includes(p.url())));
     console.log(

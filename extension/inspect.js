@@ -289,3 +289,26 @@ function inspectBranches() {
   }, 350);
 }
 branchFiles.onchange = focusInput.oninput = inspectBranches;
+
+const traceFile = document.querySelector('#trace-file');
+const traceRounds = document.querySelector('#trace-rounds');
+const traceResult = document.querySelector('#trace-result');
+let verifier;
+function inspectTrace() {
+  verifier?.terminate();
+  const file = traceFile.files[0];
+  traceResult.textContent = '';
+  if (!file) return;
+  traceResult.textContent = '正在本机核对追溯文件…';
+  const job = new Worker(new URL('./verify-trace.js', import.meta.url), { type: 'module' });
+  verifier = job;
+  function finish(message) {
+    job.terminate();
+    if (job === verifier) traceResult.textContent = message;
+  }
+  job.onmessage = (event) => finish(event.data);
+  job.onerror = () => finish('核对过程意外中断。');
+  job.postMessage({file, value: traceRounds.value});
+}
+traceFile.onchange = traceRounds.onchange = inspectTrace;
+document.querySelector('#trace-check').onclick = inspectTrace;

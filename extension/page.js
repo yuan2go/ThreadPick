@@ -221,6 +221,11 @@ p,blockquote,ul,ol,.scroll,.code,pre{margin:0 0 17px}h2,h3,h4{line-height:1.45;m
       timer = setTimeout(() => (q('#toast').hidden = true), 1700);
     });
   }
+  function contentFor(r) {
+    return r.role === 'user'
+      ? '<div class="bubble">' + esc(r.text) + '</div>'
+      : '<div class="answer">' + body(r.text || '〔未读取到正文〕') + '</div>';
+  }
   function render({
     title,
     rows,
@@ -239,9 +244,7 @@ p,blockquote,ul,ol,.scroll,.code,pre{margin:0 0 17px}h2,h3,h4{line-height:1.45;m
       .map((r, i) => {
         const user = r.role === 'user';
         if (user || r.label || i === 0) starts.push(i);
-        const content = user
-          ? '<div class="bubble">' + esc(r.text) + '</div>'
-          : '<div class="answer">' + body(r.text || '〔未读取到正文〕') + '</div>';
+        const content = contentFor(r);
         const flags = [
           ...(r.flags || []),
           r.only ? '仅在' + r.only + '读取到' : '',
@@ -329,5 +332,5 @@ p,blockquote,ul,ol,.scroll,.code,pre{margin:0 0 17px}h2,h3,h4{line-height:1.45;m
       ')()</script></body></html>'
     );
   }
-  globalThis.threadPickPage = { render };
+  globalThis.threadPickPage = { render, contentFor };
 })();

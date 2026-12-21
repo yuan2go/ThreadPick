@@ -298,13 +298,22 @@
       prompts = [],
       degraded = [],
       warnings = [];
-    let inline = 0,
-      display = 0;
+    let inline = 0, display = 0;
+    const occurrences = new Map(), headings = new Map(), formulaPositions = [];
     const equation = /^(?:\${1,2}|\\[\[(]|\\(?:begin|frac|sum|sqrt)\b|.{1,90}[=≈≡≤≥∑])/;
+    const heading = /^(?:#{1,6}\s+)?(?:\*\*)?(?:第\s*(\d{1,5})\s*轮|R(\d{1,5})(?!\d))(?:\*\*)?\s*(?:研究|实验|验证)?\s*(?:已经|已)?完成(?=$|[，。！：:,.!\s*])/i;
     for (const [i, row] of rows.entries()) {
-      let fence = '',
-        math = '';
-      const lines = [];
+      let fence = '', math = '', broken = false, chunks = [];
+      const lines = [], counts = {row:i+1,inline:0,display:0};
+      function record(value, type) {
+        const key = value.trim();
+        if (!key) { broken = true; return; }
+        counts[type]++;
+        // A variable mentioned twice in prose is not a duplicated equation.
+        if (type === 'inline' && !/[=≈≡≤≥∑]|\\(?:frac|sum|int|sqrt)\b/.test(key)) return;
+        if (!occurrences.has(key)) occurrences.set(key, []);
+        occurrences.get(key).push(i+1);
+      }
       for (const raw of (row.text || '').split('\n')) {
         const line = raw.trim();
         if (!line) continue;
@@ -314,38 +323,59 @@
           continue;
         }
         const start = line.match(/^(\x60{3,}|~{3,})/);
+        if (math && (start || heading.test(line))) {
+          broken = true;
+          math = '';
+          chunks = [];
+        }
         if (start) {
           fence = start[1];
           lines.push('code');
           continue;
         }
-        if (math) {
-          if (line.endsWith(math)) math = '';
-          continue;
+        if (!math) lines.push(line);
+        const clean = line.replace(/\x60[^\x60]*\x60/g, '');
+        let offset = 0, readable = '';
+        // Tokenize one line at a time. A broken block must not swallow the next round.
+        for (const m of clean.matchAll(/(?<!\\)(\$\$|\\\[|\\\]|\\\(|\\\)|\$)/g)) {
+          const token = m[0], part = clean.slice(offset,m.index);
+          if (math) {
+            if (token !== math) continue;
+            chunks.push(part);
+            record(chunks.join(''), math === '$' || math === '\\)' ? 'inline' : 'display');
+            chunks = [];
+            math = '';
+          } else {
+            readable += part + ' ';
+            if (token === '\\]' || token === '\\)') broken = true;
+            else math = token === '\\[' ? '\\]' : token === '\\(' ? '\\)' : token;
+          }
+          offset = m.index + token.length;
         }
-        lines.push(line);
-        if (line.startsWith('$$') || line.startsWith('\\[')) {
-          const end = line.startsWith('$$') ? '$$' : '\\]';
-          if (line.length === 2 || !line.endsWith(end)) math = end;
-          display++;
-          continue;
-        }
-        const readable = line.replace(/\x60[^\x60]*\x60/g, '');
-        inline += (readable.match(/(?<![\\$])\$(?!\$)[^$\n]+\$(?!\$)|\\\(.+?\\\)/g) || []).length;
+        if (math === '$' || math === '\\)') {
+          const rest = clean.slice(offset);
+          // A bare currency amount does not imply a broken formula.
+          if (math === '\\)' || /[=^_]|\\[a-z]/i.test(rest)) broken = true;
+          readable += rest;
+          math = '';
+        } else if (math) chunks.push(clean.slice(offset), '\n');
+        else readable += clean.slice(offset);
         if (row.role === 'user') continue;
         for (const m of readable.matchAll(/第\s*(\d{1,5})\s*轮|\bR(\d{1,5})(?!\d)/gi))
           mentions.add(Number(m[1] || m[2]));
-        const m = readable.match(
-          /^(?:#{1,6}\s+)?(?:\*\*)?(?:第\s*(\d{1,5})\s*轮|R(\d{1,5})(?!\d))\s*(?:研究|实验|验证)?\s*(?:已经|已)?完成(?=$|[，。！：:,.!\s*])/i,
-        );
+        const m = readable.match(heading);
         if (m && row.role === 'assistant') {
           const n = Number(m[1] || m[2]);
           if (!hits.has(n)) hits.set(n, new Set());
           hits.get(n).add(i + 1);
+          headings.set(n, (headings.get(n) || 0) + 1);
         }
       }
+      inline += counts.inline;
+      display += counts.display;
+      if (counts.inline || counts.display) formulaPositions.push(counts);
       if (
-        math ||
+        broken || math ||
         row.flags?.some((f) => f.includes('公式')) ||
         row.text?.includes('〔公式缺少 TeX 原文〕')
       )
@@ -373,6 +403,13 @@
       else for (let n = a + 1; n < b; n++) gaps.push(n);
     }
     const brief = (xs) => xs.slice(0, 20).join('、') + (xs.length > 20 ? ' 等' : '');
+    const duplicateRounds = completed.filter(n=>headings.get(n)>1).map(round=>({
+      round, rows:[...hits.get(round)], count:headings.get(round)
+    }));
+    const repeatedFormulas = [...occurrences.values()].filter(group=>group.length>1)
+      .map(group=>({rows:[...new Set(group)],count:group.length}));
+    if (duplicateRounds.length) warnings.push('完成段标题重复，待核对轮次 ' + brief(duplicateRounds.map(r=>r.round)) + '。');
+    if (repeatedFormulas.length) warnings.push('相同算式多次出现，可能为正常引用，区块 ' + brief([...new Set(repeatedFormulas.flatMap(f=>f.rows))]) + '。');
     const missing = focus.filter((n) => !hits.has(n));
     if (gaps.length) warnings.push('未识别到连续的完成段，待核对轮次 ' + brief(gaps) + '。');
     if (wide.length) warnings.push('完成段编号跨度过大，请复核。');
@@ -386,6 +423,7 @@
       wide,
       missing,
       mentionedOnly: [...new Set([...gaps, ...focus])].filter((n) => !hits.has(n) && mentions.has(n)),
+      duplicateRounds, repeatedFormulas, formulaPositions,
       formulas: { inline, display, prompts, degraded },
       warnings,
     };

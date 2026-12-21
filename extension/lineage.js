@@ -66,6 +66,41 @@ function atFork(doc, point) {
   return { ...doc, current_node: keys[0] };
 }
 
+// Accept only additional complete equations on the same message. Keep every
+// existing equation and all prose, including their order. Reject ambiguous edits.
+function mathEvidence(row) {
+  const f = api.coverage([row]).formulas;
+  const matches = [...row.text.matchAll(/\$\$[\s\S]*?\$\$|\\\[[\s\S]*?\\\]|\\\(.+?\\\)|\$[^$\n]+\$/g)];
+  return { row, matches, count: f.inline + f.display, broken: f.degraded.length > 0 };
+}
+function insertsMath(from, to) {
+  if (
+    from.row.role !== to.row.role ||
+    !from.row.mid ||
+    from.row.mid !== to.row.mid ||
+    to.count <= from.count ||
+    to.broken ||
+    to.matches.length !== to.count ||
+    from.matches.length !== from.count
+  )
+    return false;
+  const normalize = (s) => s.replaceAll('〔公式缺少 TeX 原文〕', '').trim().replace(/\s+/g, ' ');
+  const original = normalize(from.row.text);
+  if (!original) return false;
+  let kept = 0,
+    offset = 0,
+    projected = '';
+  for (const m of to.matches) {
+    projected += to.row.text.slice(offset, m.index);
+    if (from.matches[kept]?.[0] === m[0]) {
+      projected += m[0];
+      kept++;
+    }
+    offset = m.index + m[0].length;
+  }
+  return kept === from.count && original === normalize(projected + to.row.text.slice(offset));
+}
+
 export function selectLayer(id, input, point) {
   const { dom, doc } = input;
   let page = (dom?.rows || []).filter((r) => !r.marker);
@@ -107,6 +142,9 @@ export function selectLayer(id, input, point) {
         const seen = new Set();
         metrics.pageOnly = [];
         metrics.changed = [];
+        metrics.recoveredMath = [];
+        metrics.mathConflicts = [];
+        const repairs = [];
         for (const item of observed) {
           const pos = byId.get(item.mid);
           if (pos === undefined) {
@@ -114,9 +152,29 @@ export function selectLayer(id, input, point) {
             continue;
           }
           if (pos <= last || rows[pos].role !== item.role) disagree = true;
-          if (!same(rows[pos], item)) metrics.changed.push(pos + 1);
+          if (!same(rows[pos], item)) {
+            metrics.changed.push(pos + 1);
+            const web = mathEvidence(item),
+              server = mathEvidence(rows[pos]);
+            if (insertsMath(server, web)) repairs.push({ pos, text: item.text });
+            else if (web.count > server.count) metrics.mathConflicts.push(pos + 1);
+          }
           last = pos;
           seen.add(item.mid);
+        }
+        if (!disagree && (point || !metrics.pageOnly.length)) {
+          for (const { pos, text } of repairs) {
+            rows[pos] = { ...rows[pos], text };
+            metrics.recoveredMath.push(pos + 1);
+          }
+          if (metrics.recoveredMath.length)
+            warnings.push('同 ID 网页补回算式，层内区块 ' + metrics.recoveredMath.join('、') + '。');
+          if (metrics.mathConflicts.length)
+            warnings.push(
+              '网页比结构化正文多出算式，无法安全自动补入，层内区块 ' +
+                metrics.mathConflicts.join('、') +
+                '。',
+            );
         }
         metrics.unseen = rows.flatMap((r, i) => (seen.has(r.mid) ? [] : [i + 1]));
         if (!point && (disagree || metrics.pageOnly.length)) {
@@ -165,6 +223,9 @@ export function selectLayer(id, input, point) {
   if (edge.error) warnings.push(edge.error);
   else if (!edge.id && branchTitle.test(title)) warnings.push('该分支没有可验证的上游标记。');
   metrics.selected = rows.length;
+  metrics.parentId = edge.id || null;
+  metrics.forkMessageId = edge.point || null;
+  metrics.appliedFork = anchored ? point : null;
   metrics.sourceHint = edge.id ? edge.kind : null;
   metrics.noId = rows.filter((r) => !r.mid).length;
   metrics.empty = rows.filter((r) => !r.text?.trim()).length;
@@ -179,7 +240,8 @@ export function join(parent, child) {
   const a = parent.rows,
     b = child;
   const reject = (reason) => ({ rows: b, reason, skipped: true });
-  const index = new Map();
+  const index = new Map(),
+    fixes = new Map();
   for (const [i, r] of a.entries())
     if (r.mid) {
       if (index.has(r.mid)) return reject('上游消息 ID 重复。');
@@ -190,14 +252,21 @@ export function join(parent, child) {
   for (const [i, r] of b.entries()) {
     if (!r.mid || !index.has(r.mid)) continue;
     const pos = index.get(r.mid);
-    if (i !== n || pos <= last || !same(a[pos], r)) return reject('共同消息有顺序、作者或正文冲突。');
+    if (i !== n || pos <= last) return reject('共同消息有顺序冲突。');
+    if (!same(a[pos], r)) {
+      const up = mathEvidence(a[pos]),
+        down = mathEvidence(r);
+      if (insertsMath(up, down)) fixes.set(pos, r);
+      else if (insertsMath(down, up)) fixes.set(pos, a[pos]);
+      else return reject('共同消息有作者或正文冲突。');
+    }
     last = pos;
     n++;
   }
   let weak = false;
   if (!n) {
-    // A copied prefix sometimes has regenerated IDs. Require a unique, exact,
-    // two-role run, never deduplicate a single "continue" by text.
+    // A matching question and answer can be a new exchange. Do not erase
+    // distinct identities just because two consecutive texts match.
     const starts = [];
     if (
       b.length >= 2 &&
@@ -213,6 +282,18 @@ export function join(parent, child) {
     if (starts.length === 1) {
       const start = starts[0];
       while (n < b.length && n + start < a.length && same(a[start + n], b[n])) n++;
+      const distinct = b.slice(0, n).some((r, i) => r.mid && a[start + i].mid);
+      if (distinct) {
+        if (!parent.anchored) return reject('文字相同但消息 ID 不同，缺少明确分叉点，停止合并。');
+        return {
+          rows: a.concat(b),
+          overlap: 0,
+          added: a.length,
+          excludedTail: 0,
+          evidence: 'branch_point',
+          reason: '分叉处存在文字相同但 ID 不同的问答，已分别保留，请核对。',
+        };
+      }
       last = start + n - 1;
       weak = true;
     } else if (!parent.anchored || starts.length) {
@@ -223,19 +304,26 @@ export function join(parent, child) {
   const end = parent.anchored ? a.length : last + 1;
   if (weak && end !== last + 1) return reject('文本重叠没有延伸到指定分叉点。');
   const prefix = a.slice(0, end);
+  for (const [pos, row] of fixes) prefix[pos] = row;
   // Preserve descendant identities on an exact copied run.
-  if (weak) prefix.splice(end - n, n, ...b.slice(0, n));
+  if (weak)
+    for (let i = 0; i < n; i++) {
+      if (b[i].mid) prefix[end - n + i] = b[i];
+    }
   return {
     rows: prefix.concat(b.slice(n)),
     overlap: n,
     added: end - n,
     excludedTail: a.length - end,
     evidence: weak ? 'text' : parent.anchored ? 'branch_point' : 'shared_ids',
-    reason: weak
-      ? '复制历史的 ID 不同，按唯一连续文本对齐，请复核。'
-      : !parent.anchored
-        ? '未提供明确分叉点，只保留至最后一条共同消息。'
-        : null,
+    mathRestored: [...fixes.keys()].map((i) => i + 1),
+    reason: fixes.size
+      ? '共同消息仅有算式缺失，保留算式较全版本，请复核。'
+      : weak
+        ? '复制历史的 ID 不全，按唯一连续文本对齐，请复核。'
+        : !parent.anchored
+          ? '未提供明确分叉点，只保留至最后一条共同消息。'
+          : null,
   };
 }
 
@@ -312,6 +400,7 @@ export async function trace(leaf, load, progress = () => {}) {
     state: warnings.length || stopped ? 'review' : 'aligned',
     scope,
     layers,
+    mergedLayers: 1 + joins.filter((j) => !j.skipped).length,
     joins,
     stopped,
     final: rows.length,
@@ -367,7 +456,9 @@ export async function exportTrace({ title, leaf, rows, report, extra }) {
     report,
     extra,
     scope:
-      '追溯 ' +
+      '合并 ' +
+      report.mergedLayers +
+      ' / 读取 ' +
       report.layers.length +
       ' 层 · ' +
       rows.length +

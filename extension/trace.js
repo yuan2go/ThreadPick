@@ -232,7 +232,7 @@ async function run() {
     q('info').textContent =
       '读取 ' +
       report.layers.length +
-      ' 层，合并后 ' +
+      ' 层，合并 ' + report.mergedLayers + ' 层，共 ' +
       report.final +
       ' 个区块。打开 HTML 阅读，可另存 Markdown 和核对报告。';
     q('result').textContent += report.warnings.join('\n');
