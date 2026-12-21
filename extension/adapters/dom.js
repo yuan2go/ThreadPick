@@ -174,5 +174,5 @@ globalThis.threadPickDOM = (() => {
   function readMessages(root, selector, warnings) {
     return assignIds(readNodes(messageNodes(root, selector), warnings));
   }
-  return { codeBlock, messageNodes, readNodes, assignIds, readMessages };
+  return { codeBlock, roleOf, messageNodes, readNodes, assignIds, readMessages };
 })();

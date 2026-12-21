@@ -47,10 +47,21 @@ article{padding:1rem 0;border-top:1px solid #8885}header{margin-bottom:2rem}smal
 .message,details{white-space:pre-wrap}details{margin-bottom:1rem}summary{cursor:pointer}
 pre,.table{overflow:auto}pre{padding:1rem;background:#8881;border-radius:.6rem}
 table{border-collapse:collapse}th,td{padding:.3rem .7rem;border:1px solid #8885}
+nav{max-height:14rem;overflow:auto}nav a{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+@media print{
+ @page{margin:18mm}
+ :root{color-scheme:light;font-size:11pt}body{padding:0;max-width:none}header{margin-bottom:1rem}
+ nav{display:none}pre,.table{overflow:visible}pre,code{white-space:pre-wrap;overflow-wrap:anywhere}
+ table{table-layout:fixed;width:100%}h1,h2,h3,summary{break-after:avoid}tr{break-inside:avoid}
+ article{padding:10pt 0}.message{orphans:3;widows:3}
+}
 </style></head><body><header><h1>${title}</h1>
 ${source ? '<a rel="noreferrer" href="' + escape(source) + '">原会话</a>' : ''} · ${conv.platform} · ${conv.source} · 共 ${conv.messages.length} 条<br>${escape(conv.exportedAt)}
 ${conv.warnings.map(s => '<p>' + escape(s) + '</p>').join('')}</header>
-${conv.messages.map((m, i) => `<article><h2>${i+1} · ${m.role === 'user' ? '用户' : '助手'}</h2>
+<nav><strong>会话目录 · 按 Ctrl / ⌘ + F 搜索全文</strong>
+${conv.messages.map((m, i) => `<a href="#m${i}">${i+1} · ${m.role === 'user' ? '用户' : '助手'} · ${escape(m.content.slice(0, 80))}</a>`).join('')}
+</nav>
+${conv.messages.map((m, i) => `<article id="m${i}"><h2>${i+1} · ${m.role === 'user' ? '用户' : '助手'}</h2>
 ${includeThinking && m.thinking ? '<details><summary>思考过程</summary>' + body(m.thinking) + '</details>' : ''}
 <div class="message">${body(m.content)}</div>
 ${(m.attachments || []).map(s => '<p>附件 · ' + escape(s) + '</p>').join('')}</article>`).join('\n')}

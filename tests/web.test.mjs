@@ -66,9 +66,9 @@ test('scanning and merging recover a missing turn without collapsing repeated pr
  assert.equal(report.rows.length,4);assert.equal(report.stat.second,1);
  assert.equal(report.rows.filter(r=>r.text==='repeat').length,2);
 });
-test('extension uses a temporary active tab only',()=>{
+test('scan uses a temporary active tab and no broad host permissions',()=>{
  const manifest=JSON.parse(readFileSync('extension/manifest.json','utf8'));
- assert.deepEqual(manifest.permissions,['activeTab','scripting']);assert(!manifest.host_permissions);
+ assert.deepEqual(manifest.permissions,['activeTab','scripting','storage']);assert(!manifest.host_permissions);
  let handler,command,executed=[];
  const chrome={commands:{onCommand:{addListener:f=>{command=f}}},action:{onClicked:{addListener:f=>{handler=f}},setBadgeText:async()=>{},setTitle:async()=>{}},
  scripting:{executeScript:async opt=>{executed.push(opt);return [{result:'https://chatgpt.com/c/demo',documentId:'test-document'}]}}};
