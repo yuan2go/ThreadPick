@@ -21,7 +21,7 @@ export async function auditBrowser(source, launch) {
     manifest.content_scripts = [
       {
         matches: ['http://127.0.0.1/c/*'],
-        js: ['audit.js', 'interrupt.js', 'start-audit.js', 'scan.js'],
+        js: ['page.js','audit.js', 'interrupt.js', 'start-audit.js', 'scan.js'],
       },
     ];
     write('manifest.json', JSON.stringify(manifest));

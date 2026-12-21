@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "ThreadPick · 拾谈",
-  "description": "导出当前 ChatGPT 会话，支持一键断点验收、差异补扫、离线检查和会话接力。",
-  "version": "0.5.0",
+  "description": "导出当前 ChatGPT 会话为离线网页和 Markdown，支持断点验收、差异补扫、备份恢复和会话接力。",
+  "version": "0.5.1",
   "permissions": [
     "activeTab",
     "scripting"

@@ -97,10 +97,22 @@ async function page({audit,direct=true,event,layout='typed',rows=make(22),omitte
       const body=document.createElement('div');
       body.className=row.role==='user'?'whitespace-pre-wrap':'markdown';
       body.textContent=row.text;
-      entry.append(body);
+      if(layout==='fragments'&&row.role==='assistant'){
+        const title=document.createElement('h3'),p=document.createElement('p'),math=document.createElement('div');
+        title.textContent='Section '+i;
+        p.textContent=row.text; math.dataset.math='x_'+i;
+        entry.append(title,p,math);
+        entry.insertAdjacentHTML('beforeend','<table><tr><th>Column</th></tr><tr><td>cell</td></tr></table>');
+      }else if(layout==='fragments'){
+        body.className='user-bubble';
+        body.setAttribute('role','button');
+        entry.append(body);
+        entry.insertAdjacentHTML('beforeend','<div class="justify-end"><button aria-label="Edit message"></button></div>');
+      }else entry.append(body);
       stage.append(entry);
     }
     const notice=document.createElement('div');
+    if(layout==='fragments')stage.insertAdjacentHTML('afterbegin','<div>昨天</div>');
     notice.textContent='你已达到此对话的长度上限，你可以开始新聊天以继续对话。';
     stage.append(notice);
   }
@@ -408,4 +420,64 @@ test('20,000-message acceptance roundtrips storage, aligns repeated prompts and 
   assert.throws(()=>api.checkOutput(md.replace('记录 1','记录 7'),id,rows),/回读/);
   assert.throws(()=>api.checkOutput(md.slice(0,-20),id,rows),/回读/);
   await api.request('remove',url,job);
+});
+
+test('markerless re-rendered prose keeps headings, tables and formulas with replies and excludes UI debris',async t=>{
+  const s=await page({layout:'fragments',rows:make(16)});
+  t.after(()=>s.window.close());
+  const md=await s.blobs[0].text();
+  const rows=readExport(md,id).rows;
+  assert.equal(rows.length,16,md.slice(0,1800));
+  for(const [i,item] of rows.entries()){
+    assert.equal(item.role,s.rows[i].role);
+    if(i%2){
+      assert(item.text.includes('### Section '+i),item.text);
+      assert(item.text.includes('cell')&&item.text.includes('x_'+i));
+    }else assert.equal(item.text,s.rows[i].text);
+  }
+  assert(!md.includes('昨天')&&!md.includes('〔未读取到该区块的正文〕'));
+});
+test('unanchored scans with different ordering stay separate even for repeated prompts',()=>{
+  const a=make(10).map(r=>({...r,uid:'',mid:'',num:null}));
+  const b=[a[0],{...a[1],text:'other version'},...a.slice(2)];
+  const r=algorithm.reconcile({rows:a,notes:['未确认页面底端']},log(b));
+  assert.deepEqual([...r.rows].map(v=>v.text),b.map(v=>v.text));
+  assert.equal(r.extra.length,1);
+  assert.equal(r.extra[0].text,a[1].text);
+  assert(r.findings.length);
+});
+
+test('extension quick export opens offline and roundtrips the exact Markdown without active input markup',async t=>{
+  const rows=make(12);
+  rows[0].text='</script><script>window.injection=1</script>';
+  const s=await page({audit:worker(),direct:false,rows});
+  t.after(()=>s.window.close());
+  assert.match(s.names[0],/\.html$/);
+  const html=await s.blobs[0].text();
+  const doc=new JSDOM(html,{runScripts:'dangerously'});
+  t.after(()=>doc.window.close());
+  const root=doc.window.document;
+  assert.equal(doc.window.injection,undefined);
+  assert.equal(root.querySelector('.bubble').textContent,rows[0].text);
+  assert.equal(root.querySelectorAll('article').length,rows.length);
+  s.button('保存 Markdown').click();
+  const md=await s.blobs[1].text();
+  assert.equal(JSON.parse(root.querySelector('#payload').textContent).markdown,md);
+  assert.equal(readExport(md,id).rows.length,rows.length);
+  root.querySelector('#theme').click();
+  assert(root.documentElement.classList.contains('dark'));
+});
+test('offline rendering keeps tables, escaped delimiters and inert code, refuses active Markdown targets',()=>{
+  const ctx={};
+  vm.runInNewContext(readFileSync('extension/page.js','utf8'),ctx);
+  const raw='## 标题\n\n| a | b |\n| --- | --- |\n| one\\|two | **值** |\n\n~~~js\n</script><img src=x onerror=alert(1)>\n~~~\n\n[blocked](javascript:alert) [ok](https://example.org/)';
+  const html=ctx.threadPickPage.render({title:'</title><img>',rows:[{role:'assistant',text:raw}],markdown:raw});
+  const d=new JSDOM(html);
+  const root=d.window.document;
+  assert.equal(root.querySelectorAll('img').length,0);
+  assert.equal(root.querySelectorAll('.answer a').length,1);
+  assert.equal(root.querySelector('td').textContent,'one|two');
+  assert.equal(root.querySelector('td strong').textContent,'值');
+  assert(root.querySelector('pre code').textContent.includes('<img'));
+  d.window.close();
 });

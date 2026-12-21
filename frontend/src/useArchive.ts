@@ -73,7 +73,7 @@ export function useArchive() {
     const rev = revision.current;
     setBusy('正在浏览器中读取备份…');
     setProgress(0);
-    const task = new Worker(new URL('../archive-worker.js', import.meta.url));
+    const task = new Worker(new URL('../archive-worker.js', import.meta.url), { type: 'module' });
     worker.current = task;
     const finish = () => {
       task.terminate();

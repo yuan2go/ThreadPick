@@ -72,6 +72,7 @@ export function worker({ onWrite, failWrite = false } = {}) {
   }
   function attach(ctx = {}, direct = false) {
     Object.assign(ctx, { chrome: { runtime: { id: runtime.id, connect } }, crypto, TextEncoder });
+    vm.runInNewContext(code('page'), ctx);
     vm.runInNewContext(code('audit'), ctx);
     if (direct) vm.runInNewContext(code('start-audit'), ctx);
     return ctx.threadPickAudit;
@@ -85,14 +86,14 @@ export function worker({ onWrite, failWrite = false } = {}) {
   };
 }
 
-// Check both ZIP directories and the two independently readable files, including their checksums.
+// Check both ZIP directories and the three independently readable files, including their checksums.
 export function unpack(bytes) {
   const end = bytes.length - 22;
   assert.equal(bytes.readUInt32LE(end), 0x06054b50);
-  assert.equal(bytes.readUInt16LE(end + 10), 2);
+  assert.equal(bytes.readUInt16LE(end + 10), 3);
   let pos = bytes.readUInt32LE(end + 16);
   const files = {};
-  for (let i = 0; i < 2; i++) {
+  for (let i = 0; i < 3; i++) {
     assert.equal(bytes.readUInt32LE(pos), 0x02014b50);
     const n = bytes.readUInt16LE(pos + 28);
     const name = bytes.toString('utf8', pos + 46, pos + 46 + n);
@@ -106,10 +107,13 @@ export function unpack(bytes) {
     pos += 46 + n;
   }
   assert.equal(pos, end);
-  assert.deepEqual(Object.keys(files), ['ThreadPick.md', 'ThreadPick-audit.json']);
+  assert.deepEqual(Object.keys(files), ['ThreadPick.html','ThreadPick.md', 'ThreadPick-audit.json']);
   const md = files['ThreadPick.md'],
     json = files['ThreadPick-audit.json'],
     report = JSON.parse(json);
   assert.equal(createHash('sha256').update(md).digest('hex'), report.markdownSha256);
-  return { md, json, report };
+  const html=files['ThreadPick.html'];
+  assert.equal(JSON.parse(html.split('id="payload" type="application/json">')[1].split('</script>')[0]).markdown,md);
+  assert(html.startsWith('<!doctype html>')&&html.includes('id="payload"'));
+  return { md, json, report,html };
 }

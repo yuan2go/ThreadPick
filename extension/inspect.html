@@ -5,6 +5,8 @@
     <meta name="viewport" content="width=device-width,initial-scale=1" />
     <title>ThreadPick · 会话接力与文件检查</title>
     <link rel="stylesheet" href="inspect.css" />
+    <script src="page.js"></script>
+    <script src="audit.js"></script>
     <script type="module" src="inspect.js"></script>
   </head>
   <body>
@@ -13,13 +15,22 @@
       <h1>导出当前会话</h1>
       <p>
         打开已登录的 ChatGPT 会话，点击工具栏中的拾谈图标，或使用 <kbd>Alt + Shift + Y</kbd>（Mac
-        使用 Option）。扫描期间可以暂停、保存或导入断点。
+        使用 Option）。扩展默认下载离线网页，打开后可另存 Markdown。扫描期间可以暂停、保存或导入断点。
       </p>
       <p>
-        验收长会话可按 <kbd>Alt + Shift + U</kbd> 或点面板中的「一键验收」。扩展自动完成两次扫描、断点写入与恢复、差异补扫，下载包含 Markdown 和 JSON 报告的 ZIP。
+        验收长会话可按 <kbd>Alt + Shift + U</kbd> 或点面板中的「一键验收」。扩展自动完成两次扫描、断点写入与恢复、差异补扫，下载包含离线网页、Markdown 和 JSON 报告的 ZIP。
         临时断点含明文。完成后自动删除，写入后中断可在原会话继续或清除。两次一致仍可能共同漏读。
       </p>
       <a href="https://chatgpt.com/" target="_blank" rel="noreferrer">打开 ChatGPT ↗</a>
+      <section id="recover">
+        <h2>从官方备份恢复</h2>
+        <p>网页缺少早期记录或出现重复段落时，选择自己的官方 ZIP 或同一批次的对话 JSON 分卷。仅在本机处理，按 ID 读取备份当时的当前分支。请核对首尾和备份日期。</p>
+        <label>会话链接或 ID <input id="target" autocomplete="off" /></label>
+        <label>选择备份<input type="file" id="archive" accept=".json,.jsonl,.zip" multiple /></label>
+        <output id="backup-status" aria-live="polite"></output>
+        <p id="preview"></p>
+        <button id="backup-save" hidden>下载离线网页、Markdown 和报告</button>
+      </section>
       <section>
         <h2>会话接力与文件检查</h2>
         <p>
@@ -27,6 +38,7 @@
           Web 应用。
         </p>
         <label>选择文件<input type="file" id="input" accept=".json,.md,.markdown" /></label>
+        <button id="view-page" hidden>另存为离线网页</button>
         <output id="result" aria-live="polite"></output>
         <a id="resume" target="_blank" rel="noreferrer" hidden>打开原会话 ↗</a>
       </section>

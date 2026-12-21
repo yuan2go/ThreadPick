@@ -91,3 +91,6 @@ button:disabled {
 input {
   max-width: 100%;
 }
+#target { flex: 1; min-width: 160px; border: 1px solid #bdcec7; border-radius: 6px; padding: 9px; }
+#recover label { margin: 12px 0; }
+#preview { white-space: pre-wrap; overflow-wrap: anywhere; }

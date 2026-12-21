@@ -291,18 +291,19 @@
     }
     return index.rows.length;
   }
-  // Write two UTF-8 entries as a single ZIP (stored). This avoids a second download prompt.
+  // Write UTF-8 entries as a single ZIP (stored). This avoids a second download prompt.
   const crcTable = Uint32Array.from({ length: 256 }, (_, i) => {
     for (let j = 0; j < 8; j++) i = (i >>> 1) ^ (i & 1 ? 0xedb88320 : 0);
     return i >>> 0;
   });
-  function archive(md, report) {
+  function archive(md, report, html) {
     const enc = new TextEncoder(),
       local = [],
       central = [];
     let offset = 0,
       dirSize = 0;
     for (const [file, text] of [
+      ['ThreadPick.html', html],
       ['ThreadPick.md', md],
       ['ThreadPick-audit.json', JSON.stringify(report, null, 2)],
     ]) {
@@ -331,8 +332,8 @@
     }
     const end = new DataView(new ArrayBuffer(22));
     end.setUint32(0, 0x06054b50, true);
-    end.setUint16(8, 2, true);
-    end.setUint16(10, 2, true);
+    end.setUint16(8, central.length/2, true);
+    end.setUint16(10, central.length/2, true);
     end.setUint32(12, dirSize, true);
     end.setUint32(16, offset, true);
     return new Blob([...local, ...central, end], { type: 'application/zip' });

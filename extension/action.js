@@ -31,7 +31,9 @@ async function launch(tab, audit) {
     if (!result?.documentId || result.result !== u.origin + u.pathname) {
       return badge(tab.id, '!', '页面发生变化，请重新点击');
     }
-    const files = audit ? ['audit.js', 'start-audit.js', 'scan.js'] : ['audit.js', 'scan.js'];
+    const files = audit
+      ? ['page.js', 'audit.js', 'start-audit.js', 'scan.js']
+      : ['page.js', 'audit.js', 'scan.js'];
     await chrome.scripting.executeScript({
       target: { tabId: tab.id, documentIds: [result.documentId] },
       files,
@@ -43,4 +45,18 @@ async function launch(tab, audit) {
 chrome.action.onClicked.addListener((tab) => launch(tab, false));
 chrome.commands?.onCommand.addListener((command, tab) => {
   if (command === 'audit') return launch(tab, true);
+});
+
+// A local extension page owns the file input. Never send backup data to a website.
+chrome.runtime?.onMessage?.addListener((message, sender) => {
+  if (
+    message?.type !== 'threadpick-recover' ||
+    sender.id !== chrome.runtime.id ||
+    sender.frameId !== 0 ||
+    !sender.tab ||
+    !allowed(sender.url)
+  )
+    return;
+  const id = new URL(sender.url).pathname.split('/').filter(Boolean).at(-1);
+  chrome.tabs.create({ url: chrome.runtime.getURL('inspect.html#recover=' + id) });
 });

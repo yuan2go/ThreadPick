@@ -31,7 +31,7 @@ export function Live() {
   const steps = [
     [Puzzle, '安装扩展', '在 Chrome 或 Edge 中加载解压后的扩展文件夹。'],
     [ScanLine, '启动双轮扫描', '在会话页点击拾谈图标普通导出，或按 Alt + Shift + U 一键验收。'],
-    [FileCheck2, '保存 Markdown', '验收 ZIP 内含 Markdown 和报告。若标有「待核对」，可用备份逐条检查。'],
+    [FileCheck2, '打开离线网页', '双击 HTML 阅读或另存 Markdown。验收 ZIP 另含核对报告。'],
   ] as const;
   return (
     <>
@@ -149,10 +149,10 @@ export function Extension() {
       <section className="card box">
         <h2>一键验收长会话</h2>
         <p>
-          按 <kbd>Alt + Shift + U</kbd> 或点击扩展面板里的「一键验收」。扩展先完整扫描，再在第二次扫描中途保存并读回断点，核对差异后补扫。解压 ZIP 可得到 Markdown 和 JSON 报告。
+          按 <kbd>Alt + Shift + U</kbd> 或点击扩展面板里的「一键验收」。扩展先完整扫描，再在第二次扫描中途保存并读回断点，核对差异后补扫。解压 ZIP 打开 HTML 阅读，另含 Markdown 和 JSON 报告。
         </p>
         <p>
-          临时断点含明文，完成后自动删除。写入后中断可在同一会话继续或清除。两遍都没加载的消息仍可能漏读。
+          临时断点含明文，完成后自动删除。写入后中断可在同一会话继续或清除。两遍都没加载的消息仍可能漏读。在扩展面板点击「从备份恢复」，可按会话 ID 从本机备份提取。
         </p>
         <h3>恢复普通扫描</h3>
         <p>
