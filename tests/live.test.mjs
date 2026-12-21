@@ -131,3 +131,37 @@ test('planned order tolerates inherited banners and changing page date labels', 
   assert(html.includes('昨天'));
   assert(!html.includes('wrong tail'));
 });
+
+test('offline links stay with their originating anonymous row and leave original text unchanged', async () => {
+  const body = [user('first'), reply('duplicate'), user('next'), reply('duplicate')];
+  const bytes = new Uint8Array([7, 8, 9]);
+  const input = fixture('leaf', body);
+  input.dom.assets = {
+    refs: [
+      { name: 'data #1.bin', rows: [4], state: 'saved', bytes, size: 3, sha256: await sha256(bytes) },
+    ],
+  };
+  const { blob, html } = await liveArchive({ leaf: 'leaf', load: async () => input });
+  assert(!html.includes('href="files/'));
+  const archive = Buffer.from(await blob.arrayBuffer());
+  let pos = 0;
+  const entries = new Map();
+  while (archive.readUInt32LE(pos) === 0x04034b50) {
+    const n = archive.readUInt16LE(pos + 26),
+      size = archive.readUInt32LE(pos + 18);
+    const start = pos + 30 + n;
+    entries.set(
+      archive.toString('utf8', pos + 30, start),
+      archive.toString('utf8', start, start + size),
+    );
+    pos = start + size;
+  }
+  const packed = entries.get('ThreadPick.html');
+  const page = new JSDOM(packed);
+  const links = page.window.document.querySelectorAll('article a[download]');
+  assert.equal(links.length, 1);
+  assert.equal(links[0].closest('article').id, 'm3');
+  assert.equal(links[0].getAttribute('href'), 'files/1/data%20%231.bin');
+  assert.equal((await verifyTrace(packed)).final, 4);
+  page.window.close();
+});

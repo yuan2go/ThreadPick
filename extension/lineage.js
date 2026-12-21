@@ -523,7 +523,7 @@ export async function trace(leaf, load, progress = () => {}, confirm) {
   return { title, leaf, rows, report, extra };
 }
 
-export async function exportTrace({ title, leaf, rows, report, extra, math, continuous }) {
+export async function exportTrace({ title, leaf, rows, report, extra, math, continuous, downloads }) {
   const source = 'https://chatgpt.com/c/' + leaf;
   let md = '# ' + title + '\n\n[原会话](' + source + ')\n\n> ' + report.scope + '\n';
   for (const w of report.warnings) md += '\n> ' + w + '\n';
@@ -566,6 +566,7 @@ export async function exportTrace({ title, leaf, rows, report, extra, math, cont
     markdown: md,
     report,
     math,
+    downloads,
     continuous,
     extra,
     scope:

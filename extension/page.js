@@ -265,6 +265,7 @@ p,blockquote,ul,ol,.scroll,.code,pre{margin:0 0 17px}h2,h3,h4{line-height:1.45;m
     report,
     math,
     continuous=false,
+    downloads,
   }) {
     const safeSource = /^https:\/\/(?:chatgpt\.com|chat\.openai\.com)\/[\w/-]+$/.test(source)
       ? source
@@ -275,6 +276,13 @@ p,blockquote,ul,ol,.scroll,.code,pre{margin:0 0 17px}h2,h3,h4{line-height:1.45;m
         const user = r.role === 'user';
         if (user || r.label || i === 0) starts.push(i);
         const content = contentFor(r);
+        const fileLinks = (downloads?.get(i) || []).map(({path, name, kind}) => {
+          // Only paths allocated by the live ZIP writer, never a link from message text.
+          if (!/^(?:\.\.\/\.\.\/)?files\/[1-9]\d*\/[^/\\]+$/.test(path)) return '';
+          const href = path.split('/').map(encodeURIComponent).join('/');
+          return '<div class="hint"><a download="' + esc(name) + '" href="' + esc(href) + '">' +
+            (kind === 'local_snapshot' ? '本地固定副本 · ' : '离线文件 · ') + esc(name) + '</a></div>';
+        }).join('');
         const flags = [
           ...(r.flags || []),
           r.only ? '仅在' + r.only + '读取到' : '',
@@ -292,6 +300,7 @@ p,blockquote,ul,ol,.scroll,.code,pre{margin:0 0 17px}h2,h3,h4{line-height:1.45;m
           (r.conflict
             ? '<details><summary>另一个版本</summary>' + body(r.conflict) + '</details>'
             : '') +
+          fileLinks +
           (flags.length ? '<div class="hint">' + esc(flags.join(' · ')) + '</div>' : '') +
           '<div class="tools"><button data-copy="' +
           i +

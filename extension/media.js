@@ -205,6 +205,7 @@
       if (!active()) break;
       const positions = [...new Set([...f.anchors].flatMap((t) => indices.get(t) || []))];
       const meta = { name: f.name, rows: positions, state: f.state };
+      if (positions.length > 1) meta.ambiguous = true;
       if (!positions.length) meta.state = 'unplaced';
       else if (f.url) {
         try {

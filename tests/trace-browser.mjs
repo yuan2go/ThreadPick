@@ -167,7 +167,9 @@ export async function traceBrowser(source, launch) {
     assert.deepEqual(files.get('files/1/plain.bin'), Buffer.alloc(210000, 241));
     assert(files.has('layers/03/ThreadPick.html'));
     const html = files.get('ThreadPick.html').toString();
+    assert(html.includes('href="files/1/plain.bin"'));
     const pageHtml = files.get('layers/01/page.html').toString();
+    assert(pageHtml.includes('href="../../files/1/plain.bin"'));
     const pageData = JSON.parse(
       pageHtml.split('id="payload" type="application/json">')[1].split('</script>')[0],
     );
@@ -211,6 +213,7 @@ export async function traceBrowser(source, launch) {
     assert.equal(fallbackReport.mergedLayers, 3);
     assert.equal(fallbackReport.final, 8);
     assert.equal(fallbackReport.live.mathML, 1);
+    assert(fallbackZip.get('ThreadPick.html').toString().includes('href="files/1/plain.bin"'));
     assert.deepEqual(JSON.parse(fallbackZip.get('files.json')).references[0].rows, [4]);
     assert.deepEqual(fallbackZip.get('files/1/plain.bin'), Buffer.alloc(210000, 241));
     assert(!ctx.pages().some((p) => [site + '/c/root', site + '/c/middle'].includes(p.url())));

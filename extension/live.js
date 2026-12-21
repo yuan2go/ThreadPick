@@ -203,6 +203,12 @@ export async function liveArchive({
       const input = applyPlan(await load(id), id, route);
       guard();
       if (!input.dom && !input.doc) throw Error('未能读取有效正文。');
+      // Keep provenance through a join, including anonymous rows with identical text.
+      if (input.dom)
+        input.dom = {
+          ...input.dom,
+          rows: input.dom.rows.map((r, i) => ({ ...r, originRow: id + '/' + i })),
+        };
       scans.set(id, input);
       return input;
     } catch (e) {
@@ -239,6 +245,7 @@ export async function liveArchive({
   }
   async function record(layer, ref, bytes, kind = 'live') {
     const item = { layer, name: cleanName(ref.name), rows: ref.rows, state: ref.state, kind };
+    if (ref.ambiguous) item.ambiguous = true;
     refs.push(item);
     if (!(bytes instanceof Uint8Array)) {
       if (ref.state === 'saved') item.state = 'transfer_error';
@@ -256,6 +263,21 @@ export async function liveArchive({
       add(path, bytes);
     }
     Object.assign(item, { path: byHash.get(hash), sha256: hash, size: bytes.length, state: 'saved' });
+  }
+  const merged = new Map(),
+    byOrigin = new Map(),
+    byId = new Map();
+  result.rows.forEach((row, i) => {
+    if (row.originRow) byOrigin.set(row.originRow, i);
+    if (row.mid) byId.set(row.mid, i);
+  });
+  function attach(map, i, ref, prefix = '') {
+    if (i === undefined || !ref.path) return;
+    const list = map.get(i) || [];
+    const path = prefix + ref.path;
+    if (!list.some((f) => f.path === path && f.name === ref.name))
+      list.push({ path, name: ref.name, kind: ref.kind });
+    map.set(i, list);
   }
   for (const [id, input] of scans) {
     guard();
@@ -283,44 +305,10 @@ export async function liveArchive({
       folder + '/messages.json',
       json(layer.rows.map(({ mid, role, text, flags }) => ({ mid, role, text, flags }))),
     );
-    add(
-      folder + '/ThreadPick.html',
-      globalThis.threadPickPage.render({
-        title: layer.title,
-        rows: layer.rows,
-        source: 'https://chatgpt.com/c/' + id,
-        markdown: md,
-        scope: '独立层 · ' + layer.rows.length + ' 个区块',
-        warnings: layer.warnings,
-        extra: layer.extra,
-        math,
-        continuous: true,
-      }),
-    );
     const coverage = api.coverage(layer.rows, route.focus);
     // A mapping can be authoritative for order yet miss visible material.
     const web = (input.dom?.rows || []).filter((r) => !r.marker || r.decoration);
     const page = web.length > 0 && (layer.metrics.mode === 'mapping' || web.some((r) => r.decoration));
-    if (page) {
-      const markdown = web
-        .map((r, i) => '## ' + (i + 1) + ' · ' + (r.role || '待核对') + '\n\n' + r.text)
-        .join('\n\n');
-      add(folder + '/page.md', markdown);
-      add(
-        folder + '/page.html',
-        globalThis.threadPickPage.render({
-          title: layer.title,
-          rows: web,
-          source: 'https://chatgpt.com/c/' + id,
-          markdown,
-          scope: '网页对照稿',
-          warnings: layer.warnings,
-          extra: input.dom.extra,
-          math,
-          continuous: true,
-        }),
-      );
-    }
     snapshots.push({
       id,
       layer: number,
@@ -375,6 +363,63 @@ export async function liveArchive({
       await record(number, { ...f, rows }, decode(f.base64), 'local_snapshot');
       Object.assign(refs.at(-1), { revision: f.revision, source });
     }
+    const selectedFiles = new Map(),
+      pageFiles = new Map();
+    const layerIndex = new Map(layer.rows.map((r, i) => [r, i]));
+    const layerIds = new Map(layer.rows.flatMap((r, i) => (r.mid ? [[r.mid, i]] : [])));
+    for (const ref of refs) {
+      if (ref.layer !== number || !ref.path || ref.ambiguous) continue;
+      const fromPage = ref.source === 'page.md';
+      for (const n of ref.rows) {
+        const row = (fromPage ? web : layer.rows)[n - 1];
+        if (!row) continue;
+        if (fromPage) attach(pageFiles, n - 1, ref, '../../');
+        else if (page && pageIndex.has(row)) attach(pageFiles, pageIndex.get(row) - 1, ref, '../../');
+        const local = layerIndex.get(row) ?? layerIds.get(row.mid);
+        attach(selectedFiles, local, ref, '../../');
+        // No fuzzy matching, and never link an excluded parent tail by text.
+        if (number <= result.report.mergedLayers) {
+          const dest = byOrigin.get(row.originRow) ?? byId.get(row.mid);
+          if (dest !== undefined && result.rows[dest].role === row.role) attach(merged, dest, ref);
+        }
+      }
+    }
+    add(
+      folder + '/ThreadPick.html',
+      globalThis.threadPickPage.render({
+        title: layer.title,
+        rows: layer.rows,
+        downloads: selectedFiles,
+        source: 'https://chatgpt.com/c/' + id,
+        markdown: md,
+        scope: '独立层 · ' + layer.rows.length + ' 个区块',
+        warnings: layer.warnings,
+        extra: layer.extra,
+        math,
+        continuous: true,
+      }),
+    );
+    if (page) {
+      const markdown = web
+        .map((r, i) => '## ' + (i + 1) + ' · ' + (r.role || '待核对') + '\n\n' + r.text)
+        .join('\n\n');
+      add(folder + '/page.md', markdown);
+      add(
+        folder + '/page.html',
+        globalThis.threadPickPage.render({
+          title: layer.title,
+          rows: web,
+          downloads: pageFiles,
+          source: 'https://chatgpt.com/c/' + id,
+          markdown,
+          scope: '网页对照稿',
+          warnings: layer.warnings,
+          extra: input.dom.extra,
+          math,
+          continuous: true,
+        }),
+      );
+    }
   }
   const { report } = result;
   result.continuous = true;
@@ -382,6 +427,7 @@ export async function liveArchive({
   result.math = [...trees].filter(([tex]) => mergedText.includes(tex));
   report.coverage = api.coverage(result.rows, route.focus);
   const unresolved = refs.filter((r) => r.state !== 'saved').length;
+  if (refs.some((r) => r.ambiguous)) extraWarnings.push('文件所在区块有重复文字，请从文件清单核对。');
   if (unresolved) extraWarnings.push('有 ' + unresolved + ' 条文件引用未能保存原件，详见 files.json。');
   if (refs.some((r) => r.kind === 'local_snapshot'))
     extraWarnings.push('部分引用使用本地固定版本，未核实外部链接现有版本。');
@@ -404,7 +450,9 @@ export async function liveArchive({
   report.warnings = [...new Set([...report.warnings, ...report.coverage.warnings, ...extraWarnings])];
   if (report.warnings.length) report.state = 'review';
   guard();
+  // The single-file download stays portable without broken local links.
   const { html, md } = await exportTrace(result);
+  const packedHtml = merged.size ? (await exportTrace({ ...result, downloads: merged })).html : html;
   const check = readExport(md, leaf);
   if (check.rows.length !== report.final) throw Error('合并后回读失败。');
   const status =
@@ -429,7 +477,7 @@ export async function liveArchive({
     files: stored,
     warnings: report.warnings,
   };
-  add('ThreadPick.html', html);
+  add('ThreadPick.html', packedHtml);
   add('ThreadPick.md', md);
   add('lineage.json', json(report));
   add('files.json', json(summary));
