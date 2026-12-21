@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
 import { JSDOM } from 'jsdom';
 import { identify, toMarkdown, filename, validate } from '../extension/adapters/schema.js';
-import { toHTML, safeSource } from '../extension/page.js';
+import { toHTML, safeSource } from '../extension/popup-html.js';
 import { readExport } from '../extension/reader.js';
 
 const source = name => readFileSync('extension/' + name, 'utf8');
@@ -19,7 +19,6 @@ function fixture(url, body = '') {
   window.AbortSignal = AbortSignal;
   const load = name => window.eval(source(name));
   load('adapters/dom.js');
-  load('recovery.js');
   load('adapters/' + target.platform + '.js');
   const progress = [];
   const adapter = target.platform === 'gemini' ? window.threadPickGemini : window.threadPickChatGPT;
@@ -423,7 +422,7 @@ test('MV3 references, PNG sizes, disk tree and Vite downloads list agree', () =>
     }
   }
   for (const name of [manifest.background.service_worker, 'adapters/schema.js', 'adapters/chatgpt.js',
-    'adapters/gemini.js', 'adapters/dom.js', 'page.js', 'recovery.js']) assert.ok(files.includes(name), name);
+    'adapters/gemini.js', 'adapters/dom.js', 'popup-html.js', 'page.js', 'recovery.js']) assert.ok(files.includes(name), name);
   const cfg = readFileSync('frontend/vite.config.ts', 'utf8');
   const list = cfg.match(/function downloads\(\)[\s\S]*?const names = \[([\s\S]*?)\]/)[1];
   assert.deepEqual([...list.matchAll(/'([^']+)'/g)].map(m => m[1]).sort(), files);

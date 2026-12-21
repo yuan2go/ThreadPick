@@ -19,6 +19,7 @@ const normalize=text=>text.replace(/\r\n?/g,'\n').trim();
 // All positions in the report are one-based. Never include IDs, filenames or message text.
 export function verifyExport(input,reference){
   const page=readExport(input,reference.id),expected=reference.rows;
+  if(page.source==='backup')throw Error('该文件来自备份恢复，请使用独立的网页导出做比对。');
   const ids=new Map(),anonymous=new Map();
   const key=r=>r.role+'\n'+normalize(r.text);
   const report={consistent:false,backup:expected.length,web:page.rows.length,partial:page.partial,

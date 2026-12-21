@@ -2,18 +2,13 @@
   "manifest_version": 3,
   "minimum_chrome_version": "106",
   "name": "ThreadPick · 拾谈",
-  "description": "将 ChatGPT 或 Gemini 会话保存为 Markdown、离线网页，支持 ChatGPT 断点验收和会话接力。",
-  "version": "0.6.0",
+  "description": "导出 ChatGPT 和 Gemini 会话为 Markdown 或离线网页，支持 ChatGPT 上游追溯、断点验收、附件归档和会话接力。",
+  "version": "0.7.0",
   "icons": {
     "16": "icons/16.png",
     "48": "icons/48.png",
     "128": "icons/128.png"
   },
-  "optional_host_permissions": [
-    "https://chatgpt.com/*",
-    "https://chat.openai.com/*",
-    "https://gemini.google.com/*"
-  ],
   "permissions": [
     "activeTab",
     "scripting"
@@ -39,6 +34,18 @@
         "mac": "Alt+Shift+U"
       },
       "description": "一键验收并导出 Markdown 和报告（使用扩展本地临时断点）"
+    },
+    "trace": {
+      "suggested_key": {
+        "default": "Alt+Shift+L",
+        "mac": "Alt+Shift+L"
+      },
+      "description": "追溯当前会话的上游分支，导出多层会话与文件 ZIP"
     }
-  }
+  },
+  "optional_host_permissions": [
+    "https://chatgpt.com/*",
+    "https://chat.openai.com/*",
+    "https://gemini.google.com/*"
+  ]
 }

@@ -69,7 +69,7 @@ test('reject foreign and malformed checkpoints',()=>{
 
 // Offline DOM with a small moving window. No real browser, credentials or service calls.
 const settle=()=>new Promise(resolve=>setImmediate(resolve));
-async function page({audit,direct=true,event,layout='typed',rows=make(22),omitted=[]}={}){
+async function page({audit,decorate,capture,direct=true,event,layout='typed',rows=make(22),omitted=[]}={}){
   const {window}=new JSDOM('<!doctype html><title>示例</title><body><aside>无关内容</aside><div id="stage"></div></body>',{pretendToBeVisual:true});
   const {document}=window,stage=document.getElementById('stage');
   stage.style.overflowY='auto';
@@ -97,10 +97,23 @@ async function page({audit,direct=true,event,layout='typed',rows=make(22),omitte
       const body=document.createElement('div');
       body.className=row.role==='user'?'whitespace-pre-wrap':'markdown';
       body.textContent=row.text;
-      entry.append(body);
+      if(layout==='fragments'&&row.role==='assistant'){
+        const title=document.createElement('h3'),p=document.createElement('p'),math=document.createElement('div');
+        title.textContent='Section '+i;
+        p.textContent=row.text; math.dataset.math='x_'+i;
+        entry.append(title,p,math);
+        entry.insertAdjacentHTML('beforeend','<table><tr><th>Column</th></tr><tr><td>cell</td></tr></table>');
+      }else if(layout==='fragments'){
+        body.className='user-bubble';
+        body.setAttribute('role','button');
+        entry.append(body);
+        entry.insertAdjacentHTML('beforeend','<div class="justify-end"><button aria-label="Edit message"></button></div>');
+      }else entry.append(body);
+      decorate?.(entry,body,i);
       stage.append(entry);
     }
     const notice=document.createElement('div');
+    if(layout==='fragments')stage.insertAdjacentHTML('afterbegin','<div>昨天</div>');
     notice.textContent='你已达到此对话的长度上限，你可以开始新聊天以继续对话。';
     stage.append(notice);
   }
@@ -129,9 +142,13 @@ async function page({audit,direct=true,event,layout='typed',rows=make(22),omitte
     },setInterval:()=>0,clearInterval:()=>{}};
   session.location=ctx.location;
   if(audit)audit.attach(ctx,direct);
+  if(capture){
+    ctx.location.href='https://chatgpt.com/c/'+id;
+    ctx.threadPickCapture={finish:data=>{if(!session.trace)session.trace=data}};
+  }
   vm.runInNewContext(source,ctx);
   await settle();
-  if(audit){
+  if(audit&&!capture){
     for(let i=0;i<150;i++){
       if(button('一键验收')||button('继续上次验收'))break;
       await new Promise(resolve=>setTimeout(resolve,2));
@@ -408,4 +425,168 @@ test('20,000-message acceptance roundtrips storage, aligns repeated prompts and 
   assert.throws(()=>api.checkOutput(md.replace('记录 1','记录 7'),id,rows),/回读/);
   assert.throws(()=>api.checkOutput(md.slice(0,-20),id,rows),/回读/);
   await api.request('remove',url,job);
+});
+
+test('markerless re-rendered prose keeps headings, tables and formulas with replies and excludes UI debris',async t=>{
+  const s=await page({layout:'fragments',rows:make(16)});
+  t.after(()=>s.window.close());
+  const md=await s.blobs[0].text();
+  const rows=readExport(md,id).rows;
+  assert.equal(rows.length,16,md.slice(0,1800));
+  for(const [i,item] of rows.entries()){
+    assert.equal(item.role,s.rows[i].role);
+    if(i%2){
+      assert(item.text.includes('### Section '+i),item.text);
+      assert(item.text.includes('cell')&&item.text.includes('x_'+i));
+    }else assert.equal(item.text,s.rows[i].text);
+  }
+  assert(!md.includes('昨天')&&!md.includes('〔未读取到该区块的正文〕'));
+});
+test('unanchored scans with different ordering stay separate even for repeated prompts',()=>{
+  const a=make(10).map(r=>({...r,uid:'',mid:'',num:null}));
+  const b=[a[0],{...a[1],text:'other version'},...a.slice(2)];
+  const r=algorithm.reconcile({rows:a,notes:['未确认页面底端']},log(b));
+  assert.deepEqual([...r.rows].map(v=>v.text),b.map(v=>v.text));
+  assert.equal(r.extra.length,1);
+  assert.equal(r.extra[0].text,a[1].text);
+  assert(r.findings.length);
+});
+
+test('extension quick export opens offline and roundtrips the exact Markdown without active input markup',async t=>{
+  const rows=make(12);
+  rows[0].text='</script><script>window.injection=1</script>';
+  const s=await page({audit:worker(),direct:false,rows});
+  t.after(()=>s.window.close());
+  assert.match(s.names[0],/\.html$/);
+  const html=await s.blobs[0].text();
+  const doc=new JSDOM(html,{runScripts:'dangerously'});
+  t.after(()=>doc.window.close());
+  const root=doc.window.document;
+  assert.equal(doc.window.injection,undefined);
+  assert.equal(root.querySelector('.bubble').textContent,rows[0].text);
+  assert.equal(root.querySelectorAll('article').length,rows.length);
+  s.button('保存 Markdown').click();
+  const md=await s.blobs[1].text();
+  assert.equal(JSON.parse(root.querySelector('#payload').textContent).markdown,md);
+  assert.equal(readExport(md,id).rows.length,rows.length);
+  root.querySelector('#theme').click();
+  assert(root.documentElement.classList.contains('dark'));
+});
+test('offline rendering keeps tables, escaped delimiters and inert code, refuses active Markdown targets',()=>{
+  const ctx={};
+  vm.runInNewContext(readFileSync('extension/page.js','utf8'),ctx);
+  const raw='## 标题\n\n| a | b |\n| --- | --- |\n| one\\|two | **值** |\n\n~~~js\n</script><img src=x onerror=alert(1)>\n~~~\n\n[blocked](javascript:alert) [ok](https://example.org/)';
+  const html=ctx.threadPickPage.render({title:'</title><img>',rows:[{role:'assistant',text:raw}],markdown:raw});
+  const d=new JSDOM(html);
+  const root=d.window.document;
+  assert.equal(root.querySelectorAll('img').length,0);
+  assert.equal(root.querySelectorAll('.answer a').length,1);
+  assert.equal(root.querySelector('td').textContent,'one|two');
+  assert.equal(root.querySelector('td strong').textContent,'值');
+  assert(root.querySelector('pre code').textContent.includes('<img'));
+  d.window.close();
+});
+
+test('math siblings stay in order across author boundaries, including user bubbles and MathJax',async t=>{
+  const s=await page({audit:worker(),decorate(entry,body,i){
+    if(i===0)body.insertAdjacentHTML('beforeend','<span data-latex="u_i"></span>');
+    if(i===1){
+      const author=entry.ownerDocument.createElement('div');
+      author.dataset.messageAuthorRole='assistant';
+      entry.append(author);author.append(body);
+      author.insertAdjacentHTML('beforeend','<div class="katex-display"><span class="katex" data-math="\\frac{x}{y}"><span aria-hidden="true">noise</span></span></div><div class="markdown">then <math alttext="z^2"></math></div>');
+      entry.insertAdjacentHTML('beforeend','<mjx-container display="true"><math><semantics><annotation encoding="application/x-tex">a+b</annotation></semantics></math></mjx-container><div hidden data-tex="hidden"></div><div data-message-author-role="tool"><span data-math="private"></span></div>');
+    }
+  }});
+  t.after(()=>s.window.close());
+  const {md,report,html}=await result(s);
+  const rows=readExport(md,id).rows;
+  assert.equal(rows[0].text,'下一步$u_i$');
+  assert.equal(rows[1].text,'记录 1 🌱\n\n$$\n\\frac{x}{y}\n$$\n\nthen $z^2$\n\n$$\na+b\n$$');
+  assert(!md.includes('private')&&!md.includes('noise')&&!md.includes('hidden'));
+  assert.deepEqual(report.coverage.formulas,{inline:2,display:2,prompts:[],degraded:[]});
+  assert(html.includes('\\frac{x}{y}'));
+  assert.equal(report.state,'matched');
+});
+
+test('identical scans still flag round jumps and missing or unreadable formulas',async t=>{
+  const rows=make(22);
+  rows[1].text='### 第8轮研究完成';
+  rows[2].text='第9轮研究完成';
+  rows[3].text='| R9 | R10 |\n第10轮研究建议\n定义为：';
+  rows[5].text='**第11轮研究已完成。**';
+  const s=await page({rows,audit:worker(),decorate(entry,body,i){
+    if(i===7)body.insertAdjacentHTML('afterend','<mjx-container aria-label="square"><svg></svg></mjx-container>');
+  }});
+  t.after(()=>s.window.close());
+  const {md,report}=await result(s);
+  assert(report.after.strong);
+  assert.equal(report.state,'review');
+  assert.deepEqual(report.coverage.gaps,[9,10]);
+  assert.deepEqual(report.coverage.mentionedOnly,[9,10]);
+  assert.deepEqual(report.coverage.formulas.prompts,[4]);
+  assert.deepEqual(report.coverage.formulas.degraded,[8]);
+  assert(md.includes('〔公式缺少 TeX 原文〕square'));
+  assert(md.includes('待核对轮次 9、10'));
+});
+
+test('coverage excludes fenced examples, recognizes bracket math, and bounds large jumps',()=>{
+ const api=worker().attach();
+ const c=api.coverage([{role:'assistant',text:'第1轮研究已完成\n~~~\n第2轮研究已完成\n~~~\n定义为：\n\\[\nx=2\n\\]\n以及 \\(y\\)\n第99999轮已完成'}],[2]);
+ assert.deepEqual([...c.completed],[1,99999]);
+ assert.equal(c.gaps.length,0);assert.equal(c.wide.length,1);
+ assert.equal(c.formulas.prompts.length,0);
+ assert.equal(c.formulas.display,1);assert.equal(c.formulas.inline,1);
+ assert.equal(c.missing[0],2);
+});
+
+test('unmarked action strips are not empty user bubbles and explicit placeholders stay visible',async t=>{
+  const s=await page({layout:'plain',rows:make(12),decorate(entry,body,i){
+    entry.insertAdjacentHTML('beforeend','<div class="justify-end"><button>编辑</button><button>分享</button></div>');
+    if(i===2)entry.insertAdjacentHTML('beforeend','<div data-message-author-role="user" data-message-id="pending"></div>');
+  }});
+  t.after(()=>s.window.close());
+  const rows=readExport(await s.blobs[0].text(),id).rows;
+  assert.equal(rows.filter(r=>r.text==='〔未读取到该区块的正文〕').length,1);
+  assert.equal(rows.filter(r=>r.mid==='pending').length,1);
+  assert(!rows.some(r=>/编辑|分享/.test(r.text)));
+});
+
+test('trace capture sees an isolated source banner, ignores messages, sidebar and cross-origin links',async t=>{
+ const s=await page({audit:worker(),capture:true,direct:false,decorate(entry,body,i){
+   if(i===1)body.innerHTML='<p>接续自 <a href="https://chatgpt.com/c/fake">Test</a></p>';
+   if(i===3)entry.ownerDocument.querySelector('#stage').insertAdjacentHTML('beforeend',
+    '<div>接续自 <a href="https://chatgpt.com/c/upstream">Here</a></div><div>接续自 <a href="https://example.org/c/bad">Other</a></div><nav>接续自 <a href="https://chatgpt.com/c/sidebar">Aside</a></nav>');
+ }});
+ t.after(()=>s.window.close());
+ assert.equal(s.blobs.length,0);
+ assert.equal(s.trace?.id,id);
+ assert(s.trace.rows.length>=22);
+ assert.deepEqual(Array.from(s.trace.markers,m=>m.id),['upstream']);
+ assert(s.trace.rows.some(r=>r.marker));
+});
+
+test('decorative banner text and standalone nested math do not hide the source or simulate a lost formula',async t=>{
+ const s=await page({audit:worker(),capture:true,direct:false,decorate(entry,body,i){
+   if(i===2)entry.ownerDocument.querySelector('#stage').insertAdjacentHTML('beforeend',
+    '<div>接续自<span aria-hidden="true">↪</span><a href="/c/up"><span>Earlier</span><svg><title>open</title></svg></a></div>'+
+    '<div class="katex-display"><span class="katex" data-tex="y=x"><math></math></span></div>');
+ }});
+ t.after(()=>s.window.close());
+ assert.deepEqual(Array.from(s.trace.markers,m=>m.id),['up']);
+ const math=s.trace.rows.find(r=>r.text.includes('y=x'));
+ assert(math);
+ assert(!math.flags.some(f=>f.includes('公式节点未能定位')));
+});
+test('anonymous gap repair needs unique flanks and two consistent witnesses',()=>{
+ const item=(role,text)=>({role,text,flags:[]});
+ const left=[item('assistant','left answer'),item('user','again')];
+ const right=[item('user','status'),item('assistant','current answer')];
+ const rows=[...left,...right],live=[...left,item('assistant','omitted'),...right];
+ const fill=windows=>algorithm.gapWitnesses(rows,windows);
+ assert.equal(fill([live]).length,0);
+ assert.equal(fill([live,live]).length,0);
+ assert.equal(fill([live,[...live]])[0].chunk[0].text,'omitted');
+ assert.equal(fill([live,[...live],[...left,item('assistant','changed'),...right]]).length,0);
+ assert.equal(algorithm.gapWitnesses([...rows,...rows],[live,[...live]]).length,0);
 });

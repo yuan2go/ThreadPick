@@ -5,6 +5,8 @@
     <meta name="viewport" content="width=device-width,initial-scale=1" />
     <title>ThreadPick · 会话接力与文件检查</title>
     <link rel="stylesheet" href="inspect.css" />
+    <script src="page.js"></script>
+    <script src="audit.js"></script>
     <script type="module" src="inspect.js"></script>
   </head>
   <body>
@@ -17,14 +19,54 @@
         在 ChatGPT 上选择「打开 ChatGPT 扫描面板」可暂停扫描、保存或导入断点。
       </p>
       <p>
-        验收长会话可按 <kbd>Alt + Shift + U</kbd> 或点面板中的「一键验收」。扩展自动完成两次扫描、断点写入与恢复、差异补扫，下载包含 Markdown 和 JSON 报告的 ZIP。
+        验收长会话可按 <kbd>Alt + Shift + U</kbd> 或点面板中的「一键验收」。扩展自动完成两次扫描、断点写入与恢复、差异补扫，下载包含离线网页、Markdown 和 JSON 报告的 ZIP。
         临时断点含明文。完成后自动删除，写入后中断可在原会话继续或清除。两次一致仍可能共同漏读。
       </p>
       <a href="https://chatgpt.com/" target="_blank" rel="noreferrer">打开 ChatGPT ↗</a>
       <a href="https://gemini.google.com/" target="_blank" rel="noreferrer">打开 Gemini ↗</a>
+      <section id="live">
+        <h2>一键追溯上游</h2>
+        <p>在 chatgpt.com 的当前会话按 <kbd>Alt + Shift + L</kbd>（Mac 使用 Option），首次使用按提示授权。扩展自动在前台逐层核对来源，下载含合并稿、分层网页、文件和清单的 ZIP。解压打开 index.html。无法确认分叉点会标记待核对。</p>
+        <p>可选。每行一个会话网址或 ID，从当前分支到原会话。保存后从首条会话启动会直接扫描这些页面，跳过结构化请求。留空保存可清除本机设置。</p>
+        <textarea id="live-plan" aria-label="指定追溯顺序" placeholder="当前分支&#10;父分支&#10;原会话"></textarea>
+        <button id="live-save">保存追溯顺序</button><output id="live-state"></output>
+      </section>
       <section>
-        <h2>官方备份恢复</h2>
-        <p>在拾谈 Web 应用的「备份导出」中选择 ChatGPT 官方 ZIP 或 JSON，按会话 ID 或标题查找并导出。所选会话会发送到该应用的 API，请使用可信部署。</p>
+        <h2>复查追溯 HTML</h2>
+        <p>选择一键追溯下载的原文件。离线比对显示正文、复制文本、Markdown 和分层报告，不运行文件中的脚本。</p>
+        <label>重点轮次（可选） <input id="trace-rounds" placeholder="例如 8,9" /></label>
+        <label>追溯文件 <input id="trace-file" type="file" accept=".html,.htm" /></label>
+        <button id="trace-check" type="button">复查文件</button>
+        <output id="trace-result" aria-live="polite"></output>
+      </section>
+      <section id="bundle">
+        <h2>从备份导出多层会话和原文件</h2>
+        <p>从当前分支往上，每行填写一个会话链接或 ID。按此顺序核对，分别保存每层的可见路径。只在本机读取所选备份。没有可靠重叠时保留分层文件和中断说明。</p>
+        <label>当前分支、父分支、原会话<textarea id="bundle-ids" rows="4" placeholder="每行一个会话链接或 ID"></textarea></label>
+        <label>同批备份 ZIP 或 conversations.json 分卷<input type="file" id="bundle-source" multiple accept=".zip,.json,.jsonl" /></label>
+        <label>可选 · 这些会话的原文件（按名称匹配）<input type="file" id="bundle-assets" multiple /></label>
+        <p>仅按文件 ID 或所属会话目录从备份匹配。单独选择的原文件按唯一同名匹配，无法证明版本。请只选择属于这些会话的文件。未取回的引用列入清单。</p>
+        <button id="bundle-start" type="button">生成本地 ZIP</button>
+        <button id="bundle-save" type="button" hidden>保存 ZIP</button>
+        <output id="bundle-result" aria-live="polite"></output>
+      </section>
+      <section id="branches">
+        <h2>多分支核对</h2>
+        <p>在每个需要的会话按 Alt + Shift + U，再一次选入所有验收 ZIP 或带索引的 Markdown。原对话、各层分支和同级分支分别保留，不按标题合并。</p>
+        <label>重点轮次（可选）<input id="focus" placeholder="用逗号分隔" maxlength="600" /></label>
+        <label>选择分支文件<input id="branch-files" type="file" accept=".md,.markdown,.zip" multiple /></label>
+        <p>仅在本机处理。按接续标记推断来源，轮次和公式仅供定位。下载后完整解压，打开 index.html。归档含会话 ID 和明文。</p>
+        <output id="branch-result" aria-live="polite"></output>
+        <button id="branch-save" hidden>下载多分支归档</button>
+      </section>
+      <section id="recover">
+        <h2>从官方备份恢复</h2>
+        <p>网页缺少早期记录或出现重复段落时，选择自己的官方 ZIP 或同一批次的对话 JSON 分卷。仅在本机处理，按 ID 读取备份当时的当前分支。请核对首尾和备份日期。</p>
+        <label>会话链接或 ID <input id="target" autocomplete="off" /></label>
+        <label>选择备份<input type="file" id="archive" accept=".json,.jsonl,.zip" multiple /></label>
+        <output id="backup-status" aria-live="polite"></output>
+        <p id="preview"></p>
+        <button id="backup-save" hidden>下载离线网页、Markdown 和报告</button>
       </section>
       <section>
         <h2>会话接力与文件检查</h2>
@@ -33,6 +75,7 @@
           Web 应用。
         </p>
         <label>选择文件<input type="file" id="input" accept=".json,.md,.markdown" /></label>
+        <button id="view-page" hidden>另存为离线网页</button>
         <output id="result" aria-live="polite"></output>
         <a id="resume" target="_blank" rel="noreferrer" hidden>打开原会话 ↗</a>
       </section>

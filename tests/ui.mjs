@@ -2,6 +2,7 @@
 import { chromium } from 'playwright-core';
 import { auditBrowser } from './audit-browser.mjs';
 import { checkPermissions, popupBrowser } from './popup-browser.mjs';
+import { traceBrowser } from './trace-browser.mjs';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { EOL } from 'node:os';
@@ -176,11 +177,22 @@ if (!executablePath || process.env.TEST_MV3) {
     await page.setInputFiles('#input', 'tests/fixtures/checkpoint-v02.json');
     await page.locator('#resume').waitFor();
     assert(!(await editor.isVisible()));
-    console.log('PASS MV3: offline inspection, handoff, download, stale data and checkpoint');
+    await page.fill('#target',doc.id);
+    await page.setInputFiles('#archive','frontend/sample.json');
+    await page.locator('#backup-save').waitFor();
+    const [saved]=await Promise.all([page.waitForEvent('download'),page.click('#backup-save')]);
+    const {unpack}=await import('./audit-helpers.mjs');
+    const backup=unpack(readFileSync(await saved.path()));
+    assert.equal(backup.report.total,2);
+    assert(!backup.md.includes('拍一张照片'));
+    await page.fill('#target','another');
+    assert(!(await page.locator('#backup-save').isVisible()));
+    console.log('PASS MV3: offline inspection, handoff, download, stale data, checkpoint and backup HTML/Markdown recovery');
     await checkPermissions(worker, page);
   } finally {
     await ctx.close();
   }
   await popupBrowser(path, launch);
   await auditBrowser(path,launch);
+  await traceBrowser(path,launch);
 }

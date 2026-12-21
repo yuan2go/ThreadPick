@@ -1,5 +1,5 @@
 import { identify, validate, toMarkdown, filename } from './adapters/schema.js';
-import { toHTML } from './page.js';
+import { toHTML } from './popup-html.js';
 
 const el = id => document.getElementById(id);
 const status = text => { el('status').textContent = text; };
@@ -44,7 +44,6 @@ async function assertActive(tab) {
 async function readTab(tab, target, includeThinking) {
   const tabId = tab.id;
   const files = ['adapters/dom.js'];
-  if (target.platform === 'chatgpt') files.push('recovery.js');
   files.push('adapters/' + target.platform + '.js');
   const [frame] = await chrome.scripting.executeScript({ target: { tabId }, world: 'ISOLATED', files })
     .catch(() => { throw Error('无法访问此标签页，请刷新会话并检查扩展权限。'); });

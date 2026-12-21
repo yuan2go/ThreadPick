@@ -7,7 +7,7 @@ import {targetOf,basename} from '../frontend/logic.js';
 
 const fixture=readFileSync('frontend/sample.json','utf8');
 const sample=JSON.parse(fixture), id=sample.id;
-const worker=readFileSync('frontend/archive-worker.js','utf8');
+const worker=readFileSync('extension/archive-worker.js','utf8');
 const sandbox={self:{},TextDecoder,DecompressionStream,Uint8Array,DataView};
 vm.runInNewContext(worker,sandbox);
 const scan=(files,id='')=>sandbox.load(files,id,()=>{});
@@ -77,9 +77,37 @@ test('extension uses a temporary active tab only',()=>{
   await handler({id:1,url:'https://example.com/c/demo'});assert.equal(executed.length,0);
   await handler({id:1,url:'https://chatgpt.com/c/demo'});assert.equal(executed.length,2);
   assert.equal(executed.at(-1).target.documentIds[0],'test-document');
-  assert.deepEqual(Array.from(executed.at(-1).files),['audit.js','scan.js']);
+  assert.deepEqual(Array.from(executed.at(-1).files),['page.js','audit.js','scan.js']);
   await command('audit',{id:1,url:'https://chatgpt.com/c/demo'});
-  assert.deepEqual(Array.from(executed.at(-1).files),['audit.js','start-audit.js','scan.js']);
+  assert.deepEqual(Array.from(executed.at(-1).files),['page.js','audit.js','start-audit.js','scan.js']);
   assert.equal(executed.at(-1).target.documentIds[0],'test-document');
  })();
+});
+
+import {recover} from '../extension/recovery.js';
+import {readExport,verifyExport} from '../frontend/logic.js';
+test('offline recovery selects exact current branch, excludes hidden messages and rejects self-comparison',()=>{
+ const {md,report,rows}=recover(sample,id);
+ assert.equal(report.total,2);
+ assert.equal(readExport(md,id).rows.length,2);
+ assert.equal(rows[1].text,sample.mapping.answer.message.content.parts[0]);
+ assert(!md.includes('拍一张照片'));
+ assert.throws(()=>verifyExport(md,{rows,id}),/独立/);
+ assert.throws(()=>recover(sample,'different'),/不同/);
+ const changed=structuredClone(sample);
+ changed.mapping.question.message.metadata={is_visually_hidden_from_conversation:true};
+ assert.equal(recover(changed,id).rows.length,1);
+ changed.mapping.root.parent='answer';
+ assert.throws(()=>recover(changed,id),/循环/);
+ changed.mapping.root.parent='absent';
+ assert.throws(()=>recover(changed,id),/缺失/);
+});
+test('missing volumes, unfinished answers and non-text parts are reported',()=>{
+ const changed=structuredClone(sample);
+ changed.mapping.answer.message.status='in_progress';
+ changed.mapping.answer.message.content.parts.push({content_type:'image_asset_pointer'});
+ const {report}=recover(changed,id,true);
+ assert.equal(report.state,'review');
+ assert.equal(report.warnings.length,3);
+ assert(!JSON.stringify(report).includes('薄荷'));
 });

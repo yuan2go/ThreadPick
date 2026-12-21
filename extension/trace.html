@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>一键追溯 · ThreadPick</title>
+    <link rel="stylesheet" href="inspect.css" />
+    <script type="module" src="trace.js"></script>
+  </head>
+  <body>
+    <main>
+      <header><b>ThreadPick</b>　多层会话导出</header>
+      <h1>一键追溯</h1>
+      <p id="target-id"></p>
+      <section>
+        <h2 id="stage" role="status">正在准备</h2>
+        <p id="info">
+          只追溯本次会话的来源。扩展会打开上游临时标签页，读取各层可见消息和可下载文件，保存到本机 ZIP。独立副本含各层分叉后的回复。页面需要保持前台。正文只在本机整理。
+        </p>
+        <button id="grant" hidden>允许访问 chatgpt.com 并开始</button>
+        <button id="cancel" hidden>停止追溯</button>
+        <button id="again" hidden>重新追溯</button>
+        <button id="save" hidden>再次保存 ZIP</button>
+        <button id="html" hidden>单独保存合并网页</button>
+        <button id="report" hidden>保存核对报告</button>
+        <a href="inspect.html#live" target="_blank" rel="noreferrer">设置指定分支顺序</a>
+        <output id="result"></output>
+      </section>
+      <p>
+        可在扩展管理页撤回网站权限。导出文件含明文和会话标识，请妥善保管。普通导出及单会话验收不需要追溯权限。
+      </p>
+    </main>
+  </body>
+</html>
