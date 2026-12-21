@@ -28,14 +28,14 @@ const validMessages = rows => Array.isArray(rows) && rows.every(m =>
   (m.thinking === undefined || string(m.thinking)) &&
   (m.attachments === undefined || strings(m.attachments)));
 
-function validBranches(branches) {
+function validBranches(branches, filtered) {
   const ids = new Set();
   return Array.isArray(branches) && branches.length > 0 && branches.every((b,i) => {
     if (!nonempty(b?.leafId) || ids.has(b.leafId)) return false;
     ids.add(b.leafId);
     return b.index === i+1 && b.isCurrent === (i === 0) && Number.isSafeInteger(b.forkIndex) &&
       (i === 0 ? b.forkIndex === 0 : b.forkIndex > 0) && nonempty(b.label) &&
-      validMessages(b.messages) && b.messages.length > 0 && b.forkIndex <= b.messages.length &&
+      validMessages(b.messages) && b.messages.length > 0 && (filtered || b.forkIndex <= b.messages.length) &&
       (b.messageCount === undefined || b.messageCount === b.messages.length);
   });
 }
@@ -62,7 +62,7 @@ export function validate(conv) {
       !strings(conv.warnings) || !validMessages(conv.messages) ||
       (conv.source !== 'api' && [conv.branchLabel, conv.branches, conv.lineage].some(v => v !== undefined)) ||
       (conv.branchLabel !== undefined && !nonempty(conv.branchLabel)) ||
-      (conv.branches !== undefined && !validBranches(conv.branches)) ||
+      (conv.branches !== undefined && !validBranches(conv.branches, conv.filtered)) ||
       (conv.lineage !== undefined && !validLineage(conv))) {
     throw Error('会话数据格式异常，已停止导出。');
   }
@@ -73,7 +73,7 @@ export function validate(conv) {
 export function filename(conv, format) {
   const title = Array.from(conv.title.replace(/[<>:"/\\|?*\x00-\x1f]/g, ' ').replace(/\s+/g, ' ').trim())
     .slice(0, 48).join('').replace(/[. ]+$/, '');
-  return [conv.platform, title, conv.id.slice(0, 24), conv.partial && '待核对',
+  return [conv.platform, title, conv.id.slice(0, 24), conv.filtered && '已筛选', conv.partial && '待核对',
     conv.branches && '全分支', conv.lineage?.length > 1 && '含上游' + (conv.lineage.length-1) + '层'].filter(Boolean).join('-') + '.' + format;
 }
 
@@ -124,7 +124,7 @@ export function toMarkdown(conv, { includeThinking = false, indexed = false } = 
     }
   } else append(conv.messages, true);
   if (indexed) {
-    const index = { v: 2, id: conv.id, size: md.length, partial: !!conv.partial, issues: conv.warnings.length, rows };
+    const index = { v: 2, id: conv.id, size: md.length, partial: !!conv.partial || !!conv.filtered, issues: conv.warnings.length, rows };
     if (conv.lineage?.length > 1) index.source = 'trace';
     md += '<!-- ThreadPick ' + JSON.stringify(index) + ' -->\n';
   }

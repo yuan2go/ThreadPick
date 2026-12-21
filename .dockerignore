@@ -30,5 +30,7 @@
 !extension/route.json
 !extension/adapters/
 !extension/adapters/*.js
+!extension/content/
+!extension/content/*.js
 !extension/icons/
 !extension/icons/*.png

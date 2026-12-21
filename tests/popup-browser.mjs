@@ -17,10 +17,13 @@ export async function checkPermissions(worker, page) {
     const injected = await chrome.scripting.executeScript({
       target: { tabId: tab.id }, func: () => true,
     }).then(() => true, () => false);
-    return { origins, permissions: permissions.sort(), injected, canSeeUrl: !!tab.url };
+    return { origins: origins.sort(), permissions: permissions.sort(), injected, canSeeUrl: !!tab.url };
   });
-  assert.deepEqual(access, { origins: [], permissions: ['activeTab', 'scripting'], injected: false, canSeeUrl: false });
-  console.log('PASS MV3 permissions: no persistent host grant, no URL or injection before user action');
+  assert.deepEqual(access, {
+    origins: ['https://chat.openai.com/*', 'https://chatgpt.com/*', 'https://gemini.google.com/*'],
+    permissions: ['activeTab', 'scripting', 'storage'], injected: false, canSeeUrl: false,
+  });
+  console.log('PASS MV3 permissions: only three dock origins, no URL or injection on unrelated sites');
 }
 
 export async function popupBrowser(source, launch) {
@@ -44,7 +47,12 @@ export async function popupBrowser(source, launch) {
       const file = join(path, name);
       writeFileSync(file, fn(readFileSync(file, 'utf8')));
     };
-    edit('manifest.json', s => JSON.stringify({ ...JSON.parse(s), host_permissions: ['http://127.0.0.1/*'] }));
+    edit('manifest.json', s => {
+      const manifest = JSON.parse(s);
+      const local = ['http://127.0.0.1/*'];
+      manifest.content_scripts[0].matches = manifest.web_accessible_resources[0].matches = local;
+      return JSON.stringify({ ...manifest, host_permissions: local });
+    });
     edit('adapters/schema.js', s => s.replace('https://chatgpt.com', origin).replace('https://gemini.google.com', origin));
     // Open popup.html as a separate extension tab, pointing at the synthetic tab.
     edit('popup.js', s => s.replaceAll('active: true, currentWindow: true', "url: 'http://127.0.0.1/*'"));
@@ -58,6 +66,8 @@ export async function popupBrowser(source, launch) {
     const tab = ctx.pages()[0] || await ctx.newPage();
     const page = await ctx.newPage();
     const requests = [];
+    await page.setViewportSize({ width: 380, height: 600 });
+    await ctx.addInitScript(() => { window.print = () => { document.title = 'Print called'; }; });
     await ctx.addCookies([{ name: 'fixture', value: 'session', url: origin, httpOnly: true }]);
     await ctx.route(/^https?:/, async route => {
       const req = route.request(), url = new URL(req.url());
@@ -79,12 +89,26 @@ export async function popupBrowser(source, launch) {
       await page.goto(popup);
     };
     const download = async id => {
-      const [file] = await Promise.all([page.waitForEvent('download'), page.click('#' + id)]);
+      await page.click('#' + id);
+      const [file] = await Promise.all([page.waitForEvent('download'), page.click('#export')]);
       return readFileSync(await file.path(), 'utf8');
     };
     await open('/');
     await page.locator('#unsupported').waitFor();
     await open('/c/' + demo.id + '?private=omit');
+    const dock = tab.locator('html > div');
+    await dock.waitFor();
+    assert.equal(await dock.evaluate(n => n.shadowRoot), null);
+    await page.locator('#conversation').waitFor();
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 380);
+    if (process.env.POPUP_PREVIEW) {
+      await page.screenshot({ path: 'target/light.png' });
+      await page.click('#theme');
+      await page.screenshot({ path: 'target/dark.png', animations: 'disabled' });
+      await page.click('#pdf');
+      await page.screenshot({ path: 'target/sheet.png', animations: 'disabled' });
+      await page.click('#close');
+    }
     const md = await download('md');
     assert.equal(readExport(md, demo.id).rows.length, 2);
     assert.match(md, /来源 api/);
@@ -119,6 +143,59 @@ export async function popupBrowser(source, launch) {
     assert.deepEqual(requests, [...pair, ...pair, ...pair, ...pair,
       ['/backend-api/conversation/original', 'fixture=session', 'Bearer fixture-only', undefined]]);
     console.log('PASS MV3 popup: isolated fetch, scoped Bearer, branch selection, upstream HTML, Gemini and share controls');
+    // Click by viewport position because page scripts cannot query a closed shadow tree.
+    await dock.click();
+    const { width, height } = tab.viewportSize();
+    const [fromDock] = await Promise.all([
+      tab.waitForEvent('download'),
+      tab.mouse.click(width - 110, height / 2 - 54),
+    ]);
+    assert.match(readFileSync(await fromDock.path(), 'utf8'), /回答/);
+    await worker.evaluate(() => chrome.storage.local.set({ licenseTestMode: true }));
+    await page.click('#pdf');
+    await page.click('#enterKey');
+    await page.fill('#key', 'TPRO-TEST-2026-DEMO');
+    await page.click('#activate');
+    await page.getByText('Pro 已激活', { exact: false }).waitFor();
+    await page.click('#back');
+    await page.click('#batch');
+    await page.check('#tabs input');
+    const [batch] = await Promise.all([page.waitForEvent('download'), page.click('#confirm')]);
+    assert.match(readFileSync(await batch.path(), 'utf8'), /回答/);
+    await page.click('#cancel');
+    await page.click('#notes');
+    const [vault] = await Promise.all([ctx.waitForEvent('page'), page.click('#export')]);
+    await vault.waitForSelector('button');
+    await vault.evaluate(() => {
+      window.showSaveFilePicker = async () => ({
+        name: 'fixture.md', createWritable: async () => ({
+          write: async text => { window.saved = text; }, close: async () => {},
+        }),
+      });
+    });
+    await vault.click('button');
+    await vault.getByText('已保存 fixture.md').waitFor();
+    assert.match(await vault.evaluate(() => window.saved), /回答/);
+    await page.selectOption('#destination', 'notion');
+    await page.evaluate(() => {
+      Object.defineProperty(navigator, 'clipboard', { value: {
+        async write([item]) {
+          window.blocks = await (await item.getType('text/html')).text();
+        },
+      } });
+    });
+    await page.click('#export');
+    await page.waitForFunction(() => window.blocks?.includes('回答'));
+    assert.match(await page.evaluate(() => window.blocks), /<article/);
+    await page.click('#pdf');
+    const [print] = await Promise.all([ctx.waitForEvent('page'), page.click('#export')]);
+    await print.waitForSelector('article');
+    await print.waitForFunction(() => document.title === 'Print called');
+    assert.equal(await print.locator('article').count(), 2);
+    await tab.evaluate(() => history.pushState(null, '', '/'));
+    await dock.waitFor({ state: 'detached' });
+    console.log('PASS MV3 dock download, SPA change, Pro activation, batch, Vault and offline printing');
+    console.log('PASS MV3 popup: isolated fetch, same-origin cookies, scoped Bearer header, Markdown and offline HTML');
   } finally {
     await ctx?.close();
     rmSync(temp, { recursive: true, force: true });
