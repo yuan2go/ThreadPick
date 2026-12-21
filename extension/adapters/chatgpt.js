@@ -1,28 +1,8 @@
 globalThis.threadPickChatGPT = (() => {
   const { codeBlock, readMessages } = globalThis.threadPickDOM;
-  const thoughts = new Set(['thoughts', 'reasoning_recap', 'reasoning']);
-
-  // Runs only in the extension's isolated world. Never infer the active branch from timestamps.
-  function mainline(doc, expectedId) {
-    const ids = [doc.id, doc.conversation_id].filter(id => id != null);
-    if (!ids.length || ids.some(id => id !== expectedId)) {
-      throw Error('接口返回的会话 ID 不匹配。');
-    }
-    const path = [], visited = new Set();
-    let key = doc.current_node;
-    if (!key || !doc.mapping || Array.isArray(doc.mapping)) throw Error('无法确认会话当前分支。');
-    while (key !== null) {
-      const node = Object.hasOwn(doc.mapping, key) && doc.mapping[key];
-      if (typeof key !== 'string' || !key || !node || !Object.hasOwn(node, 'parent') ||
-          visited.has(key) || (node.id && node.id !== key)) {
-        throw Error('会话主线缺少节点或存在循环，已停止导出。');
-      }
-      visited.add(key);
-      if (node.message) path.push({ key, message: node.message });
-      key = node.parent;
-    }
-    return path.reverse();
-  }
+  const { visible, thoughts } = globalThis.threadPickTurns;
+  const { valid, relation, parentPath, join, identified } = globalThis.threadPickUpstream;
+  const { threadPickMainline, threadPickBranches } = globalThis;
 
   function partText(part, warnings) {
     if (typeof part === 'string') return part;
@@ -45,8 +25,8 @@ globalThis.threadPickChatGPT = (() => {
       .filter(Boolean).join('\n\n');
   }
 
-  function fromAPI(doc, id) {
-    const messages = [], warnings = new Set(), pending = [], seen = new Set();
+  function fromPath(path, warnings) {
+    const messages = [], pending = [], seen = new Set();
     function flush() {
       if (!pending.length) return;
       const last = messages.at(-1);
@@ -59,12 +39,9 @@ globalThis.threadPickChatGPT = (() => {
       }
       pending.length = 0;
     }
-    for (const { key, message: m } of mainline(doc, id)) {
+    for (const { key, message: m } of path) {
       const role = m.author?.role, meta = m.metadata || {}, c = m.content || {};
-      if (!['user', 'assistant'].includes(role) || meta.is_hidden || meta.is_visually_hidden_from_conversation ||
-          ['model_editable_context', 'user_editable_context'].includes(c.content_type)) continue;
-      if (role === 'assistant' && ((m.recipient && !['all', 'user'].includes(m.recipient)) ||
-          m.channel === 'analysis')) continue;
+      if (!visible(m)) continue;
       if (role === 'assistant' && thoughts.has(c.content_type)) {
         const value = reasoning(c);
         if (value) pending.push(value);
@@ -97,6 +74,7 @@ globalThis.threadPickChatGPT = (() => {
         warnings.add('存在空正文，已保留消息位置。');
       }
       const row = { id: m.id || key, role, content };
+      if (typeof m.id === 'string' && m.id) identified.add(row);
       if (seen.has(row.id)) throw Error('主线中存在重复的消息 ID，已停止导出。');
       seen.add(row.id);
       if (files.length) row.attachments = files;
@@ -104,8 +82,8 @@ globalThis.threadPickChatGPT = (() => {
       if (role === 'assistant') flush();
     }
     flush();
-    return { source: 'api', title: doc.title || document.title, messages,
-      partial: warnings.size > 0, warnings: [...warnings] };
+    if (!messages.length) throw Error('没有读到消息，请等待会话加载完毕后重试。');
+    return messages;
   }
 
   async function get(path, headers = {}) {
@@ -120,32 +98,120 @@ globalThis.threadPickChatGPT = (() => {
     }
   }
 
-  return async function capture(target, progress, current = () =>
-    location.origin + location.pathname.replace(/\/$/, '') === target.url) {
-    function checkPage() {
-      if (!current()) throw Error('会话已切换，请重新打开扩展。');
+  function metadata({ leafId, index, isCurrent, forkIndex, label, messageCount }) {
+    return { leafId, index, isCurrent, forkIndex, label, messageCount };
+  }
+
+  async function exportAPI(doc, target, options, request, progress, checkPage) {
+    const { branchMode = 'current', branchLeafId = '', inspectOnly, traceUpstream } = options;
+    const branches = inspectOnly || branchMode !== 'current' ? threadPickBranches(doc, target.id).branches : null;
+    if (inspectOnly) {
+      return { branches: branches.map(metadata),
+        hasUpstreamHint: !!relation(doc, threadPickMainline(doc, target.id), true).id };
     }
+    const selected = branchMode === 'selected' && branches.find(b => b.leafId === branchLeafId);
+    if (branchMode === 'selected' && !selected) throw Error('所选分支已不存在，请重新读取分支列表。');
+    const path = selected ? selected.path :
+      branchMode === 'all' ? branches[0].path : threadPickMainline(doc, target.id);
+    const title = doc.title || document.title || target.id;
+    const warnings = new Set(), messages = fromPath(path, warnings);
+    const result = { source: 'api', title, messages };
+    if (selected) result.branchLabel = selected.label;
+    if (branchMode === 'all') {
+      result.branches = branches.map(b => ({
+        ...metadata(b), messages: b.isCurrent ? messages : fromPath(b.path, warnings),
+      }));
+    }
+    if (traceUpstream) {
+      const visitedIds = new Set([target.id]);
+      const parents = [];
+      let childPath = path;
+      result.lineage = [{ id: target.id, title, url: target.url, messageCount: messages.length }];
+      let next = relation(doc, path, true);
+      for (let depth = 1; next.id || next.error; depth++) {
+        const stop = reason => warnings.add(`第 ${depth} 层上游会话追溯中断（${reason}）。`);
+        if (next.error) { stop(next.error); break; }
+        const { id } = next;
+        if (visitedIds.has(id)) { stop('检测到循环引用'); break; }
+        if (depth > 10) { warnings.add('上游分支超过 10 层上限，已截断'); break; }
+        visitedIds.add(id);
+        checkPage();
+        await progress(`正在追溯第 ${depth} 层上游会话…`);
+        const response = await request(id);
+        checkPage();
+        if (response?.status !== 200) {
+          stop(response ? 'HTTP ' + response.status : '网络请求失败');
+          break;
+        }
+        const parent = await response.json().catch(() => null);
+        checkPage();
+        if (!parent) { stop('接口数据无效'); break; }
+        try {
+          const parentRows = parentPath(parent, next, childPath);
+          const rows = fromPath(parentRows, warnings);
+          const name = typeof parent.title === 'string' && parent.title.trim() ? parent.title : id;
+          parents.unshift({ messages: rows, title: name });
+          childPath = parentRows;
+          result.lineage.unshift({ id, title: name, url: location.origin + '/c/' + id, messageCount: rows.length });
+          next = relation(parent, parentRows, false);
+        } catch (error) {
+          stop(error.message);
+          break;
+        }
+      }
+      let history = [];
+      for (const parent of parents) history = join(history, parent.messages, parent.title, warnings);
+      result.messages = join(history, messages, title, warnings);
+      for (const branch of result.branches || []) {
+        branch.messages = branch.isCurrent ? result.messages : join(history, branch.messages, title, warnings);
+        branch.messageCount = branch.messages.length;
+        if (!branch.isCurrent && history.length) {
+          const fork = branch.messages.findIndex((m, i) => m.id !== result.messages[i]?.id ||
+            m.role !== result.messages[i].role || m.content !== result.messages[i].content);
+          if (fork >= 0) branch.forkIndex = fork + 1;
+        }
+        branch.label = branch.label.replace(/第 \d+ 条分叉/, '第 ' + branch.forkIndex + ' 条分叉')
+          .replace(/共 \d+ 条$/, '共 ' + branch.messageCount + ' 条');
+      }
+    }
+    return { ...result, partial: warnings.size > 0, warnings: [...warnings] };
+  }
+
+  return async function capture(target, progress, current = () =>
+    location.origin + location.pathname.replace(/\/$/, '') === target.url, options = {}) {
+    function checkPage() {
+      if (!current() || new URL(target.url).origin !== location.origin) throw Error('会话已切换，请重新打开扩展。');
+    }
+    const { branchMode = 'current', traceUpstream, inspectOnly } = options;
+    if (!['current', 'selected', 'all'].includes(branchMode)) throw Error('未知分支模式。');
     checkPage();
     if (target.api) {
       await progress('正在读取当前登录状态…');
+      checkPage();
       const session = await get('/api/auth/session');
       const token = session?.status === 200 && (await session.json().catch(() => null))?.accessToken;
       checkPage();
       if (typeof token === 'string' && token.trim()) {
+        function request(id) {
+          checkPage();
+          if (!valid(id)) throw Error('会话 ID 无效。');
+          return get('/backend-api/conversation/' + encodeURIComponent(id), { Authorization: 'Bearer ' + token });
+        }
         await progress('正在通过接口读取完整会话…');
-        checkPage();
-        const response = await get('/backend-api/conversation/' + encodeURIComponent(target.id),
-          { Authorization: 'Bearer ' + token });
+        const response = await request(target.id);
         if (response?.status === 200) {
           // A broken 200 response must not silently become a shorter DOM export.
           const doc = await response.json().catch(() => null);
           checkPage();
           if (!doc) throw Error('会话接口返回了无效数据。');
-          return fromAPI(doc, target.id);
+          return exportAPI(doc, target, options, request, progress, checkPage);
         }
       }
     }
     checkPage();
+    if (inspectOnly || branchMode !== 'current' || traceUpstream) {
+      throw Error('分支和上游追溯需要可用的会话接口，请检查登录状态后重试。');
+    }
     await progress('正在读取当前页面可见的消息…');
     checkPage();
     const warnings = new Set(['本次通过页面 DOM 降级导出，超长会话建议核对首尾']);

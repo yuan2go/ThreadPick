@@ -5,7 +5,7 @@ const el = id => document.getElementById(id);
 const status = text => { el('status').textContent = text; };
 
 // Chrome serializes this function. It runs in the same isolated world as the adapter files.
-async function capture(target, includeThinking, requestId) {
+async function capture(target, includeThinking, requestId, options) {
   const href = location.href;
   const current = () => location.href === href &&
     location.origin + location.pathname.replace(/\/$/, '') === target.url;
@@ -22,9 +22,13 @@ async function capture(target, includeThinking, requestId) {
         .catch(() => false);
       if (alive !== true) throw Error('导出弹窗已关闭。');
       if (!current()) throw Error(changed.error);
-    }, current);
+    }, current, options);
     if (!current()) return changed;
-    if (!includeThinking) for (const row of data.messages) delete row.thinking;
+    if (options.inspectOnly) return data;
+    if (!includeThinking) {
+      for (const row of data.messages) delete row.thinking;
+      for (const branch of data.branches || []) for (const row of branch.messages) delete row.thinking;
+    }
     return { ...data, title: data.title || target.id, platform: target.platform,
       id: target.id, url: target.url, exportedAt: new Date().toISOString() };
   } catch (e) {
@@ -41,9 +45,10 @@ async function assertActive(tab) {
   }
 }
 
-async function readTab(tab, target, includeThinking) {
+async function readTab(tab, target, includeThinking, options) {
   const tabId = tab.id;
   const files = ['adapters/dom.js'];
+  if (target.platform === 'chatgpt') files.push('adapters/tree.js', 'adapters/upstream.js');
   files.push('adapters/' + target.platform + '.js');
   const [frame] = await chrome.scripting.executeScript({ target: { tabId }, world: 'ISOLATED', files })
     .catch(() => { throw Error('无法访问此标签页，请刷新会话并检查扩展权限。'); });
@@ -60,11 +65,11 @@ async function readTab(tab, target, includeThinking) {
   try {
     const [reply] = await chrome.scripting.executeScript({
       target: { tabId, documentIds: [frame.documentId] }, world: 'ISOLATED',
-      func: capture, args: [target, includeThinking, requestId],
+      func: capture, args: [target, includeThinking, requestId, options],
     }).catch(() => { throw Error('页面已变化或读取中断，请重新打开扩展。'); });
     if (reply?.result?.error) throw Error(reply.result.error);
     await assertActive(tab);
-    return validate(reply?.result);
+    return options.inspectOnly ? reply?.result : validate(reply?.result);
   } finally {
     chrome.runtime.onMessage.removeListener(progress);
   }
@@ -88,6 +93,8 @@ async function start() {
     return;
   }
   const chat = target.platform === 'chatgpt';
+  const api = chat && target.api;
+  el('branches').hidden = !api;
   el('conversation').hidden = el('platform').hidden = false;
   el('platform').textContent = chat ? 'ChatGPT' : 'Gemini';
   el('title').textContent = tab.title || target.id;
@@ -103,10 +110,17 @@ async function start() {
   chrome.tabs.onUpdated?.addListener((id, info) => {
     if (id === tab.id && (info.url || info.status === 'loading')) pendingCopy = null;
   });
-  el('thinking').onchange = () => { pendingCopy = null; };
-  for (const format of ['md', 'html', 'copy']) {
+  const mode = el('branch-mode'), trace = el('trace-upstream');
+  for (const control of [el('thinking'), mode, trace]) {
+    control.onchange = () => {
+      pendingCopy = null;
+      el('stats').textContent = el('warnings').textContent = '';
+      status('导出期间请保持弹窗打开。');
+    };
+  }
+  for (const format of ['md', 'html', 'copy', 'inspect']) {
     el(format).onclick = async () => {
-      const controls = document.querySelectorAll('button,input');
+      const controls = document.querySelectorAll('button,input,select');
       controls.forEach(n => n.disabled = true);
       try {
         // A retry must also check the active page before using cached conversation text.
@@ -121,11 +135,33 @@ async function start() {
           el('stats').textContent = el('warnings').textContent = '';
           status('正在读取当前会话…');
           const includeThinking = el('thinking').checked;
-          const conv = await readTab(tab, target, includeThinking);
+          const value = mode.value;
+          const options = api ? {
+            branchMode: value.startsWith('leaf:') ? 'selected' : value,
+            branchLeafId: value.startsWith('leaf:') ? value.slice(5) : '',
+            traceUpstream: trace.checked, inspectOnly: format === 'inspect',
+          } : {};
+          const conv = await readTab(tab, target, includeThinking, options);
+          if (options.inspectOnly) {
+            mode.length = 2;
+            for (const b of conv.branches) {
+              const item = document.createElement('option');
+              item.value = 'leaf:' + b.leafId;
+              item.textContent = '分支 ' + b.index + (b.isCurrent ? '（当前）' : '（第 ' + b.forkIndex + ' 条分叉）') +
+                ' · ' + b.messageCount + ' 条';
+              item.title = b.label;
+              mode.append(item);
+            }
+            mode.value = [...mode.options].some(o => o.value === value) ? value : 'current';
+            status('已读取 ' + conv.branches.length + ' 条分支。' + (conv.hasUpstreamHint ? '检测到父会话线索。' : ''));
+            return;
+          }
           const n = conv.messages.length, users = conv.messages.filter(m => m.role === 'user').length;
           el('title').textContent = conv.title;
           el('stats').textContent = `共 ${n} 条（用户 ${users} / 助手 ${n-users}）· 来源：${conv.source.toUpperCase()}`;
           el('warnings').textContent = conv.warnings.join('\n');
+          if (conv.branches) el('stats').prepend(conv.branches.length + ' 条分支 · 当前分支');
+          if (conv.lineage) el('stats').append(' · 上游 ' + (conv.lineage.length - 1) + ' 层');
           const text = format === 'html' ? toHTML(conv, { includeThinking }) :
             toMarkdown(conv, { includeThinking, indexed: format === 'md' });
           if (format !== 'copy') {

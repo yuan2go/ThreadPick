@@ -16,6 +16,16 @@
       <section id="conversation" hidden>
         <h1 id="title"></h1>
         <div id="id"></div>
+        <div id="branches" hidden>
+          <div class="branch-row">
+            <select id="branch-mode" aria-label="选择导出分支">
+              <option value="current">仅导出当前分支</option>
+              <option value="all">导出全部分支（完整树）</option>
+            </select>
+            <button id="inspect">读取分支列表</button>
+          </div>
+          <label><input id="trace-upstream" type="checkbox">向上追溯父会话（Branch in new chat）</label>
+        </div>
         <label><input id="thinking" type="checkbox">包含思考过程（如有）</label>
         <button id="md" class="primary">
           <svg viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg>

@@ -1,3 +1,7 @@
+import './adapters/tree.js';
+
+export const { threadPickMainline, threadPickBranches } = globalThis;
+
 // Strictly follow the selected leaf back to the root, never flatten a branching graph.
 export function recover(doc, id, gap = false) {
   const valid = (v) => typeof v === 'string' && /^[a-zA-Z0-9_-]{1,150}$/.test(v);

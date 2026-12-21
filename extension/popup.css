@@ -23,6 +23,11 @@ input { margin: 0; accent-color: var(--accent); width: 15px; height: 15px }
 button, a { cursor: pointer; font: inherit; color: inherit }
 main button, nav a { border: 1px solid var(--line); border-radius: 10px; padding: 10px; background: transparent; margin-top: 8px; justify-content: center; font-size: 14px; font-weight: 600 }
 main button { width: 100% }
+.branch-row { display: flex; gap: 6px; margin-top: 12px }
+.branch-row select, #inspect { border: 1px solid var(--line); border-radius: 8px; padding: 6px; font: inherit; color: inherit; background: var(--paper) }
+.branch-row select { min-width: 0; flex: 1; text-overflow: ellipsis }
+#inspect { width: auto; margin: 0; color: var(--accent); background: var(--tint) }
+#branches label, #branches:not([hidden]) + label { margin: 9px 0 }
 main button:hover, nav a:hover { background: var(--tint) }
 main .primary { background: var(--accent); border-color: var(--accent); color: var(--paper) }
 main .primary:hover { background: var(--accent); filter: brightness(1.1) }
