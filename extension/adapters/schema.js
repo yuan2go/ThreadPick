@@ -73,11 +73,68 @@ export function validate(conv) {
   return conv;
 }
 
-export function filename(conv, format) {
+// A leading assistant response is a round of its own. Further replies stay
+// with the same prompt until another user message starts the next round.
+export function roundCount(messages) {
+  return Number(messages[0]?.role === 'assistant') + messages.filter(m => m.role === 'user').length;
+}
+
+export function filterConversation(conv, { startRound, endRound, assistantOnly = false } = {}) {
+  validate(conv);
+  const totalRounds = roundCount(conv.messages);
+  const start = startRound === undefined ? 1 : startRound;
+  const end = endRound === undefined ? totalRounds : endRound;
+  if (typeof assistantOnly !== 'boolean') throw Error('仅助手选项必须为布尔值。');
+  if (!Number.isInteger(start) || !Number.isInteger(end) || start < 1 || end > totalRounds || start > end) {
+    throw Error('请输入 1 至 ' + totalRounds + ' 的整数，开始轮次不能大于结束轮次。');
+  }
+  const rangeRequested = startRound !== undefined || endRound !== undefined;
+  function select(rows) {
+    let round = 0;
+    return rows.filter(m => {
+      if (!round || m.role === 'user') round++;
+      // An unbounded export must retain longer alternate branches.
+      return round >= start && (endRound === undefined || round <= end) && (!assistantOnly || m.role === 'assistant');
+    }).map(m => ({ ...m }));
+  }
+  const messages = select(conv.messages);
+  if (!messages.length) throw Error('所选范围内没有可导出的消息。');
+  const result = { ...conv, messages, warnings: [...conv.warnings], assistantOnly, rangeRequested,
+    roundRange: { start, end, totalRounds } };
+  if (conv.branches) result.branches = conv.branches.map(branch => {
+    const rows = branch.isCurrent ? messages : select(branch.messages);
+    if (!rows.length) throw Error('分支 ' + branch.index + ' 在当前筛选范围内没有消息，请调整筛选条件。');
+    return { ...branch, messages: rows, messageCount: rows.length };
+  });
+  if (assistantOnly || rangeRequested) {
+    result.filtered = !!conv.filtered || assistantOnly || messages.length !== conv.messages.length ||
+      !!result.branches?.some((b, i) => b.messages.length !== conv.branches[i].messages.length);
+    // Labels can contain text from a prompt outside the requested range.
+    const shorten = label => label.split('「')[0].split(' · 共')[0];
+    if (result.branchLabel) result.branchLabel = shorten(result.branchLabel);
+    for (const branch of result.branches || []) branch.label = shorten(branch.label);
+    delete result.panels;
+    delete result.panelAssets;
+  }
+  return result;
+}
+
+export function scopeLabel(conv) {
+  const range = conv.roundRange;
+  return [range && conv.rangeRequested ? '第 ' + range.start + ' 至 ' + range.end + ' 轮' :
+    '共 ' + (range?.totalRounds ?? roundCount(conv.messages)) + ' 轮', conv.assistantOnly && '仅助手'].filter(Boolean).join(' · ');
+}
+
+export function filename(conv, format, opts = {}) {
   const title = Array.from(conv.title.replace(/[<>:"/\\|?*\x00-\x1f]/g, ' ').replace(/\s+/g, ' ').trim())
     .slice(0, 48).join('').replace(/[. ]+$/, '');
+  const range = opts.roundRange ?? conv.roundRange;
+  const requested = opts.startRound !== undefined || opts.endRound !== undefined || opts.roundRange || conv.rangeRequested;
+  const start = opts.startRound ?? range?.start ?? 1;
+  const end = opts.endRound ?? range?.end ?? roundCount(conv.messages);
   return [conv.platform, title, conv.id.slice(0, 24), conv.filtered && '已筛选', conv.partial && '待核对',
-    conv.branches && '全分支', conv.lineage?.length > 1 && '含上游' + (conv.lineage.length-1) + '层'].filter(Boolean).join('-') + '.' + format;
+    conv.branches && '全分支', conv.lineage?.length > 1 && '含上游' + (conv.lineage.length-1) + '层',
+    requested && 'R' + start + '-' + end, (opts.assistantOnly ?? conv.assistantOnly) && '仅助手'].filter(Boolean).join('-') + '.' + format;
 }
 
 export function branchHeading(b) {
@@ -85,12 +142,25 @@ export function branchHeading(b) {
     (b.isCurrent ? '（当前）' : '（第 ' + b.forkIndex + ' 条分叉）');
 }
 
-export function toMarkdown(conv, { includeThinking = false, indexed = false } = {}) {
+function frontmatter(conv) {
+  // JSON double-quoted scalars are YAML-safe, including quotes, slashes and newlines.
+  const quote = value => JSON.stringify(value).replace(/[\x7f-\x9f\u2028\u2029]/g,
+    c => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'));
+  return ['---', 'title: ' + quote(conv.title), 'source: ' + quote(conv.url), 'platform: ' + conv.platform,
+    'conversation_id: ' + quote(conv.id), 'exported_at: ' + quote(conv.exportedAt),
+    'messages: ' + conv.messages.length, 'tags:', '  - ai-chat', '  - ' + conv.platform, '---', '', ''].join('\n');
+}
+
+export function toMarkdown(conv, { includeThinking = false, indexed = false, preset = 'standard' } = {}) {
   validate(conv);
+  if (!['standard', 'obsidian', 'notion'].includes(preset)) throw Error('未知的 Markdown 预设。');
+  if (preset === 'notion') indexed = false;
   const label = (s) => s.replace(/\s+/g, ' ').replace(/</g, '&lt;').trim();
-  let md = '# ' + label(conv.title) + '\n\n[原会话](' + conv.url + ') · ' + conv.platform +
+  let md = (preset === 'obsidian' ? frontmatter(conv) : '') +
+    '# ' + label(conv.title) + '\n\n[原会话](' + conv.url + ') · ' + conv.platform +
     ' · 导出时间 ' + conv.exportedAt + ' · 来源 ' + conv.source +
     (conv.branches ? ' · 当前分支共 ' : ' · 共 ') + conv.messages.length + ' 条\n';
+  if (conv.rangeRequested || conv.assistantOnly) md += '\n' + scopeLabel(conv) + '\n';
   for (const warning of conv.warnings) md += '\n> ' + label(warning) + '\n';
   for (const a of conv.panelAssets || []) md += '\n[Canvas · ' + label(a.name) + '](' + a.path + ')\n';
 
@@ -109,7 +179,8 @@ export function toMarkdown(conv, { includeThinking = false, indexed = false } = 
         (m.role === 'user' ? '用户' : '助手') + '\n\n';
       const parts = [];
       if (includeThinking && m.thinking) {
-        parts.push('> **思考过程**\n> ' + m.thinking.replace(/\r?\n/g, '\n> '));
+        const heading = preset === 'obsidian' ? '> [!note]- 思考过程' : '> **思考过程**';
+        parts.push(heading + '\n> ' + m.thinking.replace(/\r\n?/g, '\n').replace(/\n/g, '\n> '));
       }
       if (m.content) parts.push(m.content);
       for (const name of m.attachments || []) parts.push('〔附件〕 ' + label(name));

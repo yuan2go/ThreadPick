@@ -15,6 +15,7 @@ export const ENTITLEMENT_CONFIG = {
     range_filter: 'pro',
     batch_export: 'pro',
     export_pdf: 'pro',
+    export_obsidian: 'pro',
     export_zip: 'pro',
     export_notes: 'pro',
   },
@@ -23,6 +24,10 @@ export const ENTITLEMENT_CONFIG = {
 export const EXPORT_FEATURES = {
   md: 'export_markdown', html: 'export_html', copy: 'copy_markdown',
   zip: 'export_zip', pdf: 'export_pdf', notes: 'export_notes',
+};
+
+export const PRESET_FEATURES = {
+  standard: 'export_markdown', obsidian: 'export_obsidian', notion: 'export_notes',
 };
 
 // An open build grants access without manufacturing or persisting a license.

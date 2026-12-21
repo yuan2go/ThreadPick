@@ -141,7 +141,8 @@ export async function archive(conv, { includeThinking = false, signal, progress 
       ({ path, size: bytes.length, sha256: await sha256(bytes) })));
     files.push(...entries.map(e => e.meta));
     const manifest = { platform, id, title, url, source, exportedAt, lineage,
-      messageCount: conv.messages.length, files, failed, warnings };
+      messageCount: conv.messages.length, roundRange: conv.roundRange, assistantOnly: conv.assistantOnly,
+      rangeRequested: conv.rangeRequested, files, failed, warnings };
     docs.push(['manifest.json', encoder.encode(JSON.stringify(manifest, null, 2))]);
     const size = docs.reduce((n, [path, bytes]) => n + cost(path, bytes), used);
     if (size <= total && files.length < 65535) {

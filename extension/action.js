@@ -126,12 +126,21 @@ function canonical(raw) {
   return url.origin + url.pathname.replace(/\/$/, '');
 }
 
-async function dispatchExport(msg) {
+// Chrome keeps sender.url at initial document creation after SPA pushState.
+// Use the latest tab URL when available and recheck the route in the document.
+function matchesSender(sender, url) {
+  return !!sender.url && new URL(sender.url).origin === new URL(url).origin &&
+    !sender.tab.pendingUrl && (!sender.tab.url || canonical(sender.tab.url) === url);
+}
+
+async function dispatchExport(msg, documentId) {
   const { tabId, target, format, options, requestId } = msg;
   if (msg.type === 'threadpick-start-export') {
     const job = { target, format, options, requestId };
-    // Non-active batch tabs already have the dock. No extra host grants required.
-    if (options.batch) return chrome.tabs.sendMessage(tabId, { type: 'threadpick-batch', job }, { frameId: 0 });
+    // These documents have already loaded the isolated adapters and dock.
+    if (documentId || options.batch) {
+      return chrome.tabs.sendMessage(tabId, { type: 'threadpick-run-task', job }, documentId ? { documentId } : { frameId: 0 });
+    }
     const tab = await chrome.tabs.get(tabId);
     if (tab.pendingUrl || !tab.url || canonical(tab.url) !== target.url) throw Error('会话已切换，请重新打开扩展。');
     const files = ['adapters/dom.js', ...(target.platform === 'chatgpt' ?
@@ -159,9 +168,18 @@ async function dispatchExport(msg) {
 
 chrome.runtime?.onMessage?.addListener((msg, sender, respond) => {
   if (sender.id !== chrome.runtime.id) return;
+  if (msg?.type === 'threadpick-dock-export') {
+    // Only dispatch to the sender's own top frame. The page task verifies the
+    // canonical URL again and checks all feature gates before reading anything.
+    if (sender.frameId !== 0 || !sender.tab || !sender.documentId || !msg.target?.url ||
+        !matchesSender(sender, msg.target.url) || !['md','html','pdf','zip','copy'].includes(msg.format)) return;
+    dispatchExport({ ...msg, type: 'threadpick-start-export', tabId: sender.tab.id }, sender.documentId)
+      .then(respond, error => respond({ error: error.message }));
+    return true;
+  }
   if (msg?.type === 'threadpick-copy-cache' && sender.frameId === 0 && sender.tab) {
     const id = sender.tab.id;
-    if (msg.payload && canonical(sender.url) === msg.url) {
+    if (msg.payload && matchesSender(sender, msg.url)) {
       copies.set(id, { requestId: msg.requestId, url: msg.url, payload: msg.payload });
     } else if (copies.get(id)?.requestId === msg.requestId) copies.delete(id);
     respond(true);

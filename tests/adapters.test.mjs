@@ -2,8 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
 import { JSDOM } from 'jsdom';
-import { identify, toMarkdown, filename, validate } from '../extension/adapters/schema.js';
-import { toHTML, safeSource } from '../extension/popup-html.js';
+import { identify, toMarkdown, filename, validate, filterConversation } from '../extension/adapters/schema.js';
+import { toHTML, safeSource, toNotionHTML } from '../extension/popup-html.js';
 import * as exporter from '../extension/export.js';
 import { archive } from '../extension/archive.js';
 import { readExport } from '../extension/reader.js';
@@ -869,6 +869,19 @@ test('action dispatch survives a closed popup, rejects duplicate starts, restore
   const timer = globalThis.setTimeout;
   t.mock.method(globalThis, 'setTimeout', (fn, ms) => timer(fn, ms).unref());
   module = await import('../extension/task.js?lifecycle');
+  const { ENTITLEMENT_CONFIG } = await import('../extension/entitlements.js');
+  chrome.storage = { local: { get: async () => ({}) } };
+  ENTITLEMENT_CONFIG.unlockAll = false;
+  try {
+    for (const [format, options] of [['pdf', {}], ['md', { preset: 'obsidian' }],
+      ['copy', { preset: 'notion' }], ['html', { startRound: 1, endRound: 1 }]]) {
+      await assert.rejects(module.runExport({ target, format, options }, new AbortController().signal, () => {}),
+        /激活 Pro/);
+    }
+    assert.equal(waits.length, 0, 'blocked tasks must not read the conversation');
+  } finally {
+    ENTITLEMENT_CONFIG.unlockAll = true;
+  }
   const send = (type, requestId, format = 'md') => deliver(worker,
     { type: 'threadpick-' + type, requestId, tabId, target, format, options: {} }, popup);
   const tick = () => new Promise(resolve => setImmediate(resolve));
@@ -894,6 +907,86 @@ test('action dispatch survives a closed popup, rejects duplicate starts, restore
   window.history.pushState(null, '', '/app/changed');
   assert.equal(await send('export-status', 'copy'), null);
   window.close();
+});
+
+test('filterConversation is pure, handles leading assistants, validates rounds and names every output', () => {
+  const messages = Array.from({ length: 30 }, (_, i) => [
+    { id: 'u' + i, role: 'user', content: '问题 ' + (i + 1) },
+    { id: 'a' + i, role: 'assistant', content: '回复 ' + (i + 1) },
+  ]).flat();
+  const original = { ...identify(gem), title: '筛选', messages, warnings: [], source: 'dom', exportedAt };
+  const before = structuredClone(original);
+  const range = { startRound: 10, endRound: 25 };
+  const selected = filterConversation(original, range);
+  assert.deepEqual(selected.roundRange, { start: 10, end: 25, totalRounds: 30 });
+  assert.deepEqual(selected.messages, messages.slice(18, 50));
+  assert.equal(selected.messages.length, 32);
+  const replies = filterConversation(original, { ...range, assistantOnly: true });
+  assert.deepEqual(replies.messages, messages.slice(18, 50).filter(m => m.role === 'assistant'));
+  for (const ext of ['md','html','pdf','zip']) {
+    assert.ok(filename(replies, ext).endsWith('-R10-25-仅助手.' + ext));
+    assert.ok(filename(original, ext, range).endsWith('-R10-25.' + ext));
+  }
+  assert.match(filename(filterConversation(original, { assistantOnly: true }), 'md'), /-仅助手\.md$/);
+  assert.doesNotMatch(filename(filterConversation(original), 'md'), /-R\d/);
+  assert.deepEqual(original, before);
+  for (const [startRound, endRound] of [[0, 1], [25, 10], [1, 31], [1.1, 12], ['1', 12], [null, 1], [1, NaN]]) {
+    assert.throws(() => filterConversation(original, { startRound, endRound }), /整数/);
+  }
+  const prefix = messages.slice(0, 2).map(m => ({ ...m, role: 'assistant' }));
+  assert.deepEqual(filterConversation({ ...original, messages: [...prefix, ...messages.slice(2)] },
+    { endRound: 1 }).messages, prefix);
+  assert.throws(() => filterConversation({ ...original, messages: messages.slice(0,1) }, { assistantOnly: true }), /没有可导出/);
+});
+
+test('Obsidian frontmatter escapes YAML, Notion preserves semantic blocks and excludes indexes', () => {
+  const title = 'quote: "x" \\ ok\n---\ntags: [bad]\u0085\u2028\u2029';
+  const conv = { ...identify(chat), source: 'api', exportedAt, title, warnings: [], messages: [
+    { role: 'assistant', id: '1', thinking: '内部\n记录', attachments: ['文档.pdf'],
+      content: '# 第一节\n- **重点**\n- 次项\n\n```js\nlet a = 1;\n```\n\n| 名称 | 值 |\n| --- | --- |\n| 项目 | 2 |\n\n$x^2$\n<script>bad()</script>' },
+  ] };
+  const obsidian = toMarkdown(conv, { preset: 'obsidian', includeThinking: true });
+  const [front] = obsidian.split('\n---\n');
+  assert.equal(JSON.parse(front.split('\n')[1].slice(7)), title);
+  assert.doesNotMatch(front, /[\u0085\u2028\u2029]/);
+  assert.ok(front.startsWith('---\ntitle: "'));
+  assert.ok(front.includes('source: "' + chat + '"\nplatform: chatgpt\nconversation_id: "demo"'));
+  assert.ok(front.endsWith('exported_at: "' + exportedAt + '"\nmessages: 1\ntags:\n  - ai-chat\n  - chatgpt'));
+  assert.match(obsidian, /> \[!note\]- 思考过程\n> 内部\n> 记录/);
+  assert.doesNotMatch(toMarkdown(conv, { preset: 'obsidian' }), /内部|!note/);
+  const notion = exporter.toMarkdown(conv, { preset: 'notion', indexed: true, includeThinking: true });
+  assert.doesNotMatch(notion, /ThreadPick |!note|conversation_id:/);
+  for (const text of [notion, obsidian]) {
+    assert.ok(text.includes('```js\nlet a = 1;\n```'));
+    assert.match(text, /\$x\^2\$/);
+    assert.match(text, /文档.pdf/);
+  }
+  const doc = new JSDOM(toNotionHTML(conv, { includeThinking: true })).window.document;
+  for (const sel of ['h1','article h3','blockquote','ul li strong','pre code.language-js','thead th','tbody td']) {
+    assert.ok(doc.querySelector(sel), sel);
+  }
+  assert.equal(doc.querySelector('style,script,nav,details'), null);
+});
+
+test('A4 printing styles preserve code, repeat table headers and identify selected output', async () => {
+  const conv = { ...identify(gem), source: 'dom', exportedAt, title: '打印', warnings: [], messages: [
+    { role: 'user', id: 'u', content: 'skip', media: [{ name: 'secret', src: 'data:image/png;base64,AA==' }] },
+    { role: 'assistant', id: 'a', content: '```ts\n' + 'x'.repeat(800) + '\n```\n| 列 |\n|---|\n| 值 |' },
+  ] };
+  const selected = filterConversation(conv, { startRound: 1, endRound: 1, assistantOnly: true });
+  const html = toHTML(selected);
+  for (const fragment of ['@page', 'size: A4', 'margin: 16mm 14mm', 'white-space: pre-wrap',
+    'overflow-wrap: anywhere', 'word-break: break-word', 'thead { display: table-header-group',
+    'break-inside: avoid', 'counter(page)', '<thead>', '第 1 至 1 轮 · 仅助手', exportedAt, gem]) {
+    assert.ok(html.includes(fragment), fragment);
+  }
+  const files = unzipStored(Buffer.from(await (await archive(selected)).arrayBuffer()));
+  assert.doesNotMatch(Buffer.concat([...files.values()]).toString(), /skip|secret/);
+  const manifest = JSON.parse(files.get('manifest.json'));
+  assert.equal(manifest.messageCount, 1);
+  assert.equal(manifest.assistantOnly, true);
+  assert.deepEqual(manifest.roundRange, selected.roundRange);
+  assert.deepEqual(readExport(files.get('conversation.md').toString()).rows.map(m => m.role), ['assistant']);
 });
 
 test('MV3 references, PNG sizes, disk tree and Vite downloads list agree', () => {
