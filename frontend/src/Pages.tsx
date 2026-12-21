@@ -30,7 +30,7 @@ export function Live() {
   }
   const steps = [
     [Puzzle, '安装扩展', '在 Chrome 或 Edge 中加载解压后的扩展文件夹。'],
-    [ScanLine, '启动双轮扫描', '在会话页点击拾谈图标普通导出，或按 Alt + Shift + U 一键验收。'],
+    [ScanLine, '选择导出方式', '点击拾谈图标导出 Markdown 或离线网页，或按 Alt + Shift + U 验收 ChatGPT 会话。'],
     [FileCheck2, '保存 Markdown', '验收 ZIP 内含 Markdown 和报告。若标有「待核对」，可用备份逐条检查。'],
   ] as const;
   return (
@@ -142,12 +142,12 @@ export function Extension() {
           </li>
           <li>开启开发者模式，点击「加载已解压的扩展程序」，选择包含 manifest.json 的文件夹。</li>
           <li>
-            固定拾谈图标，在已登录的会话页点击图标，或按 <kbd>Alt + Shift + Y</kbd>。Mac 使用 Option 键。
+            固定拾谈图标，在 ChatGPT 或 Gemini 会话页点击图标，或按 <kbd>Alt + Shift + Y</kbd>。Mac 使用 Option 键。
           </li>
         </ol>
       </section>
       <section className="card box">
-        <h2>一键验收长会话</h2>
+        <h2>一键验收 ChatGPT 长会话</h2>
         <p>
           按 <kbd>Alt + Shift + U</kbd> 或点击扩展面板里的「一键验收」。扩展先完整扫描，再在第二次扫描中途保存并读回断点，核对差异后补扫。解压 ZIP 可得到 Markdown 和 JSON 报告。
         </p>
@@ -156,7 +156,7 @@ export function Extension() {
         </p>
         <h3>恢复普通扫描</h3>
         <p>
-          在原会话页点击扩展，选择「导入断点」。程序会核对已保存的普通扫描前缀，重新反向慢扫。若分支有变化，会丢弃旧记录并重扫。
+          在原会话页点击扩展，打开 ChatGPT 扫描面板，选择「导入断点」。程序会核对已保存的普通扫描前缀，重新反向慢扫。若分支有变化，会丢弃旧记录并重扫。
         </p>
         <p>可在扩展选项页检查断点，或选择网页 Markdown 离线生成交接文档。</p>
         <h3>书签方式</h3>
@@ -184,7 +184,7 @@ const faq = [
   ],
   [
     '怎样导出打开的超长会话？',
-    '在网页导出页打开目标会话，等回复结束，展开需要保留的折叠正文，再点击扩展。保持标签页在前台，不要切换分支。扩展依次进行普通扫描、反向慢扫、顺序比对和定点补扫，只导出页面能加载的当前分支。附件仅保留可提取的说明或链接。',
+    '在 ChatGPT 或 Gemini 会话页等回复结束，点击扩展并选择导出格式。保持弹窗打开。ChatGPT 优先用当前登录会话读取同源接口的当前分支，降级时只读页面已加载内容。Gemini 会自动滚动加载历史。请核对首尾和警告，附件只保留说明或名称。',
   ],
   [
     '怎样避免中断丢失进度？',

@@ -1,8 +1,10 @@
 // Run against a built Vite preview or the live Compose stack, using only synthetic inputs.
 import { chromium } from 'playwright-core';
 import { auditBrowser } from './audit-browser.mjs';
+import { checkPermissions, popupBrowser } from './popup-browser.mjs';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { EOL } from 'node:os';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
 
@@ -88,7 +90,8 @@ try {
     .grantPermissions(['clipboard-read', 'clipboard-write'], { origin: new URL(root).origin });
   await click('复制交接稿');
   await page.getByText('已复制，粘贴到新聊天即可继续。').waitFor();
-  assert.equal(await page.evaluate(() => navigator.clipboard.readText()), edited);
+  // Chromium uses native line endings on the Windows clipboard. Downloads stay LF.
+  assert.equal(await page.evaluate(() => navigator.clipboard.readText()), edited.replaceAll('\n', EOL));
   const [handoffName, handoff] = await download('下载交接文档');
   assert(handoffName.endsWith('-HANDOFF.md'));
   assert.equal(handoff.toString(), edited);
@@ -174,8 +177,10 @@ if (!executablePath || process.env.TEST_MV3) {
     await page.locator('#resume').waitFor();
     assert(!(await editor.isVisible()));
     console.log('PASS MV3: offline inspection, handoff, download, stale data and checkpoint');
+    await checkPermissions(worker, page);
   } finally {
     await ctx.close();
   }
+  await popupBrowser(path, launch);
   await auditBrowser(path,launch);
 }

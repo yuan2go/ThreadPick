@@ -1,0 +1,178 @@
+// Classic scripts share the extension's isolated world across executeScript calls.
+// Keep the standalone bookmark (scan.js) independent of these files.
+globalThis.threadPickDOM = (() => {
+  const hidden = '[hidden],[aria-hidden="true"],.sr-only,.cdk-visually-hidden,[inert],' +
+    '[data-message-author-role="system"],[data-message-author-role="tool"],[data-channel="analysis"]';
+  const noise = 'button,[role="button"],[role="toolbar"],nav,form,textarea,script,style,svg,mat-icon,' +
+    '[data-testid="message-actions"],.response-actions,.code-block-decoration,.code-block-header';
+  const thinking = 'model-thoughts,thinking-panel,thoughts-panel,[data-thinking],.thinking,.thoughts,' +
+    '.thinking-content,.thoughts-content,[data-testid*="thinking"],[data-testid*="reasoning"]';
+  function invisible(node) {
+    const style = getComputedStyle(node);
+    return style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse';
+  }
+
+  function link(n, label) {
+    const fallback = label.replace(/[[\]]/g, '\\$&');
+    if (!n.hasAttribute('href') || !/^https?:$/.test(n.protocol)) return fallback;
+    const url = new URL(n.href);
+    const sensitive = /^(?:sig|signature|token|access_token|id_token|auth|key|api_key|x-amz-signature|x-goog-signature)$/i;
+    if (url.username || url.password || /^(?:files\.oaiusercontent\.com|.*\.blob\.core\.windows\.net)$/i.test(url.hostname) ||
+        [url.searchParams, new URLSearchParams(url.hash.slice(1))].some(params =>
+          Array.from(params.keys()).some(key => sensitive.test(key)))) {
+      return /https?:\/\//i.test(label) ? '〔临时链接〕' : fallback;
+    }
+    if (n.getAttribute('href').trim().startsWith('#')) return fallback;
+    return '[' + (fallback || url.href) + '](' + url.href.replace(/\(/g, '%28').replace(/\)/g, '%29') + ')';
+  }
+  function ticks(s, min) {
+    let size = min;
+    for (const match of s.matchAll(/`+/g)) size = Math.max(size, match[0].length + 1);
+    return '`'.repeat(size);
+  }
+
+  function codeBlock(value, language = '') {
+    const text = value.replace(/\r\n?/g, '\n'), fence = ticks(text, 3);
+    const lang = String(language).trim().match(/^[\w.+#-]+/)?.[0] || '';
+    return fence + lang + '\n' + text + (text.endsWith('\n') ? '' : '\n') + fence;
+  }
+
+  function code(node, warnings) {
+    const code = node.querySelector('code,.cm-content') || node.querySelector('pre') || node;
+    const wrapper = node.closest('code-block,.code-block,[data-language]') || node;
+    const language = code.dataset.language || node.dataset.language || wrapper.dataset.language ||
+      (code.className + ' ' + node.className).match(/(?:lang|language)-([\w.+#-]+)/i)?.[1] ||
+      wrapper.querySelector('.code-block-decoration span,.language,.code-language')?.textContent ||
+      wrapper.querySelector('.code-block-decoration')?.textContent;
+    function raw(n) {
+      if (n.nodeType === 3) return n.nodeValue;
+      if (n.nodeType !== 1 || n.matches(noise + ',' + hidden + ',.code-language,.language')) return '';
+      if (n.localName === 'br') return '\n';
+      return Array.from(n.childNodes, raw).join('');
+    }
+    if (code.querySelector('.cm-gap')) warnings.add('部分代码行尚未加载。');
+    const lines = code.querySelectorAll('.cm-line');
+    return codeBlock(lines.length ? Array.from(lines, raw).join('\n') : raw(code), language);
+  }
+
+  function markdown(root, warnings, excluded = new Set()) {
+    const children = n => Array.from(n.childNodes, walk).join('');
+    const block = s => s.trim() ? '\n\n' + s.trim() + '\n\n' : '';
+    function walk(n) {
+      if (n.nodeType === 3) return n.nodeValue.replace(/</g, '&lt;').replace(/>/g, '&gt;');
+      if (n.nodeType !== 1 || excluded.has(n) || n.matches(noise) ||
+          (n !== root && (n.matches(hidden) || invisible(n)))) return '';
+      const tag = n.localName;
+      if (n.matches('.katex-display,.katex,math,[data-math],math-block,math-inline')) {
+        const tex = n.querySelector('annotation[encoding="application/x-tex"]')?.textContent ||
+          n.dataset.math || n.querySelector('[data-math]')?.dataset.math;
+        if (tex) return n.matches('.katex-display,[display="block"],math-block') ?
+          block('$$\n' + tex.trim() + '\n$$') : '$' + tex.trim() + '$';
+        warnings.add('部分公式缺少 TeX 原文。');
+        return (n.querySelector('.katex-html') || n).textContent;
+      }
+      if (n.matches('pre,code-block,.cm-content')) return block(code(n, warnings));
+      if (tag === 'br') return '  \n';
+      if (tag === 'hr') return block('---');
+      if (tag === 'img') return '〔图片 · ' + (n.alt || '图片').replace(/[<>[\]]/g, '') + '〕';
+      if (tag === 'code') {
+        const s = n.textContent, f = ticks(s, 1), pad = /^[` ]|[` ]$/.test(s) ? ' ' : '';
+        return f + pad + s + pad + f;
+      }
+      if (tag === 'table') {
+        const rows = Array.from(n.rows, row => Array.from(row.cells, cell =>
+          children(cell).trim().replace(/\n+/g, '<br>').replace(/\|/g, '\\|')));
+        if (!rows.length) return '';
+        const width = Math.max(...rows.map(r => r.length));
+        if (!n.querySelector('th')) rows.unshift([]);
+        rows.splice(1, 0, Array(width).fill('---'));
+        return block(rows.map(r => '| ' + Array.from({ length: width }, (_, i) => r[i] || '').join(' | ') + ' |').join('\n'));
+      }
+      if (tag === 'ul' || tag === 'ol') {
+        let start = n.start;
+        return block(Array.from(n.children).filter(li => li.localName === 'li').map(li => {
+          const marker = tag === 'ul' ? '- ' : start++ + '. ';
+          return marker + children(li).trim().replace(/\n/g, '\n' + ' '.repeat(marker.length));
+        }).join('\n'));
+      }
+      const text = children(n), s = text.trim();
+      if (tag === 'a') return link(n, s);
+      if (/^h[1-6]$/.test(tag)) return block('#'.repeat(+tag[1]) + ' ' + s);
+      if (tag === 'strong' || tag === 'b') return '**' + s + '**';
+      if (tag === 'em' || tag === 'i') return '*' + s + '*';
+      if (tag === 'blockquote') return block('> ' + s.replace(/\n/g, '\n> '));
+      return n.matches('div,p,section,article,message-content,.query-text-line') ? block(text) : text;
+    }
+    // Collapse spacing introduced by nested blocks, preserving blank lines inside fences.
+    let fence = '', blank = false;
+    return walk(root).trim().split('\n').filter(line => {
+      if (fence) {
+        if (line.trim() === fence) fence = '';
+        return true;
+      }
+      fence = line.match(/^\s*(`{3,})/)?.[1] || '';
+      const skip = blank && !line.trim();
+      blank = !line.trim();
+      return !skip;
+    }).join('\n');
+  }
+
+  function roleOf(n) {
+    const role = n.dataset.messageAuthorRole || n.dataset.turn || n.dataset.role || n.dataset.author || n.dataset.sender;
+    if (role === 'model' || role === 'assistant') return 'assistant';
+    if (role === 'user') return 'user';
+    if (role === 'system' || role === 'tool') return '';
+    if (n.matches('user-query,.user-query,.user-message,.query-text')) return 'user';
+    if (n.matches('model-response,.model-response,.assistant-message,message-content,.response-content')) return 'assistant';
+    return '';
+  }
+
+  function messageNodes(root, selector) {
+    const result = [];
+    const checked = new Map();
+    function suppressed(n) {
+      if (!n) return false;
+      if (!checked.has(n)) checked.set(n, invisible(n) || suppressed(n.parentElement));
+      return checked.get(n);
+    }
+    for (const node of root.querySelectorAll(selector)) {
+      if (result.at(-1)?.contains(node) || node.closest(hidden + ',nav,aside,' + thinking) || suppressed(node)) continue;
+      if (!['user', 'assistant'].includes(roleOf(node))) continue;
+      result.push(node);
+    }
+    return result;
+  }
+
+  function readNodes(nodes, warnings) {
+    const messages = [];
+    for (const node of nodes) {
+      const role = roleOf(node);
+      const thoughtNodes = new Set(role === 'assistant' ? node.querySelectorAll(thinking) : []);
+      for (const summary of role === 'assistant' ? node.querySelectorAll('details > summary') : []) {
+        if (/思考过程|思考中|show thinking|thoughts?|reasoning/i.test(summary.textContent)) {
+          thoughtNodes.add(summary.parentElement);
+        }
+      }
+      const thought = Array.from(thoughtNodes)
+        .filter(n => !Array.from(thoughtNodes).some(p => p !== n && p.contains(n)))
+        .map(n => markdown(n, warnings, new Set(n.querySelectorAll('summary')))).filter(Boolean).join('\n\n');
+      const content = markdown(node, warnings, thoughtNodes);
+      if (!content && !thought) {
+        warnings.add('页面中存在未加载的消息，请核对原文。');
+        continue;
+      }
+      const id = node.dataset.messageId || node.querySelector('[data-message-id]')?.dataset.messageId ||
+        node.closest('[data-message-id]')?.dataset.messageId || node.id;
+      messages.push({ id, role, content, ...(thought && { thinking: thought }) });
+    }
+    return messages;
+  }
+  function assignIds(messages) {
+    messages.forEach((m, index) => { if (!m.id) m.id = 'dom-' + (index + 1); });
+    return messages;
+  }
+  function readMessages(root, selector, warnings) {
+    return assignIds(readNodes(messageNodes(root, selector), warnings));
+  }
+  return { codeBlock, messageNodes, readNodes, assignIds, readMessages };
+})();

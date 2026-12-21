@@ -52,7 +52,7 @@ const routes = {
     name: '浏览器扩展',
     icon: Puzzle,
     title: '浏览器扩展',
-    detail: '安装一次，即可直接在 ChatGPT 会话页启动扫描。扩展独立运行，不需要后台服务。',
+    detail: '在 ChatGPT 或 Gemini 会话页导出 Markdown、离线网页或复制正文。扩展独立运行，无需部署后台服务。',
   },
   guide: {
     name: '使用指南',

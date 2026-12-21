@@ -1,13 +1,25 @@
 {
   "manifest_version": 3,
+  "minimum_chrome_version": "106",
   "name": "ThreadPick · 拾谈",
-  "description": "导出当前 ChatGPT 会话，支持一键断点验收、差异补扫、离线检查和会话接力。",
-  "version": "0.5.0",
+  "description": "将 ChatGPT 或 Gemini 会话保存为 Markdown、离线网页，支持 ChatGPT 断点验收和会话接力。",
+  "version": "0.6.0",
+  "icons": {
+    "16": "icons/16.png",
+    "48": "icons/48.png",
+    "128": "icons/128.png"
+  },
+  "optional_host_permissions": [
+    "https://chatgpt.com/*",
+    "https://chat.openai.com/*",
+    "https://gemini.google.com/*"
+  ],
   "permissions": [
     "activeTab",
     "scripting"
   ],
   "action": {
+    "default_popup": "popup.html",
     "default_title": "拾谈 · 导出此会话"
   },
   "background": {

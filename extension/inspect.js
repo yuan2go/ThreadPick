@@ -110,7 +110,7 @@ input.onchange = async () => {
     result.textContent =
       '普通扫描已记录 ' +
       data.rows.length +
-      ' 条。打开原会话后点击扩展的「导入断点」，重新选择此文件。';
+      ' 条。打开原会话，在扩展的 ChatGPT 扫描面板中点击「导入断点」，重新选择此文件。';
     resume.href = data.url;
     resume.hidden = false;
   } catch (e) {
