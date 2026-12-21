@@ -42,7 +42,7 @@ export function validate(conv) {
 export function filename(conv, format) {
   const title = Array.from(conv.title.replace(/[<>:"/\\|?*\x00-\x1f]/g, ' ').replace(/\s+/g, ' ').trim())
     .slice(0, 48).join('').replace(/[. ]+$/, '');
-  return [conv.platform, title, conv.id.slice(0, 24), conv.partial && '待核对'].filter(Boolean).join('-') + '.' + format;
+  return [conv.platform, title, conv.id.slice(0, 24), conv.filtered && '已筛选', conv.partial && '待核对'].filter(Boolean).join('-') + '.' + format;
 }
 
 export function toMarkdown(conv, { includeThinking = false, indexed = false } = {}) {
@@ -68,7 +68,7 @@ export function toMarkdown(conv, { includeThinking = false, indexed = false } = 
     md += body + '\n';
   }
   if (indexed) {
-    const index = { v: 2, id: conv.id, size: md.length, partial: !!conv.partial, issues: conv.warnings.length, rows };
+    const index = { v: 2, id: conv.id, size: md.length, partial: !!conv.partial || !!conv.filtered, issues: conv.warnings.length, rows };
     md += '<!-- ThreadPick ' + JSON.stringify(index) + ' -->\n';
   }
   return md;

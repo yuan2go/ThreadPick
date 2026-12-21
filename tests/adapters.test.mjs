@@ -330,7 +330,8 @@ test('popup copy retries with a fresh click, honors thinking and rejects a chang
     return ack;
   } } };
   const chrome = {
-    tabs: { query: async () => [{ id: 17, url: page.location.href, title: 'Test' }] },
+    storage: { local: { get: async () => ({}), set: async () => {} }, onChanged: { addListener() {} } },
+    tabs: { sendMessage: async () => null, query: async () => [{ id: 17, url: page.location.href, title: 'Test' }] },
     runtime: { id: 'local', onMessage: {
       addListener: f => { listen = f; },
       removeListener: f => { assert.equal(listen, f); listen = null; },
@@ -364,22 +365,28 @@ test('popup copy retries with a fresh click, honors thinking and rejects a chang
     });
   }
   await import('../extension/popup.js');
+  async function copy() {
+    el('copy').click();
+    await new Promise(resolve => setImmediate(resolve));
+  }
   assert.equal(el('platform').textContent, 'ChatGPT');
   assert.equal(el('thinking').checked, false);
-  await el('copy').onclick();
+  await copy();
   assert.match(el('status').textContent, /再次点击/);
-  await el('copy').onclick();
+  await copy();
   assert.equal(requests, 2);
   assert.doesNotMatch(copied, /中间思路|<!-- ThreadPick/);
-  assert.match(el('stats').textContent, /440 条（用户 220 \/ 助手 220）· 来源：API/);
+  assert.equal(el('count').textContent, '440 条消息');
+  assert.match(el('stats').textContent, /用户 220 条 · 助手 220 条/);
+  assert.match(el('status').textContent, /440 .*440 条 · 来源：API/);
   el('thinking').click();
-  await el('copy').onclick();
+  await copy();
   assert.match(copied, /中间思路/);
   attempts = 0;
-  await el('copy').onclick();
+  await copy();
   assert.match(el('status').textContent, /再次点击/);
   page.history.replaceState(null, '', '/c/changed');
-  await el('copy').onclick();
+  await copy();
   assert.match(el('status').textContent, /切换/);
   assert.equal(attempts, 1, 'must not retry stale clipboard text');
   assert.equal(requests, 6);
@@ -389,7 +396,7 @@ test('popup copy retries with a fresh click, honors thinking and rejects a chang
   let responses = 0;
   const acknowledge = page.chrome.runtime.sendMessage;
   page.chrome.runtime.sendMessage = async msg => ++responses === 1 ? acknowledge(msg) : undefined;
-  await el('copy').onclick();
+  await copy();
   assert.equal(requests, 7, 'no bearer request after popup closes during auth');
   assert.match(el('status').textContent, /已关闭/);
   assert.equal(listen, null);
@@ -398,7 +405,7 @@ test('popup copy retries with a fresh click, honors thinking and rejects a chang
 test('MV3 references, PNG sizes, disk tree and Vite downloads list agree', () => {
   const manifest = JSON.parse(source('manifest.json'));
   assert.equal(manifest.manifest_version, 3);
-  assert.deepEqual(manifest.permissions, ['activeTab', 'scripting']);
+  assert.deepEqual(manifest.permissions, ['activeTab', 'scripting', 'storage']);
   assert.equal(manifest.host_permissions, undefined);
   assert.equal(manifest.optional_host_permissions.length, 3);
   assert.equal(manifest.action.default_popup, 'popup.html');

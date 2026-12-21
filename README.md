@@ -25,10 +25,12 @@ docker compose up -d --build --wait
 1. 打开 Web 应用的「浏览器扩展」，下载并解压 ZIP。也可直接使用仓库中的 [extension](extension) 文件夹。两种方式任选其一。只用扩展时无需部署服务。
 2. 进入 Chrome 的 `chrome://extensions/` 或 Edge 的 `edge://extensions/`，开启开发者模式，选择「加载已解压的扩展程序」，选中含 manifest.json 的目录。固定拾谈图标。
 3. 打开 ChatGPT 或 Gemini 的具体会话，等回复生成完毕，点击拾谈图标。默认快捷键为 Alt + Shift + Y，Mac 使用 Option。
-4. 选择下载 Markdown、下载离线网页或复制 Markdown。思考过程默认不导出，勾选后仅包含可读取的内容。保持弹窗打开，期间不要切换分支或手动滚动。
+4. 选择 Markdown 或离线网页后点击主按钮，或点击「复制」获取 Markdown。也可从页面右侧的「导出」胶囊导出全文。思考过程默认不导出，勾选后仅包含可读取的内容。保持弹窗打开，期间不要切换分支或手动滚动。
 5. 核对消息条数和警告。ChatGPT 普通会话优先从接口沿当前分支读取，分享页或接口不可用时仅导出已加载的页面内容。Gemini 自动向上加载历史，连续三轮稳定或到达 40 轮后停止，再恢复阅读位置。页面虚拟化、慢加载或结构变化均可能造成遗漏。附件和媒体仅保留名称或占位。下载的 Markdown 保留接力所需的索引，复制的正文省略索引。
 
-扩展使用 activeTab 和 scripting，三个支持的站点列为可选权限。快捷导出无需常驻站点授权。多层追溯按需单独申请 chatgpt.com 权限。点击导出或复制时，ChatGPT 普通会话在当前标签页的隔离环境中请求同源 /api/auth/session，临时使用 accessToken 读取当前会话。令牌不会写入导出文件、存储或发送到拾谈服务。Gemini、ChatGPT 分享页、旧扫描面板及书签只读取网页。需要原有的普通扫描和断点时，在 ChatGPT 弹窗底部打开扫描面板。
+扩展使用 activeTab、scripting 和 storage。页内脚本仅匹配 chatgpt.com、chat.openai.com 和 gemini.google.com 的 HTTPS 页面。在弹窗设置中可关闭悬浮按钮。主题、开关和 License 状态保存在本机。弹窗预览统计已载入的消息，导出、复制或首次开启轮次范围时再读取会话。ChatGPT 普通会话在当前标签页的隔离环境中请求同源 /api/auth/session，临时使用 accessToken 读取当前会话。令牌不会写入导出文件、存储或发送到拾谈服务。Gemini、ChatGPT 分享页、旧扫描面板及书签只读取网页。需要原有的普通扫描和断点时，在 ChatGPT 弹窗的设置中打开扫描面板。
+
+Pro 支持通过浏览器打印保存 PDF、将 Markdown 保存至本地 Obsidian Vault、复制 Notion 块、指定轮次和批量导出当前窗口中勾选的会话。定价为占位，尚未接入购买或远程校验。开发测试时在扩展 Service Worker 控制台执行 `chrome.storage.local.set({ licenseTestMode: true })`，再在设置中激活 `TPRO-TEST-2026-DEMO`。测试后执行 `chrome.storage.local.remove(["licenseTestMode", "license"])` 即可恢复 Free。
 
 Gemini 会逐批保存页面可见的消息，按消息 ID 或可确认的重叠正文核对相邻批次。没有可靠重叠或内容冲突时停止导出。ChatGPT 降级、加载超限或检测到内容缺失时，文件名会带「待核对」，Markdown 索引也会标记为部分稿。关闭弹窗将中止后续读取，已经发出的请求可能仍会完成。
 
@@ -36,7 +38,7 @@ Gemini 会逐批保存页面可见的消息，按消息 ID 或可确认的重叠
 
 ## 离线阅读和缺失恢复
 
-- **ChatGPT 扫描面板**　从弹窗底部进入普通扫描，默认下载单个 HTML。用浏览器打开即可阅读、搜索问题或回复、切换深浅色、复制原文和代码、下载内嵌的 Markdown。书签继续导出 Markdown。
+- **ChatGPT 扫描面板**　从弹窗设置进入普通扫描，默认下载单个 HTML。用浏览器打开即可阅读、搜索问题或回复、切换深浅色、复制原文和代码、下载内嵌的 Markdown。书签继续导出 Markdown。
 - **已有网页 Markdown**　在扩展选项页「会话接力与文件检查」中选择带索引的原稿，点击「另存为离线网页」。转换只改变排版，无法补回缺失内容。
 - **无标识页面**　尽量保留同一正文容器内的标题、段落、公式与表格。缺少可靠顺序时主文采用一遍扫描的顺序，另一遍无法定位的片段留在附录，禁止按不同扫描的像素位置交叉拼接。此时仍需核对。
 - **早期消息缺失**　点击面板「从备份恢复」，或在扩展选项中填写目标会话 ID。选择同一批官方 ZIP 或对话 JSON 分卷。核对首尾后下载 ZIP。处理全程在本机进行，无需部署服务。只追溯该 ID 的 current_node 父链，断链或循环时拒绝恢复。检查备份的截止时间。备份生成的 Markdown 不能当作独立网页样本用于比对。

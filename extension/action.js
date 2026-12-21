@@ -92,3 +92,24 @@ chrome.runtime?.onMessage?.addListener((message, sender, reply) => {
   const id = new URL(sender.url).pathname.split('/').filter(Boolean).at(-1);
   chrome.tabs.create({ url: chrome.runtime.getURL('inspect.html#recover=' + id) });
 });
+
+// Hand off once in memory. Closing the popup must not close the system print dialog.
+const jobs = new Map();
+chrome.runtime?.onMessage?.addListener((message, sender, respond) => {
+  if (sender.id !== chrome.runtime.id) return;
+  const page = chrome.runtime.getURL('print.html#');
+  if (message?.type === 'threadpick-take' && sender.url === page + message.id) {
+    const job = jobs.get(message.id);
+    jobs.delete(message.id);
+    respond(job);
+  }
+  if (message?.type !== 'threadpick-output') return;
+  const id = crypto.randomUUID();
+  jobs.set(id, { conv: message.conv, includeThinking: message.includeThinking, vault: message.vault });
+  setTimeout(() => jobs.delete(id), 30000);
+  chrome.tabs.create({ url: page + id }).then(() => respond(true), () => {
+    jobs.delete(id);
+    respond(false);
+  });
+  return true;
+});

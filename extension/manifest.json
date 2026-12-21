@@ -5,17 +5,23 @@
   "description": "导出 ChatGPT 和 Gemini 会话为 Markdown 或离线网页，支持 ChatGPT 上游追溯、断点验收、附件归档和会话接力。",
   "version": "0.7.0",
   "icons": {
-    "16": "icons/16.png",
-    "48": "icons/48.png",
-    "128": "icons/128.png"
+    "16": "icons/icon-16.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
   },
   "permissions": [
     "activeTab",
-    "scripting"
+    "scripting",
+    "storage"
   ],
   "action": {
     "default_popup": "popup.html",
-    "default_title": "拾谈 · 导出此会话"
+    "default_title": "拾谈 · 导出此会话",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "48": "icons/icon-48.png",
+      "128": "icons/icon-128.png"
+    }
   },
   "background": {
     "service_worker": "action.js"
@@ -47,5 +53,37 @@
     "https://chatgpt.com/*",
     "https://chat.openai.com/*",
     "https://gemini.google.com/*"
+  ],
+  "content_scripts": [
+    {
+      "matches": [
+        "https://chatgpt.com/*",
+        "https://chat.openai.com/*",
+        "https://gemini.google.com/*"
+      ],
+      "run_at": "document_idle",
+      "js": [
+        "adapters/dom.js",
+        "adapters/chatgpt.js",
+        "adapters/gemini.js",
+        "content/floating-dock.js"
+      ]
+    }
+  ],
+  "web_accessible_resources": [
+    {
+      "matches": [
+        "https://chatgpt.com/*",
+        "https://chat.openai.com/*",
+        "https://gemini.google.com/*"
+      ],
+      "resources": [
+        "export.js",
+        "adapters/schema.js",
+        "popup-html.js",
+        "reader.js",
+        "license.js"
+      ]
+    }
   ]
 }
