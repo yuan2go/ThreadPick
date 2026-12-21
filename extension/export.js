@@ -6,7 +6,7 @@ export { identify, validate, toHTML };
 export { isPro } from './license.js';
 
 // Chrome serializes this function. It runs in the same isolated world as the adapter files.
-export async function capture(target, includeThinking, requestId, onProgress) {
+export async function capture(target, includeThinking, requestId, onProgress, options = {}) {
   const href = location.href;
   const current = () => location.href === href &&
     location.origin + location.pathname.replace(/\/$/, '') === target.url;
@@ -23,9 +23,13 @@ export async function capture(target, includeThinking, requestId, onProgress) {
         .catch(() => false);
       if (alive !== true) throw Error('导出弹窗已关闭。');
       if (!current()) throw Error(changed.error);
-    }, current);
+    }, current, options);
     if (!current()) return changed;
-    if (!includeThinking) for (const row of data.messages) delete row.thinking;
+    if (options.inspectOnly) return data;
+    if (!includeThinking) {
+      for (const row of data.messages) delete row.thinking;
+      for (const branch of data.branches || []) for (const row of branch.messages) delete row.thinking;
+    }
     return { ...data, title: data.title || target.id, platform: target.platform,
       id: target.id, url: target.url, exportedAt: new Date().toISOString() };
   } catch (e) {
@@ -61,25 +65,42 @@ export function roundCount(messages) {
   return Number(messages[0]?.role === 'assistant') + messages.filter(m => m.role === 'user').length;
 }
 
-export function selectMessages(conv, { start = 1, end = roundCount(conv.messages), assistant = false }) {
+export function selectMessages(conv, options) {
+  const { start = 1, end = roundCount(conv.messages), assistant = false } = options;
   if (!Number.isInteger(start) || !Number.isInteger(end) || start < 1 || start > end ||
       end > roundCount(conv.messages)) throw Error('指定轮次超出当前会话范围。');
-  let round = 0;
-  const messages = conv.messages.filter(m => {
-    if (!round || m.role === 'user') round++;
-    return round >= start && round <= end && (!assistant || m.role === 'assistant');
-  });
+  if (!assistant && options.start === undefined && options.end === undefined) return conv;
+  function filter(rows) {
+    let round = 0;
+    return rows.filter(m => {
+      if (!round || m.role === 'user') round++;
+      return round >= start && round <= (options.end ?? Infinity) && (!assistant || m.role === 'assistant');
+    });
+  }
+  const messages = filter(conv.messages);
   if (!messages.length) throw Error('所选范围内没有可导出的消息。');
-  if (messages.length === conv.messages.length) return conv;
-  const scope = '仅导出第 ' + start + ' 至 ' + end + ' 轮' + (assistant ? '的助手回复' : '') + '。';
-  return { ...conv, messages, filtered: true, warnings: [...conv.warnings, scope] };
+  const branches = conv.branches?.map(b => {
+    const rows = b.isCurrent ? messages : filter(b.messages);
+    if (!rows.length) throw Error('分支 ' + b.index + ' 在当前筛选范围内没有消息，请调整筛选条件。');
+    return { ...b, messages: rows, messageCount: rows.length };
+  });
+  if (messages.length === conv.messages.length &&
+      !branches?.some((b, i) => b.messages.length !== conv.branches[i].messages.length)) return conv;
+  const scope = assistant && options.end === undefined ? '仅导出助手回复。' :
+    '仅导出第 ' + start + ' 至 ' + end + ' 轮' + (assistant ? '的助手回复' : '') + '。';
+  const selected = { ...conv, messages, filtered: true, warnings: [...conv.warnings, scope] };
+  if (branches) selected.branches = branches;
+  if (selected.branchLabel) selected.branchLabel = selected.branchLabel.split('「')[0].split(' · 共')[0];
+  return selected;
 }
 
 export function report(conv, count) {
   const n = conv.messages.length;
   const problems = [...conv.warnings];
   if (conv.partial && !problems.length) problems.push('可能缺少历史消息，请核对首尾。');
-  const summary = count + ' / ' + n + ' 条 · 来源：' + conv.source.toUpperCase();
+  const summary = (conv.branches ? conv.branches.length + ' 条分支 · 当前分支 ' : '') +
+    count + ' / ' + n + ' 条 · 来源：' + conv.source.toUpperCase() +
+    (conv.lineage ? ' · 上游 ' + (conv.lineage.length - 1) + ' 层' : '');
   return problems.length ? '需核对：' + summary + '\n' + problems.join('\n') :
     (count === n ? '✓ 完整性校验通过：' : '✓ 已筛选：') + summary;
 }

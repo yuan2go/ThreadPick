@@ -31,6 +31,15 @@ export async function popupBrowser(source, launch) {
   const path = join(temp, 'extension');
   const origin = 'http://127.0.0.1:18736';
   const demo = JSON.parse(readFileSync('frontend/sample.json', 'utf8'));
+  demo.parent_conversation_id = 'original';
+  demo.mapping.question.message.id = 'question';
+  const original = {
+    id: 'original', title: '上游示例', current_node: 'question',
+    mapping: {
+      first: { parent: null, message: { id: 'first', author: { role: 'user' }, content: { parts: ['较早的问题'] } } },
+      question: { parent: 'first', message: demo.mapping.question.message },
+    },
+  };
   let ctx;
   try {
     cpSync(source, path, { recursive: true });
@@ -66,7 +75,8 @@ export async function popupBrowser(source, launch) {
       if (url.pathname === '/api/auth/session' || url.pathname.startsWith('/backend-api/')) {
         const headers = await req.allHeaders();
         requests.push([url.pathname, headers.cookie, headers.authorization, headers.referer]);
-        return route.fulfill({ json: url.pathname.endsWith('/session') ? { accessToken: 'fixture-only' } : demo });
+        return route.fulfill({ json: url.pathname.endsWith('/session') ? { accessToken: 'fixture-only' } :
+          url.pathname.endsWith('/original') ? original : demo });
       }
       if (!req.isNavigationRequest()) return route.abort();
       return route.fulfill({ contentType: 'text/html;charset=utf-8', body:
@@ -103,15 +113,36 @@ export async function popupBrowser(source, launch) {
     assert.equal(readExport(md, demo.id).rows.length, 2);
     assert.match(md, /来源 api/);
     assert.doesNotMatch(md, /fixture-only|private=omit/);
+    assert.equal(await page.locator('#branch-mode').inputValue(), 'current');
+    assert.equal(await page.isChecked('#trace-upstream'), false);
+    await page.click('#inspect');
+    await page.selectOption('#branch-mode', 'leaf:alternate');
+    const alternate = await download('md');
+    assert.match(alternate, /可以每周拍一张照片/);
+    assert.doesNotMatch(alternate, /记下新叶数/);
+    await page.selectOption('#branch-mode', 'all');
+    await page.check('#trace-upstream');
+    const combined = await download('html');
+    assert.match(combined, /上游追溯路径.*上游示例/);
+    assert.equal(combined.match(/较早的问题/g).length, 2);
+    assert.match(combined, /href="#branch-2"/);
+    assert.doesNotMatch(combined, /fixture-only|private=omit/);
+    await open('/share/test');
+    await page.locator('#md').waitFor();
+    assert.equal(await page.isVisible('#branches'), false);
     await open('/u/0/app/test');
     await page.check('#thinking');
+    assert.equal(await page.isVisible('#branches'), false);
     const html = await download('html');
     assert.match(html, /思考示例/);
     assert.match(html, /回答/);
-    assert.deepEqual(requests, [
+    const pair = [
       ['/api/auth/session', 'fixture=session', undefined, undefined],
       ['/backend-api/conversation/' + demo.id, 'fixture=session', 'Bearer fixture-only', undefined],
-    ]);
+    ];
+    assert.deepEqual(requests, [...pair, ...pair, ...pair, ...pair,
+      ['/backend-api/conversation/original', 'fixture=session', 'Bearer fixture-only', undefined]]);
+    console.log('PASS MV3 popup: isolated fetch, scoped Bearer, branch selection, upstream HTML, Gemini and share controls');
     // Click by viewport position because page scripts cannot query a closed shadow tree.
     await dock.click();
     const { width, height } = tab.viewportSize();

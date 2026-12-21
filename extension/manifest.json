@@ -64,6 +64,8 @@
       "run_at": "document_idle",
       "js": [
         "adapters/dom.js",
+        "adapters/tree.js",
+        "adapters/upstream.js",
         "adapters/chatgpt.js",
         "adapters/gemini.js",
         "content/floating-dock.js"

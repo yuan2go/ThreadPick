@@ -57,6 +57,16 @@
         <option value="notion">复制 Notion 块</option>
       </select>
       <div class="card options">
+        <div id="branches" hidden>
+          <div class="row">
+            <select id="branch-mode" aria-label="选择导出分支">
+              <option value="current">仅导出当前分支</option>
+              <option value="all">导出全部分支（完整树）</option>
+            </select>
+            <button id="inspect">读取分支列表</button>
+          </div>
+          <label>向上追溯父会话（Branch in new chat）<input id="trace-upstream" type="checkbox"></label>
+        </div>
         <label>包含模型思考过程 (Thinking)<input type="checkbox" id="thinking"></label>
         <label>仅导出助手回复<input type="checkbox" id="assistant"></label>
         <label>指定轮次范围 <b>PRO</b><input type="checkbox" id="range"></label>

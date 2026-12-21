@@ -91,6 +91,10 @@ small { font-size: 11px; font-weight: 400; color: var(--muted) }
 #notes svg { color: #8B5CF6 }
 select { width: 100%; margin-top: 8px }
 .options { padding: 2px 12px; margin-top: 12px }
+#branches { padding-top: 6px; border-bottom: 1px solid var(--line) }
+#branch-mode { flex: 1; margin: 0; text-overflow: ellipsis }
+#branch-mode, #inspect { padding: 6px 8px; font-size: 12px }
+#inspect { color: var(--accent); background: var(--brand-bg) }
 label { min-height: 36px; cursor: pointer; font-size: 12px }
 label + label { border-top: 1px solid var(--line) }
 input[type=checkbox] { cursor: pointer; accent-color: var(--brand) }

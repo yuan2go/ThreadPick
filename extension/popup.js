@@ -54,9 +54,11 @@ async function assertActive(tab) {
   }
 }
 
-async function readTab(tab, target, includeThinking, status) {
+async function readTab(tab, target, includeThinking, status, options) {
   const tabId = tab.id;
-  const files = ['adapters/dom.js', 'adapters/' + target.platform + '.js'];
+  const files = ['adapters/dom.js'];
+  if (target.platform === 'chatgpt') files.push('adapters/tree.js', 'adapters/upstream.js');
+  files.push('adapters/' + target.platform + '.js');
   const [frame] = await chrome.scripting.executeScript({ target: { tabId }, world: 'ISOLATED', files })
     .catch(() => { throw Error('无法访问此标签页，请刷新会话并检查扩展权限。'); });
   if (!frame?.documentId) throw Error('无法定位会话，请刷新后重试。');
@@ -72,11 +74,11 @@ async function readTab(tab, target, includeThinking, status) {
   try {
     const [reply] = await chrome.scripting.executeScript({
       target: { tabId, documentIds: [frame.documentId] }, world: 'ISOLATED',
-      func: capture, args: [target, includeThinking, requestId],
+      func: capture, args: [target, includeThinking, requestId, null, options],
     }).catch(() => { throw Error('页面已变化或读取中断，请重新打开扩展。'); });
     if (reply?.result?.error) throw Error(reply.result.error);
     await assertActive(tab);
-    return validate(reply?.result);
+    return options.inspectOnly ? reply?.result : validate(reply?.result);
   } finally {
     chrome.runtime.onMessage.removeListener(progress);
   }
@@ -204,6 +206,9 @@ async function start() {
   on('confirm', () => batch(el('thinking').checked));
   if (!target) return;
   const chat = target.platform === 'chatgpt';
+  const api = chat && target.api;
+  const mode = el('branch-mode'), trace = el('trace-upstream');
+  el('branches').hidden = !api;
   el('platform').className = target.platform;
   el('platform').textContent = chat ? 'ChatGPT' : 'Gemini';
   el('engine').textContent = !chat ? '智能滚顶 · 完整加载' : target.api ? 'API 直取 · 防漏导' : 'DOM 降级';
@@ -228,9 +233,55 @@ async function start() {
     }
   }).catch(() => {}); // A tab opened before installation may have no dock yet.
 
+  function resetBranch() {
+    pendingCopy = null;
+    rounds = undefined;
+    el('range').checked = false;
+    el('bounds').hidden = true;
+    el('count').textContent = '导出时统计';
+    el('stats').textContent = '待统计';
+    checkRange();
+    feedback('');
+  }
+  on('branch-mode', resetBranch, 'change');
+  on('trace-upstream', resetBranch, 'change');
+  on('inspect', async () => {
+    if (!api) return;
+    pendingCopy = null;
+    busy(true);
+    try {
+      await assertActive(tab);
+      const info = await readTab(tab, target, false, feedback, { inspectOnly: true });
+      const previous = mode.value;
+      mode.length = 2;
+      for (const b of info.branches) {
+        const item = document.createElement('option');
+        item.value = 'leaf:' + b.leafId;
+        item.textContent = '分支 ' + b.index + (b.isCurrent ? '（当前）' : '（第 ' + b.forkIndex + ' 条分叉）') +
+          ' · ' + b.messageCount + ' 条';
+        item.title = b.label;
+        mode.append(item);
+      }
+      mode.value = [...mode.options].some(o => o.value === previous) ? previous : 'current';
+      if (mode.value !== previous) resetBranch();
+      feedback('已读取 ' + info.branches.length + ' 条分支。' + (info.hasUpstreamHint ? '检测到父会话线索。' : ''), 'done');
+    } catch (error) {
+      feedback(error.message, 'warn');
+    } finally {
+      busy(false);
+      checkRange();
+    }
+  });
+
   async function read() {
     await assertActive(tab);
-    const conv = await readTab(tab, target, el('thinking').checked, feedback);
+    const selected = mode.value.startsWith('leaf:');
+    const options = api ? {
+      branchMode: selected ? 'selected' : mode.value,
+      branchLeafId: selected ? mode.value.slice(5) : '',
+      traceUpstream: trace.checked,
+    } : {};
+    const conv = await readTab(tab, target, el('thinking').checked, feedback, options);
     const users = conv.messages.filter(m => m.role === 'user').length;
     counts(users, conv.messages.length - users);
     el('title').textContent = conv.title;

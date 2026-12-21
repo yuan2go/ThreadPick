@@ -21,6 +21,8 @@ function downloads(): Plugin {
     'print.js',
     'adapters/schema.js',
     'adapters/dom.js',
+    'adapters/tree.js',
+    'adapters/upstream.js',
     'adapters/chatgpt.js',
     'adapters/gemini.js',
     'popup-html.js',

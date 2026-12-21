@@ -19,11 +19,16 @@ function fixture(url, body = '') {
   window.AbortSignal = AbortSignal;
   const load = name => window.eval(source(name));
   load('adapters/dom.js');
+  if (target.platform === 'chatgpt') {
+    load('adapters/tree.js');
+    load('adapters/upstream.js');
+  }
   load('adapters/' + target.platform + '.js');
   const progress = [];
   const adapter = target.platform === 'gemini' ? window.threadPickGemini : window.threadPickChatGPT;
-  const run = async () => {
-    const data = await adapter(target, text => progress.push(text));
+  const run = async (options = {}) => {
+    const data = await adapter(target, text => progress.push(text), undefined, options);
+    if (options.inspectOnly) return structuredClone(data);
     const { id, platform, url } = target;
     return validate(structuredClone({ ...data, id, platform, url, exportedAt }));
   };
@@ -400,6 +405,285 @@ test('popup copy retries with a fresh click, honors thinking and rejects a chang
   assert.equal(requests, 7, 'no bearer request after popup closes during auth');
   assert.match(el('status').textContent, /已关闭/);
   assert.equal(listen, null);
+  page.chrome.runtime.sendMessage = acknowledge;
+  page.fetch = async url => {
+    requests++;
+    if (url.endsWith('session')) return json(200, { accessToken: 'fixture-token' });
+    const doc = forked();
+    doc.id = 'demo';
+    delete doc.parent_conversation_id;
+    doc.mapping.reply.message.content.parts.push({ type: 'thoughts', text: '中间思路' });
+    return json(200, doc);
+  };
+  el('thinking').click();
+  el('inspect').click();
+  await new Promise(resolve => setImmediate(resolve));
+  const mode = el('branch-mode');
+  assert.equal(mode.length, 5);
+  attempts = 0;
+  await copy();
+  mode.value = 'all';
+  mode.dispatchEvent(new popup.Event('change'));
+  await copy();
+  assert.match(copied, /分支目录/);
+  assert.doesNotMatch(copied, /中间思路/);
+  attempts = 0;
+  await copy();
+  const before = requests;
+  el('trace-upstream').click();
+  await copy();
+  assert.equal(requests, before + 2, 'trace change invalidates cached Markdown');
+});
+
+function chain(id, parentId, rows) {
+  const mapping = { root: { parent: null } };
+  let parent = 'root';
+  for (const [key, content, role = 'user'] of rows) {
+    mapping[key] = { id: key, parent, message: { id: key, author: { role }, content: { parts: [content] } } };
+    parent = key;
+  }
+  return { id, parent_conversation_id: parentId, title: id, mapping, current_node: parent };
+}
+
+function forked() {
+  const doc = chain('C', 'B', [['u', '共同前文'], ['a', '回复', 'assistant'], ['q', '初稿'], ['r', '原回答', 'assistant']]);
+  const edit = chain('C', 'B', [['edit', '改用 Python'], ['reply', '新版回答', 'assistant']]);
+  doc.mapping.edit = { ...edit.mapping.edit, parent: 'a' };
+  doc.mapping.reply = edit.mapping.reply;
+  doc.mapping.again = { parent: 'q', message: { author: { role: 'assistant' }, content: { parts: ['重新生成'] } } };
+  doc.mapping.tool = { parent: 'r', message: { author: { role: 'tool' }, content: { parts: ['内部数据'] } } };
+  doc.mapping.hidden = { parent: 'a', message: { author: { role: 'assistant' }, metadata: { is_hidden: true } } };
+  doc.current_node = 'tool';
+  return doc;
+}
+
+function mockChain(docs, body) {
+  const f = fixture('https://chatgpt.com/c/C', body), calls = [], bad = [];
+  f.window.fetch = async (url, options) => {
+    if (options.mode !== 'same-origin' || options.credentials !== 'same-origin' ||
+        options.redirect !== 'error' || options.cache !== 'no-store' || options.referrerPolicy !== 'no-referrer') bad.push(url);
+    if (url === 'https://chatgpt.com/api/auth/session') {
+      calls.push('session');
+      if (options.headers.Authorization) bad.push(url);
+      return json(200, { accessToken: 'fixture-only' });
+    }
+    const id = url.split('/').at(-1);
+    if (url !== 'https://chatgpt.com/backend-api/conversation/' + id ||
+        options.headers.Authorization !== 'Bearer fixture-only') bad.push(url);
+    calls.push(id);
+    const value = docs[id];
+    if (!value) throw Error('network');
+    return typeof value === 'number' ? json(value) : json(200, value);
+  };
+  return { ...f, calls, bad };
+}
+
+test('all effective leaves, current hidden tail, stable forks, inspection and strict selection', async () => {
+  const doc = forked();
+  const { threadPickBranches, threadPickMainline } = await import('../extension/recovery.js');
+  assert.equal(globalThis.threadPickBranches, threadPickBranches);
+  assert.equal(threadPickMainline(doc, 'C').at(-1).key, 'tool');
+  const tree = threadPickBranches(doc, 'C');
+  assert.equal(tree.currentLeafId, 'r');
+  assert.deepEqual(tree.branches.map(b => [b.leafId, b.index, b.isCurrent, b.forkIndex]),
+    [['r', 1, true, 0], ['reply', 2, false, 3], ['again', 3, false, 4]]);
+  assert.deepEqual(tree.branches[1].path.map(n => n.key), ['u', 'a', 'edit', 'reply']);
+  const { run, calls } = mockChain({ C: doc });
+  const info = await run({ inspectOnly: true, traceUpstream: true });
+  assert.deepEqual(calls, ['session', 'C']);
+  assert.equal(info.hasUpstreamHint, true);
+  assert.equal(info.branches.length, 3);
+  assert.equal(info.branches[1].messageCount, 4);
+  assert.match(info.branches[1].label, /第 3 条分叉「改用 Python」/);
+  assert.doesNotMatch(JSON.stringify(info), /"messages"|"path"|内部数据|fixture-only/);
+  const chosen = await run({ branchMode: 'selected', branchLeafId: 'reply' });
+  assert.deepEqual(chosen.messages.map(m => m.content), ['共同前文', '回复', '改用 Python', '新版回答']);
+  assert.match(toMarkdown(chosen), /所选分支.*分支 2/);
+  assert.doesNotMatch(toHTML(chosen), /原回答|重新生成/);
+  await assert.rejects(run({ branchMode: 'selected', branchLeafId: 'q' }), /已不存在/);
+  const all = await run({ branchMode: 'all' });
+  assert.deepEqual(all.warnings, []);
+  assert.deepEqual(all.messages, all.branches[0].messages);
+  const md = toMarkdown(all, { indexed: true }), html = new JSDOM(toHTML(all)).window.document;
+  assert.match(md, /## 分支目录/);
+  assert.match(md, /## 分支 01（当前）/);
+  assert.match(md, /## 分支 02（第 3 条分叉）/);
+  assert.equal(readExport(md).rows.length, 4);
+  assert.match(filename(all, 'md'), /-全分支\.md$/);
+  assert.equal(html.querySelectorAll('nav a').length, 3);
+  assert.match(html.querySelector('nav').textContent, /分支目录/);
+  for (const [i, reply] of ['原回答', '新版回答', '重新生成'].entries()) {
+    assert.ok(md.includes(reply));
+    const section = html.querySelector(html.querySelectorAll('nav a')[i].hash);
+    assert.equal(section.querySelectorAll('article').length, 4);
+    assert.equal(section.querySelector('article:last-child .message').textContent, reply);
+  }
+  for (const mutate of [c => c.branchLabel = 42, c => c.branches[1].index = 1,
+    c => c.branches[1].messages[0].role = 'tool', c => c.branches[2].leafId = 'r']) {
+    const copy = structuredClone(all);
+    mutate(copy);
+    assert.throws(() => validate(copy));
+  }
+});
+
+test('invalid side branches fail the whole-tree check without breaking current-only export', async () => {
+  for (const mutate of [d => d.mapping.reply.parent = 'reply', d => d.mapping.reply.parent = 'missing',
+    d => d.mapping.edit.id = 'a', d => d.mapping.reply.message.id = 'r']) {
+    const doc = forked();
+    mutate(doc);
+    const { run } = mockChain({ C: doc });
+    assert.equal((await run()).messages.length, 4);
+    await assert.rejects(run({ inspectOnly: true }), /循环|缺少|重复/);
+    await assert.rejects(run({ branchMode: 'all' }), /循环|缺少|重复/);
+  }
+  await assert.rejects(mockChain({ C: { ...forked(), conversation_id: 'wrong' } }).run({ inspectOnly: true }), /不匹配/);
+  for (const options of [{ inspectOnly: true }, { branchMode: 'all' }, { branchMode: 'selected' }, { traceUpstream: true }]) {
+    await assert.rejects(mockChain({ C: 403 }, visible).run(options), /会话接口/);
+  }
+});
+
+const trace = { traceUpstream: true };
+const upstreamDocs = () => ({
+  A: chain('A', null, [['early', '早期'], ['shared', '共享前文'], ['other', '无关后续']]),
+  B: chain('B', 'A', [['shared', '共享前文'], ['b', 'B 新增'], ['old', '旧回答']]),
+  C: chain('C', 'B', [['shared', '共享前文'], ['b', 'B 新增'], ['c', 'C 新增']]),
+});
+
+test('trace C → B → A uses one token, reconstructs inherited prefixes and excludes parent tails', async () => {
+  const docs = upstreamDocs();
+  delete docs.B.parent_conversation_id;
+  docs.B.mapping.b.message.metadata = { branched_from_conversation_id: 'A' };
+  const f = mockChain(docs);
+  const conv = await f.run(trace);
+  assert.deepEqual(f.calls, ['session', 'C', 'B', 'A']);
+  assert.deepEqual(f.bad, []);
+  assert.deepEqual(f.progress.slice(-2), ['正在追溯第 1 层上游会话…', '正在追溯第 2 层上游会话…']);
+  assert.deepEqual(conv.messages.map(m => m.content), ['早期', '共享前文', 'B 新增', 'C 新增']);
+  assert.deepEqual(conv.lineage.map(l => [l.id, l.messageCount]), [['A', 2], ['B', 2], ['C', 3]]);
+  assert.equal(conv.partial, false);
+  const md = toMarkdown(conv, { indexed: true });
+  assert.equal(readExport(md).source, 'trace');
+  assert.match(filename(conv, 'html'), /-含上游2层\.html$/);
+  for (const text of [md, toHTML(conv)]) {
+    assert.match(text, /上游追溯路径/);
+    assert.match(text, /A（2 条） → B（2 条） → C（3 条）/);
+    assert.doesNotMatch(text, /无关后续|旧回答|fixture-only/);
+  }
+  conv.lineage[0].url = 'https://chat.openai.com/c/A';
+  assert.throws(() => validate(conv));
+});
+
+test('combined trace handles a non-current parent path, exact text overlap and independent sections', async () => {
+  const B = chain('B', null, [['start', '起点'], ['u', '共同前文'], ['later', '其他分支']]);
+  B.mapping.u.parent = 'start';
+  B.mapping.later.parent = 'start';
+  const conv = await mockChain({ B, C: forked() }).run({ ...trace, branchMode: 'all' });
+  assert.match(filename(conv, 'md'), /-全分支-含上游1层\.md$/);
+  for (const b of conv.branches) assert.deepEqual(b.messages.slice(0, 2).map(m => m.id), ['start','u']);
+  assert.deepEqual(conv.branches.map(b => b.forkIndex), [0, 4, 5]);
+  assert.doesNotMatch(toMarkdown(conv), /其他分支/);
+  const docs = {
+    C: chain('C', 'B', [['x', '相同'], ['y', '重复'], ['z', '新增']]),
+    B: chain('B', 'A', [['a','历史'], ['b','相同'], ['c','重复']]),
+    A: chain('A', null, [['p', '无锚点']]),
+  };
+  const result = await mockChain(docs).run(trace);
+  assert.deepEqual(result.messages.map(m => m.content), ['无锚点', '历史', '相同', '重复', '新增']);
+  assert.deepEqual(result.warnings, ['未能确认精确分叉点，已按层顺序保留']);
+  assert.match(toMarkdown(result), /会话分段 · B/);
+  assert.match(toHTML(result), /会话分段 · B/);
+});
+
+test('partial trace keeps successful layers on failure, loop and ten-parent cap', async () => {
+  for (const status of [401, 403, 404, 0]) {
+    const conv = await mockChain({ ...upstreamDocs(), A: status }).run(trace);
+    assert.equal(conv.partial, true);
+    assert.deepEqual(conv.lineage.map(l => l.id), ['B', 'C']);
+    assert.deepEqual(conv.messages.map(m => m.id), ['shared', 'b', 'c']);
+    assert.match(conv.warnings[0], new RegExp('第 2 层.*' + (status || '网络')));
+  }
+  const loop = upstreamDocs();
+  loop.A.parent_conversation_id = 'B';
+  const f = mockChain(loop);
+  assert.match((await f.run(trace)).warnings[0], /循环/);
+  assert.deepEqual(f.calls, ['session', 'C', 'B', 'A']);
+  const levels = { C: chain('C','P1',[['x','shared']]) };
+  for (let i=1; i<=11; i++) levels['P'+i] = chain('P'+i, 'P'+(i+1), [['x','shared']]);
+  const deep = mockChain(levels), result = await deep.run(trace);
+  assert.equal(result.lineage.length, 11);
+  assert.deepEqual(result.warnings, ['上游分支超过 10 层上限，已截断']);
+  assert.equal(deep.calls.at(-1), 'P10');
+});
+
+test('only strict IDs and explicit same-origin branch markers can initiate a parent request', async () => {
+  for (const id of ['../B','//evil.test/c/B','B?secret', 'B'.repeat(151), 123, ['B']]) {
+    const f = mockChain({ C: chain('C', id, [['c','分支自 /c/B']]) });
+    assert.equal((await f.run(trace)).partial, true);
+    assert.deepEqual(f.calls, ['session', 'C']);
+  }
+  for (const link of ['https://other.test/c/B', 'https://chatgpt.com.evil.test/c/B',
+    'https://chat.openai.com/c/B', 'https://name@chatgpt.com/c/B', '//evil.test/c/B', '/c/../c/B']) {
+    const f = mockChain({ C: chain('C', null, [['c','Branched from ' + link]]) },
+      '<div>分支自 <a href="' + link + '">原会话</a></div>');
+    await f.run(trace);
+    assert.deepEqual(f.calls, ['session', 'C']);
+  }
+  for (const [text, body] of [['接续自 [B](/c/B)', ''], ['Continued from https://chatgpt.com/c/B', ''],
+    ['子会话', '<div>Branched from <a href="/c/B">原会话</a></div>']]) {
+    const f = mockChain({ C: chain('C', null, [['c',text]]), B: chain('B',null,[['b','原文']]) }, body);
+    await f.run(trace);
+    assert.deepEqual(f.calls, ['session', 'C', 'B']);
+    assert.deepEqual(f.bad, []);
+  }
+  const f = mockChain(upstreamDocs());
+  const target = identify(f.window.location.href);
+  await assert.rejects(f.window.threadPickChatGPT(target, text => {
+    if (text.includes('第 1 层')) f.window.history.pushState({}, '', '/c/other');
+  }, undefined, trace), /切换/);
+  assert.deepEqual(f.calls, ['session','C']);
+});
+
+test('local fallback keys cannot drop a child turn, and sparse inherited IDs keep intervening history', async () => {
+  const B = chain('B', null, [['x', '前文']]), C = chain('C', 'B', [['x', '新增']]);
+  delete B.mapping.x.message.id;
+  delete C.mapping.x.message.id;
+  const result = await mockChain({ B, C }).run(trace);
+  assert.deepEqual(result.messages.map(m => m.content), ['前文', '新增']);
+  assert.equal(result.partial, true);
+  const sparse = await mockChain({
+    B: chain('B', null, [['a','开头'],['b','中间'],['c','继承'],['d','被截断']]),
+    C: chain('C', 'B', [['a','开头'],['c','继承'],['z','新增']]),
+  }).run(trace);
+  assert.deepEqual(sparse.messages.map(m => m.id), ['a','b','c','z']);
+});
+
+test('popup cancellation at an upstream boundary aborts before sending the next Bearer request', async () => {
+  const f = mockChain(upstreamDocs());
+  await assert.rejects(f.window.threadPickChatGPT(identify(f.window.location.href), async text => {
+    if (text.includes('第 2 层')) throw Error('弹窗已关闭');
+  }, undefined, trace), /弹窗已关闭/);
+  assert.deepEqual(f.calls, ['session', 'C', 'B']);
+});
+
+test('popup filters every branch without exposing skipped prompts or indexing alternate answers', async () => {
+  const out = await import('../extension/export.js');
+  const f = mockChain({ C: forked() });
+  const all = await f.run({ branchMode: 'all' });
+  const filtered = out.selectMessages(all, { assistant: true, start: 2, end: 2 });
+  assert.deepEqual(filtered.branches.map(b => b.messages.map(m => m.content)),
+    [['原回答'], ['新版回答'], ['重新生成']]);
+  const file = out.toMarkdown(filtered, { indexed: true });
+  assert.equal(readExport(file).partial, true);
+  assert.equal(readExport(file).rows.length, 1);
+  assert.match(filename(filtered, 'md'), /已筛选-全分支/);
+  for (const text of [file, out.toHTML(filtered)]) {
+    assert.doesNotMatch(text, /共同前文|初稿|改用 Python/);
+    assert.match(text, /新版回答/);
+  }
+  const single = await f.run({ branchMode: 'selected', branchLeafId: 'reply' });
+  const selected = out.selectMessages(single, { assistant: true });
+  assert.doesNotMatch(out.toMarkdown(selected), /改用 Python/);
+  assert.match(out.toHTML(selected), /href="#m0"/);
 });
 
 test('MV3 references, PNG sizes, disk tree and Vite downloads list agree', () => {
