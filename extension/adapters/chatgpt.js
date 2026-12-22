@@ -135,6 +135,39 @@ globalThis.threadPickChatGPT = (() => {
     }
   }
 
+  function apiReason(doc) {
+    // Never echo an error payload: it can contain conversation IDs or signed URLs.
+    const reason = [doc?.detail, doc?.error, doc?.message].flatMap(value =>
+      typeof value === 'string' ? value : [value?.code, value?.message, value?.type])
+      .filter(value => typeof value === 'string').join(' ');
+    if (/not[_ ]found|does not exist|不存在|找不到/i.test(reason)) return '未找到该会话，请核对当前工作区';
+    if (/unauthenticated|unauthorized|expired|登录|过期/i.test(reason)) return '登录状态已失效，请重新登录';
+    if (/forbidden|permission|denied|access|workspace|权限|工作区/i.test(reason)) return '无权访问该会话，请核对当前账号和工作区';
+    if (/rate[_ ]limit|too many requests|频繁/i.test(reason)) return '请求过于频繁，请稍后重试';
+    return '缺少有效的消息树或当前分支，请刷新页面后重试';
+  }
+
+  async function conversationData(response, checkPage) {
+    const type = response.headers.get('content-type') || '';
+    const text = await response.text().catch(() => '');
+    checkPage();
+    if (/^text\/html\b/i.test(type) || /^\s*<(?:!doctype|html)\b/i.test(text)) {
+      throw Error('会话接口返回了网页而非数据（可能触发人机验证或登录态已过期），请刷新当前 ChatGPT 页面后重试。');
+    }
+    let doc;
+    try {
+      doc = JSON.parse(text);
+    } catch {
+      throw Error('会话接口返回了不完整或非 JSON 数据（HTTP 200），请刷新页面后重试。');
+    }
+    if (!doc?.mapping || typeof doc.mapping !== 'object' || Array.isArray(doc.mapping) ||
+        typeof doc.current_node !== 'string' || !doc.current_node.trim() ||
+        !Object.hasOwn(doc.mapping, doc.current_node)) {
+      throw Error('会话接口异常（HTTP 200）：' + apiReason(doc) + '。');
+    }
+    return doc;
+  }
+
   function metadata({ leafId, index, isCurrent, forkIndex, label, messageCount }) {
     return { leafId, index, isCurrent, forkIndex, label, messageCount };
   }
@@ -181,10 +214,8 @@ globalThis.threadPickChatGPT = (() => {
           stop(response ? 'HTTP ' + response.status : '网络请求失败');
           break;
         }
-        const parent = await response.json().catch(() => null);
-        checkPage();
-        if (!parent) { stop('接口数据无效'); break; }
         try {
+          const parent = await conversationData(response, checkPage);
           const parentRows = parentPath(parent, next, childPath);
           const rows = fromPath(parentRows, warnings, media);
           const name = typeof parent.title === 'string' && parent.title.trim() ? parent.title : id;
@@ -193,6 +224,7 @@ globalThis.threadPickChatGPT = (() => {
           result.lineage.unshift({ id, title: name, url: location.origin + '/c/' + id, messageCount: rows.length });
           next = relation(parent, parentRows);
         } catch (error) {
+          checkPage();
           stop(error.message);
           break;
         }
@@ -228,21 +260,25 @@ globalThis.threadPickChatGPT = (() => {
       await progress('正在读取当前登录状态…');
       checkPage();
       const session = await get('/api/auth/session', {}, options.signal);
-      const token = session?.status === 200 && (await session.json().catch(() => null))?.accessToken;
+      const auth = session?.status === 200 ? await session.json().catch(() => null) : null;
+      const token = auth?.accessToken;
       checkPage();
       if (typeof token === 'string' && token.trim()) {
+        const headers = { Authorization: 'Bearer ' + token };
+        const account = [auth.account?.id, auth.user?.account_id, auth.account_id]
+          .find(id => typeof id === 'string' && /^[\w.-]{1,150}$/.test(id.trim()) && !/[\r\n]/.test(id));
+        if (account) headers['ChatGPT-Account-Id'] = account.trim();
         function request(id) {
           checkPage();
           if (!valid(id)) throw Error('会话 ID 无效。');
-          return get('/backend-api/conversation/' + encodeURIComponent(id), { Authorization: 'Bearer ' + token }, options.signal);
+          return get('/backend-api/conversation/' + encodeURIComponent(id), headers, options.signal);
         }
         await progress('正在通过接口读取完整会话…');
         const response = await request(target.id);
+        checkPage();
         if (response?.status === 200) {
           // A broken 200 response must not silently become a shorter DOM export.
-          const doc = await response.json().catch(() => null);
-          checkPage();
-          if (!doc) throw Error('会话接口返回了无效数据。');
+          const doc = await conversationData(response, checkPage);
           return exportAPI(doc, target, options, request, progress, checkPage);
         }
       }

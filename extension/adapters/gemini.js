@@ -2,7 +2,7 @@
 // Keep plain message snapshots, never detached DOM subtrees or position-based IDs.
 globalThis.threadPickGemini = (() => {
   const { messageNodes, readNodes, assignIds } = globalThis.threadPickDOM;
-  const selector = 'user-query,model-response,message-content,[data-message-id],[data-message-author-role],' +
+  const selector = 'user-query,user-query-content,model-response,message-content,[data-message-id],[data-message-author-role],' +
     '.user-query,.model-response,.user-message,.assistant-message,.query-text,.response-content,' +
     '[data-role="user"],[data-role="model"],[data-role="assistant"]';
   const loading = '[aria-busy="true"],[role="progressbar"],mat-spinner,mat-progress-spinner,' +
@@ -77,10 +77,21 @@ globalThis.threadPickGemini = (() => {
     return document.scrollingElement || document.documentElement;
   }
 
-  function busy(root) {
-    return Array.from(root.querySelectorAll(loading)).some(n =>
-      !n.closest('[hidden],[aria-hidden="true"]') && getComputedStyle(n).display !== 'none' &&
-      getComputedStyle(n).visibility !== 'hidden');
+  function busy(nodes) {
+    let region = nodes[0].parentElement;
+    while (!region.contains(nodes.at(-1))) region = region.parentElement;
+    return Array.from(region.querySelectorAll(loading)).filter(n => {
+      if (n.closest('[hidden],[inert],[aria-hidden="true"],nav,aside,header,footer,form,textarea,' +
+          '[role="navigation"],[role="complementary"],[role="toolbar"],[role="textbox"],[contenteditable="true"]')) return false;
+      const rect = n.getBoundingClientRect();
+      if (!rect.width && !rect.height) return false;
+      for (let el = n; el; el = el.parentElement) {
+        const style = getComputedStyle(el);
+        if (style.display === 'none' || /hidden|collapse/.test(style.visibility) ||
+            style.opacity === '0' || style.position === 'fixed') return false;
+      }
+      return true;
+    });
   }
 
   return async function capture(target, progress, current = () =>
@@ -98,6 +109,7 @@ globalThis.threadPickGemini = (() => {
     const warnings = new Set();
     let height = scroller.scrollHeight, stable = 0;
     let page = readNodes(initial, warnings), history = page;
+    let indicators = busy(initial), loadingPage;
     let first = initial[0], last = initial.at(-1);
     // If the viewport has virtual spacers, walk with overlap instead of jumping over unseen rows.
     const bottomGap = () => height - scroller.scrollTop - (last.getBoundingClientRect().bottom - viewTop());
@@ -111,25 +123,40 @@ globalThis.threadPickGemini = (() => {
         const gap = scroller.scrollTop + first.getBoundingClientRect().top - viewTop();
         if (descending && (bottomGap() <= viewport || scroller.scrollTop + viewport >= height - 1)) descending = false;
         const incremental = first.getClientRects().length && gap > viewport;
-        const before = busy(root);
-        if (descending) scroller.scrollTop += step;
-        else scroller.scrollTop = incremental ? Math.max(0, scroller.scrollTop - step) : 0;
+        const before = scroller.scrollTop;
+        if (!loadingPage) {
+          if (descending) scroller.scrollTop += step;
+          else scroller.scrollTop = incremental ? Math.max(0, scroller.scrollTop - step) : 0;
+        }
         await wait(Math.min(800, Math.max(0, deadline - Date.now())), signal);
         signal?.throwIfAborted();
         if (!current() || !root.isConnected || !scroller.isConnected) {
           throw Error('会话已切换或重新加载，请重新打开扩展。');
         }
         const list = nodes(), h = scroller.scrollHeight;
-        if (!list.length || busy(root)) {
+        if (!list.length) {
           stable = 0;
           continue;
         }
-        const next = readNodes(list, warnings);
+        const active = busy(list);
+        const loadingChanged = active.length !== indicators.length || active.some((n, i) => n !== indicators[i]);
+        indicators = active;
+        const pending = new Set();
+        const next = readNodes(list, pending);
         if (!next.length) {
           stable = 0;
           continue;
         }
         const unchanged = equal(page, next);
+        // Keep overlap while a new window is still loading. A permanent spinner
+        // must not block a second identical snapshot.
+        if (active.length && !unchanged && (!loadingPage || !equal(loadingPage, next))) {
+          loadingPage = next;
+          stable = 0;
+          continue;
+        }
+        loadingPage = undefined;
+        for (const warning of pending) warnings.add(warning);
         if (unchanged && list[0] !== first && list.at(-1) !== last && !next.some(m => m.id)) {
           warnings.add('消息节点已替换且缺少 ID，无法确认重复内容的条数。');
         }
@@ -141,8 +168,10 @@ globalThis.threadPickGemini = (() => {
           // A lazy preview URL can resolve without changing the message text.
           if (row.media) page[i].media = row.media;
         });
-        stable = unchanged && previous === history.length && h === height && !before &&
-          !descending && scroller.scrollTop <= 1 ? stable + 1 : 0;
+        // Scroll snapping can clamp the first reachable position above zero.
+        const atTop = !descending && (scroller.scrollTop <= 1 || scroller.scrollTop === before);
+        stable = atTop && unchanged && previous === history.length && h === height && !loadingChanged ?
+          stable + 1 : 0;
         if (!unchanged) page = next;
         height = h;
       }

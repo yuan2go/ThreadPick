@@ -485,7 +485,7 @@
         dir = new DataView(new ArrayBuffer(46));
       header.setUint32(0, 0x04034b50, true);
       header.setUint16(4, 20, true);
-      header.setUint16(6, 2048, true);
+      header.setUint16(6, 0x0800, true); // Bit 11: UTF-8 path.
       header.setUint16(12, 0x21, true);
       header.setUint32(14, ~crc, true);
       header.setUint32(18, bytes.length, true);
@@ -493,6 +493,7 @@
       header.setUint16(26, name.length, true);
       dir.setUint32(0, 0x02014b50, true);
       dir.setUint16(4, 20, true);
+      // Copy version-needed through name length, including flags at offset +8.
       new Uint8Array(dir.buffer).set(new Uint8Array(header.buffer, 4), 6);
       dir.setUint32(42, offset, true);
       local.push(header, name, bytes);

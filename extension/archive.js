@@ -8,11 +8,12 @@ const imageTypes = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'web
 const safe = s => Array.from(String(s).replace(/(?:https?:|blob:|data:)\S+/gi, 'file')
   .replace(/[^\p{L}\p{N}._-]/gu, '_')).slice(0, 60).join('') || 'file';
 class AssetError extends Error {}
+const noAddress = '没有可读取的文件地址';
 const limit = () => new AssetError('单文件超过 15 MiB');
 const full = () => new AssetError('归档超过 100 MiB');
 
 function source(src, origin) {
-  if (!src || typeof src !== 'string') throw new AssetError('没有可读取的文件地址');
+  if (!src || typeof src !== 'string') throw new AssetError(noAddress);
   if (src.length > single * 4) throw limit();
   const url = new URL(src, origin);
   if (url.protocol === 'data:') return url;
@@ -97,19 +98,17 @@ export async function archive(conv, { includeThinking = false, signal, progress 
   // Stored ZIP, no compression. Include both directory headers in the byte budget.
   const cost = (name, bytes) => bytes.length + 76 + encoder.encode(root + name).length * 2;
   let used = 22;
-  function failure(name, reason) {
-    failed.push({ name, reason });
-    warnings.push('未取回 ' + name + '（' + reason + '）');
-  }
+  const originalWarnings = warnings.length;
   for (const row of new Set(rows)) {
     const items = [...(row.media || [])];
+    const mediaNames = new Set(items.map(item => item.name));
     for (const name of row.attachments || []) {
-      if (!items.some(item => item.name === name)) items.push({ name, kind: 'file' });
+      if (!mediaNames.has(name)) items.push({ name, kind: 'file' });
     }
-    for (const item of items) {
+    for (const [index, item] of items.entries()) {
       signal?.throwIfAborted();
       const name = safe(item.name || '附件');
-      const key = item.src ? 'url:' + item.src : item.text ? 'text:' + item.text : 'missing:' + row.id + ':' + name;
+      const key = item.src ? 'url:' + item.src : item.text ? 'text:' + item.text : 'missing:' + row.id + ':' + index + ':' + name;
       if (!seen.has(key)) {
         progress('正在归档第 ' + (seen.size + 1) + ' 个文件…');
         try {
@@ -124,7 +123,9 @@ export async function archive(conv, { includeThinking = false, signal, progress 
         } catch (error) {
           signal?.throwIfAborted();
           // Do not expose a failing URL or signed query from a browser exception.
-          failure(name, error instanceof AssetError ? error.message : '地址失效、超时或无法读取');
+          const reason = error instanceof AssetError ? error.message : '地址失效、超时或无法读取';
+          const label = String(item.name || '附件').replace(/(?:https?:|blob:|data:)\S+/gi, 'file');
+          failed.push({ name: label, reason });
           seen.set(key, null);
         }
       }
@@ -134,6 +135,15 @@ export async function archive(conv, { includeThinking = false, signal, progress 
   }
   while (true) {
     signal?.throwIfAborted();
+    // Rebuild summaries if the final size budget evicts another asset.
+    warnings.length = originalWarnings;
+    const counts = new Map();
+    for (const { reason } of failed) counts.set(reason, (counts.get(reason) || 0) + 1);
+    if (counts.has(noAddress)) {
+      warnings.push('另有 ' + counts.get(noAddress) + ' 个附件无页面直链，已保留文件名占位（详见 manifest.json）');
+      counts.delete(noAddress);
+    }
+    for (const [reason, count] of counts) warnings.push('未取回 ' + count + ' 个附件（' + reason + '）');
     conv.panelAssets = panels.assets;
     const docs = [['conversation.md', encoder.encode(toMarkdown(conv, { includeThinking, indexed: true }))],
       ['conversation.html', encoder.encode(toHTML(conv, { includeThinking }))]];
@@ -155,6 +165,6 @@ export async function archive(conv, { includeThinking = false, signal, progress 
     const removed = entries.pop();
     used -= cost(removed.meta.path, removed.bytes);
     for (const row of rows) if (row.assets) row.assets = row.assets.filter(a => a !== removed.asset);
-    failure(removed.meta.name, full().message);
+    failed.push({ name: removed.meta.name, reason: full().message });
   }
 }

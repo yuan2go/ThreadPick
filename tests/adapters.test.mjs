@@ -80,7 +80,7 @@ function conversation() {
   return { id: 'demo', title: '主线 <script> / ? 🚀', mapping, current_node: parent };
 }
 
-const json = (status, data) => ({ status, json: async () => data });
+const json = (status, data) => new Response(JSON.stringify(data), { status, headers: { 'Content-Type': 'application/json' } });
 
 test('ChatGPT API exports precisely 220 turns on the selected path and preserves rich content', async () => {
   const { window, run } = fixture(chat);
@@ -148,6 +148,47 @@ test('ChatGPT session 401, missing token, backend 500 or share use explicit DOM 
     assert.equal(conv.messages.length, 2);
     assert.match(conv.warnings[0], /本次通过页面 DOM 降级导出，超长会话建议核对首尾/);
     checkRich(conv.messages[1].content);
+  }
+});
+
+test('ChatGPT scopes the valid session workspace header to conversation requests', async () => {
+  for (const [auth, expected] of [
+    [{ account: { id: ' team-demo ' }, user: { account_id: 'other' } }, 'team-demo'],
+    [{ account: { id: ' ' }, user: { account_id: 'user-team' } }, 'user-team'],
+    [{ account: { id: 'bad\r\nheader' }, user: { account_id: 1 } }, undefined],
+  ]) {
+    const { window, run } = fixture(chat);
+    const calls = [];
+    window.fetch = async (url, options) => {
+      calls.push([new URL(url).origin, options.headers['ChatGPT-Account-Id']]);
+      return json(200, url.endsWith('session') ? { accessToken: 'fixture', ...auth } :
+        chain('demo', null, [['question', '合成样本']]));
+    };
+    const result = await run();
+    assert.deepEqual(calls, [[new URL(chat).origin, undefined], [new URL(chat).origin, expected]]);
+    assert.doesNotMatch(JSON.stringify(result), /team-demo|user-team/);
+  }
+});
+
+test('ChatGPT rejects HTML, incomplete 200 bodies and error envelopes even with visible DOM', async () => {
+  const html = '会话接口返回了网页而非数据（可能触发人机验证或登录态已过期），请刷新当前 ChatGPT 页面后重试。';
+  const broken = '会话接口返回了不完整或非 JSON 数据（HTTP 200），请刷新页面后重试。';
+  for (const [body, type, message] of [
+    ['challenge', 'Text/HTML; charset=UTF-8', html], ['\n<!DOCTYPE html>', 'application/json', html],
+    [' <HTML lang="en">', 'text/plain', html], ['', 'application/json', broken], ['{"a":', 'text/plain', broken],
+    ['{"detail":"Conversation not found: synthetic-reference"}', 'application/json', /未找到该会话/],
+    ['{"error":{"message":"Access denied"}}', 'application/json', /无权访问/],
+    ['{"mapping":{},"current_node":"absent"}', 'application/json', /缺少有效的消息树/],
+  ]) {
+    const { window, run } = fixture(chat, visible);
+    window.fetch = async url => url.endsWith('session') ? json(200, { accessToken: 'fixture' }) :
+      new Response(body, { headers: { 'Content-Type': type } });
+    await assert.rejects(run(), error => {
+      assert.doesNotMatch(error.message, /synthetic-reference/);
+      if (typeof message === 'string') assert.equal(error.message, message);
+      else assert.match(error.message, message);
+      return true;
+    });
   }
 });
 
@@ -300,11 +341,46 @@ test('Gemini refuses to splice disjoint virtual windows and restores scroll on f
   assert.equal(root.scrollTop, 37);
 });
 
+test('Gemini stops after three stable snapshots despite off-topic or persistent busy nodes and snap offsets', async () => {
+  for (const minimum of [0, 12]) {
+    const { window, run, progress } = fixture(gem, '<section><nav><span role="progressbar"></span></nav>' +
+      '<aside aria-busy="true"></aside><div style="opacity:0"><mat-spinner></mat-spinner></div>' +
+      '<form><div data-loading="true"></div></form><span aria-hidden="true" class="loading"></span>' +
+      '<div role="progressbar" id="empty"></div><user-query>合成问题</user-query>' +
+      '<model-response>回答</model-response><mat-progress-spinner></mat-progress-spinner></section>');
+    const box = window.document.querySelector('section');
+    let top = minimum, elapsed = 0;
+    Object.defineProperties(box, {
+      clientHeight: { value: 300 }, scrollHeight: { value: 900 },
+      scrollTop: { get: () => top, set: value => { top = Math.max(minimum, value); } },
+    });
+    const rect = () => ({ width: 10, height: 10 });
+    window.setTimeout = (cb, ms) => {
+      elapsed += ms;
+      // Even replacing irrelevant loaders on each render must not reset stability.
+      for (const n of box.querySelectorAll('nav span,aside,mat-spinner,form div,.loading,#empty')) {
+        n.replaceWith(n.cloneNode());
+      }
+      for (const n of box.querySelectorAll('nav span,aside,mat-spinner,form div,.loading,mat-progress-spinner')) {
+        n.getBoundingClientRect = rect;
+      }
+      queueMicrotask(cb);
+    };
+    box.querySelector('mat-progress-spinner').getBoundingClientRect = rect;
+    const conv = await run();
+    assert.deepEqual([progress.length, elapsed, top, conv.messages.length], [3, 2400, minimum, 2]);
+    assert.deepEqual(conv.warnings, []);
+  }
+});
+
 test('Gemini respects loading, the round cap and navigation during reads', async () => {
   const { window, run, progress } = fixture(gem, '<section><div data-message-id="a" data-role="user">Q</div>' +
     '<message-content>A</message-content><span role="progressbar"></span></section>');
   const root = window.document.documentElement;
   root.scrollTop = 27;
+  const spinner = window.document.querySelector('[role="progressbar"]');
+  spinner.getBoundingClientRect = () => ({ width: 16, height: 16 });
+  Object.defineProperty(root, 'scrollHeight', { get: () => 1000 + progress.length });
   window.setTimeout = cb => queueMicrotask(cb);
   const conv = await run();
   assert.equal(progress.length, 200);
@@ -705,6 +781,62 @@ test('Gemini keeps image-only and file-only prompts, hiding execution traces but
   assert.match(toHTML(conv), /report\.pdf/);
 });
 
+test('Gemini retains seven interactive, short, long and media-only prompts without action labels', async () => {
+  const short = '可以再给一个具体的例子吗？', long = '一段用来验证换行的合成文本。'.repeat(120);
+  const prompts = [
+    '<div role="button"><span>' + short + '</span><button>复制</button></div>',
+    '<button aria-label="展开"><user-query-content><p>' + long + '</p></user-query-content></button>',
+    '<div role="button"><span class="query-text">请核对附件</span>' +
+      '<button class="attachment-chip">说明.md</button><button>展开</button></div>',
+    '<button><span class="query-text-line">请比较两个结果</span></button>',
+    '<button class="attachment-chip">示例.zip</button>',
+    '<button><img alt="样本.png" src="data:image/png;base64,YQ=="></button>',
+    '常规提问',
+  ];
+  const { window, run } = fixture(gem, prompts.map((prompt, i) =>
+    '<user-query>' + prompt + '<span role="button">编辑</span><button>朗读</button><button>更多</button>' +
+    '</user-query><model-response>回答' + i + '</model-response>').join(''));
+  window.setTimeout = queueMicrotask;
+  const conv = await run();
+  assert.deepEqual(conv.warnings, []);
+  assert.deepEqual(conv.messages.map(m => m.role), prompts.flatMap(() => ['user', 'assistant']));
+  const users = conv.messages.filter(m => m.role === 'user');
+  assert.deepEqual(users.map(m => m.content), [short, long, '请核对附件', '请比较两个结果', '', '〔图片 · 样本.png〕', '常规提问']);
+  assert.deepEqual(users[2].attachments, ['说明.md']);
+  assert.deepEqual(users[4].attachments, ['示例.zip']);
+  assert.equal(users[5].media[0].kind, 'image');
+  assert.doesNotMatch(toMarkdown(conv), /复制|编辑|展开|朗读|更多/);
+});
+
+test('Gemini pasted lines preserve indentation, blank code lines, tables and attachment previews', async () => {
+  const lines = ['```js', 'if (ok) {', '  run()', '}', '```', '~~~py', 'one', '', '', 'two', '~~~',
+    '| 左 | 右 |', '|---|---|', '| 1 | 2 |'];
+  for (const tag of ['p', 'div class="query-text-line"']) {
+    const { window, run } = fixture(gem, '<user-query><div class="query-text" role="button">' +
+      lines.map(s => '<' + tag + '>' + s + '</' + tag.split(' ')[0] + '>').join('\n  ') +
+      '</div></user-query><user-query><button class="attachment-chip">附件.zip</button></user-query>');
+    window.setTimeout = queueMicrotask;
+    const conv = await run();
+    assert.equal(conv.messages[0].content, lines.join('\n'));
+    conv.messages.push({ id: 'asset', role: 'user', content: '  ', assets: [{ name: '示例.pdf', path: 'assets/01_示例.pdf' }] });
+    const doc = new JSDOM(toHTML(conv)).window.document;
+    assert.equal(doc.querySelectorAll('article.user').length, 3);
+    assert.equal(doc.querySelector('pre code').textContent, 'if (ok) {\n  run()\n}');
+    assert.equal(doc.querySelector('table tbody td').textContent, '1');
+    assert.equal(doc.querySelector('nav a[href="#m1"]').textContent, '2 · 用户 · 附件：附件.zip');
+    assert.equal(doc.querySelector('nav a[href="#m2"]').textContent, '3 · 用户 · 附件：示例.pdf');
+  }
+});
+
+test('bare URLs stay plain while named links and signed URL redaction survive', async () => {
+  const { window, run } = fixture(gem, '<user-query><a href="https://example.org/"> https://example.org/ </a> ' +
+    '<a href="https://example.org/path/">example.org/path</a> <a href="https://example.org">示例</a> ' +
+    '<a href="https://example.org/?token=omit">https://example.org/?token=omit</a></user-query>');
+  window.setTimeout = queueMicrotask;
+  assert.equal((await run()).messages[0].content,
+    'https://example.org/ example.org/path [示例](https://example.org/) 〔临时链接〕');
+});
+
 test('Gemini loads all 220 turns over 55 prepends and waits for three stable top rounds', async () => {
   const { window, run, progress } = fixture(gem, '<section></section>');
   const box = window.document.querySelector('section');
@@ -768,6 +900,53 @@ function unzipStored(bytes, id = 'test') {
   assert.equal(bytes.readUInt32LE(i), 0x02014b50);
   return files;
 }
+
+test('ZIP sets UTF-8 in both headers for every Chinese directory and filename', async () => {
+  const { window, run } = fixture(gem, '<user-query><a download="中文笔记.md" href="data:text/plain,test">中文笔记.md</a></user-query>');
+  window.setTimeout = queueMicrotask;
+  const conv = await run();
+  conv.title = '测试会话';
+  const bytes = Buffer.from(await (await archive(conv)).arrayBuffer());
+  const end = bytes.length - 22;
+  assert.equal(bytes.readUInt32LE(end), 0x06054b50);
+  let dir = bytes.readUInt32LE(end + 16);
+  const names = [];
+  for (let i = 0; i < bytes.readUInt16LE(end + 10); i++) {
+    assert.equal(bytes.readUInt32LE(dir), 0x02014b50);
+    const local = bytes.readUInt32LE(dir + 42);
+    assert.equal(bytes.readUInt32LE(local), 0x04034b50);
+    assert.equal(bytes.readUInt16LE(local + 6) & 0x0800, 0x0800);
+    assert.equal(bytes.readUInt16LE(dir + 8) & 0x0800, 0x0800);
+    const len = bytes.readUInt16LE(dir + 28);
+    const name = bytes.toString('utf8', dir + 46, dir + 46 + len);
+    assert.equal(bytes.toString('utf8', local + 30, local + 30 + bytes.readUInt16LE(local + 26)), name);
+    names.push(name);
+    dir += 46 + len + bytes.readUInt16LE(dir + 30) + bytes.readUInt16LE(dir + 32);
+  }
+  assert.equal(dir, end);
+  assert.deepEqual(names, ['conversation.md', 'conversation.html', 'manifest.json', 'assets/01_中文笔记.md']
+    .map(path => '测试会话-test/' + path));
+});
+
+test('ZIP keeps every missing chip in manifest and summarizes repeated causes for the progress pill', async t => {
+  const names = Array.from({ length: 11 }, (_, i) => '合成 附件' + i + ['.zip', '.pdf', '.md'][i % 3]);
+  const { window, run } = fixture(gem, '<user-query>' +
+    names.map(name => '<button class="attachment-chip">' + name + '</button>').join('') +
+    '<a download="a.pdf" href="/files/a">a.pdf</a><a download="b.pdf" href="/files/b">b.pdf</a></user-query>');
+  window.setTimeout = queueMicrotask;
+  t.mock.method(globalThis, 'fetch', async () => new Response('', { status: 403 }));
+  const conv = await run();
+  const files = unzipStored(Buffer.from(await (await archive(conv)).arrayBuffer()));
+  const manifest = JSON.parse(files.get('manifest.json'));
+  assert.deepEqual(manifest.failed, [...names.map(name => ({ name, reason: '没有可读取的文件地址' })),
+    ...['a.pdf', 'b.pdf'].map(name => ({ name, reason: 'HTTP 403' }))]);
+  assert.deepEqual(conv.warnings, ['另有 11 个附件无页面直链，已保留文件名占位（详见 manifest.json）', '未取回 2 个附件（HTTP 403）']);
+  assert.deepEqual(manifest.warnings, conv.warnings);
+  const report = exporter.report(conv, 1);
+  assert.equal(report.split('\n').length, 3);
+  assert.doesNotMatch(report, /合成 附件|没有可读取/);
+  for (const name of names) assert.ok(files.get('conversation.md').toString().includes(name));
+});
 
 test('ZIP preserves local assets, Canvas, hashes and failed placeholders without fetching remote URLs', async t => {
   const { window, run } = fixture(gem, mediaDOM +

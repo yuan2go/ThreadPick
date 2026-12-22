@@ -4,6 +4,10 @@ globalThis.threadPickDOM = (() => {
   const hidden = '[hidden],[aria-hidden="true"],.sr-only,.cdk-visually-hidden,[inert],' +
     '[data-message-author-role="system"],[data-message-author-role="tool"],[data-channel="analysis"]';
   const controls = 'button,[role="button"]';
+  const queryBody = 'user-query,user-query-content,.user-query,.user-message,.query-text,.query-text-line';
+  const action = text =>
+    /^(?:复制|编辑|朗读|点赞|点踩|重试|更多|分享|展开|收起|折叠|显示更多|显示更少)(?:代码|消息|提示词|问题|全文|内容|选项)?$/.test(text) ||
+    /^(?:copy|edit|read aloud|like|dislike|retry|more|share|expand|collapse|show more|show less)(?: (?:prompt|message|text|options|code))?$/i.test(text);
   const fileCard = '[data-testid*="file"]:not([data-testid*="profile"]),[data-testid*="attachment"],.file-preview,.attachment-chip,[data-file-name],a[download]';
   const canvasSelector = 'canvas-editor,[data-canvas],.canvas-content,[data-testid="canvas"],immersive-editor';
   const noise = '[role="toolbar"],nav,form,textarea,script,style,svg,mat-icon,' +
@@ -22,12 +26,15 @@ globalThis.threadPickDOM = (() => {
     if (!n.hasAttribute('href') || !/^https?:$/.test(n.protocol)) return fallback;
     const url = new URL(n.href);
     const sensitive = /^(?:sig|signature|token|access_token|id_token|auth|key|api_key|x-amz-signature|x-goog-signature)$/i;
+    const visible = label.trim().replace(/\/$/, ''), href = url.href.replace(/\/$/, '');
+    const bare = visible === href || 'https://' + visible === href;
     if (url.username || url.password || /^(?:files\.oaiusercontent\.com|.*\.blob\.core\.windows\.net)$/i.test(url.hostname) ||
         [url.searchParams, new URLSearchParams(url.hash.slice(1))].some(params =>
           Array.from(params.keys()).some(key => sensitive.test(key)))) {
-      return /https?:\/\//i.test(label) ? '〔临时链接〕' : fallback;
+      return bare || /https?:\/\//i.test(label) ? '〔临时链接〕' : fallback;
     }
     if (n.getAttribute('href').trim().startsWith('#')) return fallback;
+    if (bare) return label;
     return '[' + (fallback || url.href) + '](' + url.href.replace(/\(/g, '%28').replace(/\)/g, '%29') + ')';
   }
   function ticks(s, min) {
@@ -82,6 +89,7 @@ globalThis.threadPickDOM = (() => {
   }
 
   function markdown(root, warnings, excluded = new Set(), media = [], attachments = []) {
+    const query = roleOf(root) === 'user' && (root.matches(queryBody) || !!root.querySelector(queryBody));
     function image(img, fallback) {
       if (img.closest('[class*="avatar" i],[data-testid*="avatar" i]') ||
           /avatar|profile picture|头像/i.test(img.alt)) return '';
@@ -110,7 +118,12 @@ globalThis.threadPickDOM = (() => {
     const children = n => Array.from(n.childNodes, walk).join('');
     const block = s => s.trim() ? '\n\n' + s.trim() + '\n\n' : '';
     function walk(n) {
-      if (n.nodeType === 3) return n.nodeValue.replace(/</g, '&lt;').replace(/>/g, '&gt;');
+      if (n.nodeType === 3) {
+        // Ignore markup whitespace between wrappers, never indentation inside a line.
+        if (query && !n.nodeValue.trim() && (n.previousSibling?.matches?.('p,.query-text-line') ||
+            n.nextSibling?.matches?.('p,.query-text-line'))) return '';
+        return n.nodeValue.replace(/</g, '&lt;').replace(/>/g, '&gt;');
+      }
       if (n.nodeType !== 1 || excluded.has(n) || n.matches(noise) ||
           (n !== root && (n.matches(hidden) || invisible(n)))) return '';
       const tag = n.localName;
@@ -129,8 +142,23 @@ globalThis.threadPickDOM = (() => {
         return '〔图片 · Canvas.png〕';
       }
       if (tag === 'img') return image(n);
-      if (n.matches(controls + ',' + fileCard) ||
-          (tag === 'a' && filename.test(n.textContent.slice(0, 300)) && /^(?:data:|blob:|https?:)/.test(n.href))) return card(n);
+      if (n.matches(fileCard) ||
+          (tag === 'a' && !/^https?:\/\//i.test(n.textContent.trim()) &&
+           filename.test(n.textContent.slice(0, 300)) && /^(?:data:|blob:|https?:)/.test(n.href))) return card(n);
+      if (n.matches(controls)) {
+        if (!query) return card(n);
+        // A clickable query may contain both the prompt and separate file chips.
+        const text = n.textContent.trim();
+        if (!n.matches(queryBody) && !n.querySelector(queryBody)) {
+          const label = n.getAttribute('aria-label') || n.title;
+          if (action(text) || (action(label) && !n.querySelector('p,span,img') &&
+              !/展开|收起|折叠|expand|collapse/i.test(label))) return '';
+          const file = filename.exec(text.slice(0, 300))?.[0];
+          const fileButton = filename.test(label.slice(0, 300)) ||
+            (file && (n.dataset.url || n.dataset.downloadUrl || (file === text && !n.querySelector('p,span'))));
+          if (fileButton && !n.querySelector(fileCard)) return card(n);
+        }
+      }
       if (n.matches('.katex-display,.katex,math,[data-math],math-block,math-inline')) {
         const tex = n.querySelector('annotation[encoding="application/x-tex"]')?.textContent ||
           n.dataset.math || n.querySelector('[data-math]')?.dataset.math;
@@ -140,7 +168,7 @@ globalThis.threadPickDOM = (() => {
         return (n.querySelector('.katex-html') || n).textContent;
       }
       if (n.matches('pre,code-block,.cm-content')) return block(code(n, warnings));
-      if (tag === 'br') return '  \n';
+      if (tag === 'br') return query ? '\n' : '  \n';
       if (tag === 'hr') return block('---');
       if (tag === 'code') {
         const s = n.textContent, f = ticks(s, 1), pad = /^[` ]|[` ]$/.test(s) ? ' ' : '';
@@ -163,6 +191,7 @@ globalThis.threadPickDOM = (() => {
         }).join('\n'));
       }
       const text = children(n), s = text.trim();
+      if (query && n.matches('p,.query-text-line')) return text.endsWith('\n') ? text : text + '\n';
       if (tag === 'a') return link(n, s);
       if (/^h[1-6]$/.test(tag)) return block('#'.repeat(+tag[1]) + ' ' + s);
       if (tag === 'strong' || tag === 'b') return '**' + s + '**';
@@ -177,7 +206,7 @@ globalThis.threadPickDOM = (() => {
         if (line.trim() === fence) fence = '';
         return true;
       }
-      fence = line.match(/^\s*(`{3,})/)?.[1] || '';
+      fence = line.match(/^\s*(`{3,}|~{3,})/)?.[1] || '';
       const skip = blank && !line.trim();
       blank = !line.trim();
       return !skip;
@@ -189,7 +218,7 @@ globalThis.threadPickDOM = (() => {
     if (role === 'model' || role === 'assistant') return 'assistant';
     if (role === 'user') return 'user';
     if (role === 'system' || role === 'tool') return '';
-    if (n.matches('user-query,.user-query,.user-message,.query-text')) return 'user';
+    if (n.matches(queryBody)) return 'user';
     if (n.matches('model-response,.model-response,.assistant-message,message-content,.response-content')) return 'assistant';
     return '';
   }
