@@ -72,7 +72,7 @@ export function selectMessages(conv, options = {}) {
 
 export function report(conv, count) {
   const n = conv.messages.length;
-  const problems = [...conv.warnings];
+  const problems = [...new Set(conv.warnings)];
   if (conv.partial && !problems.length) problems.push('可能缺少历史消息，请核对首尾。');
   const summary = (conv.branches ? conv.branches.length + ' 条分支 · 当前分支 ' : '') +
     count + ' / ' + n + ' 条 · 来源：' + conv.source.toUpperCase() +

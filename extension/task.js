@@ -4,7 +4,7 @@ import { identify, validate, capture, toHTML, toMarkdown, download, openOutput,
 import { toNotionHTML } from './popup-html.js';
 import { canUse, EXPORT_FEATURES, PRESET_FEATURES, readEntitlements } from './entitlements.js';
 
-let active;
+let active, pageUrl;
 
 function progressPill(stop, dismiss, copy) {
   const host = document.createElement('div');
@@ -14,7 +14,8 @@ function progressPill(stop, dismiss, copy) {
   style.textContent = `
     section {display:flex;align-items:center;gap:10px;background:#152e31;color:white;
       padding:10px 14px;border-radius:20px;box-shadow:0 3px 20px #0003;font:13px/1.5 system-ui}
-    span {max-width:min(320px,55vw);max-height:120px;overflow:auto;white-space:pre-line;overflow-wrap:anywhere}
+    span {max-width:min(320px,55vw);max-height:min(96px,22vh);overflow:auto;overscroll-behavior:contain;
+      white-space:pre-line;overflow-wrap:anywhere;line-height:1.4}
     button {background:#ffffff1c;border:0;color:white;padding:5px 9px;border-radius:12px;cursor:pointer;white-space:nowrap}
     button:hover {background:#ffffff38}
     .busy::before {content:"";width:12px;height:12px;border-radius:50%;border:2px solid #9ce6cf;
@@ -62,7 +63,7 @@ export async function runExport({ target, format, options }, signal, progress) {
   if (!permitted(format, options, await readEntitlements())) throw Error('请激活 Pro 后重试。');
   check();
   const data = await capture(target, includeThinking, null, progress, {
-    ...options, signal, archive: format === 'zip', inspectOnly: format === 'inspect',
+    ...options, includeThinking: !!includeThinking, signal, archive: format === 'zip', inspectOnly: format === 'inspect',
   });
   check();
   if (data.error) throw Error(data.error);
@@ -115,6 +116,7 @@ export async function runExport({ target, format, options }, signal, progress) {
 export function start({ target, format, options, requestId }) {
   const actual = identify(location.href);
   if (!actual || actual.url !== target.url) return { error: '会话已切换，请重新打开扩展。' };
+  navigated();
   if (active?.state.running) return { error: '正在读取会话，请稍后再试。' };
   active?.dismiss();
   const controller = new AbortController();
@@ -162,8 +164,9 @@ export function start({ target, format, options, requestId }) {
     payload = copyData;
     Object.assign(state, result, { running: false, ready: !!payload });
     if (payload) cache();
-    const label = result.count ? (payload ? '可复制' : '导出完成') + ' · 共 ' + result.count + ' 条' : state.text;
-    pill.show(label + (state.warn && result.count ? '\n' + state.text : ''), false, !!payload);
+    const label = result.count && !state.warn ?
+      (payload ? '可复制' : '导出完成') + ' · 共 ' + result.count + ' 条' : state.text;
+    pill.show(label, false, !!payload);
     if (!payload && !state.warn) setTimeout(pill.remove, 4000);
   }).catch(error => {
     const stopped = controller.signal.aborted;
@@ -175,11 +178,19 @@ export function start({ target, format, options, requestId }) {
 }
 
 function navigated() {
-  if (active && identify(location.href)?.url !== active.state.url) active.dismiss();
+  // Status polling also calls this guard. Only a changed conversation invalidates the snapshot.
+  const url = identify(location.href)?.url;
+  if (pageUrl === url) return;
+  pageUrl = url;
+  globalThis.threadPickGemini?.clearCache?.();
+  if (active && url !== active.state.url) active.dismiss();
 }
 globalThis.navigation?.addEventListener('currententrychange', navigated);
 globalThis.addEventListener('popstate', navigated);
-globalThis.addEventListener('pagehide', () => active?.dismiss());
+globalThis.addEventListener('pagehide', () => {
+  globalThis.threadPickGemini?.clearCache?.();
+  active?.dismiss();
+});
 chrome.runtime.onMessage.addListener((msg, sender, respond) => {
   if (sender.id !== chrome.runtime.id || !msg.type?.startsWith('threadpick-export-')) return;
   navigated();

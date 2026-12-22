@@ -80,17 +80,21 @@ async function checkPopup(source, launch, unlocked) {
       if (url.origin !== origin) return route.abort();
       if (url.pathname === '/api/auth/session' || url.pathname.startsWith('/backend-api/')) {
         const headers = await req.allHeaders();
-        requests.push([url.pathname, headers.cookie, headers.authorization, headers.referer]);
-        return route.fulfill({ json: url.pathname.endsWith('/session') ? { accessToken: 'fixture-only' } :
+        assert.equal(headers.accept, 'application/json');
+        requests.push([url.pathname, headers.cookie, headers.authorization, headers.referer, headers['chatgpt-account-id']]);
+        return route.fulfill({ json: url.pathname.endsWith('/session') ? { accessToken: 'fixture-only', account: { id: 'demo-team' } } :
           url.pathname.endsWith('/original') ? original : demo });
       }
       if (!req.isNavigationRequest()) return route.abort();
       return route.fulfill({ contentType: 'text/html;charset=utf-8',
         headers: url.pathname === '/app/trusted' ? { 'Content-Security-Policy': "require-trusted-types-for 'script'" } : {},
         body:
-        '<title>Offline</title><main><user-query>问题<button><img alt="photo.png" ' +
+        '<title>Offline</title><main><aside aria-busy="true">导航</aside><div role="progressbar" style="height:2px"></div>' +
+        '<user-query><div role="button" aria-label="展开"><p>  ## 示例标题 </p><p>问题</p><p>| 甲 | 乙 |</p><p>|---|---|</p>' +
+        '<p>| 1 | 2 |</p><button>复制</button></div><button><img alt="photo.png" ' +
         'src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=">' +
-        '</button></user-query><model-response>' +
+        '</button>' + Array.from({ length: 11 }, (_, i) => '<button class="attachment-chip">样本' + i + '.zip</button>').join('') +
+        '</user-query><model-response>' +
         '<details><summary>Show thinking</summary>思考示例</details><message-content>回答</message-content>' +
         '</model-response></main><aside><canvas-editor>offline-canvas</canvas-editor></aside>' +
         '<script>window.fetch = () => { throw Error("page fetch"); }</script>' });
@@ -200,6 +204,8 @@ async function checkPopup(source, launch, unlocked) {
     let downloads = 0;
     tab.on('download', () => downloads++);
     if (unlocked) {
+      // Keep the synthetic page busy while closing and reopening the popup.
+      await tab.locator('main').evaluate(n => n.setAttribute('aria-busy', 'true'));
       await page.click('#md');
       await page.click('#export');
       await page.locator('#stop').waitFor();
@@ -212,6 +218,7 @@ async function checkPopup(source, launch, unlocked) {
       await page.click('#stop');
       await page.getByText('已停止导出').waitFor();
       assert.equal(downloads, 0);
+      await tab.locator('main').evaluate(n => n.removeAttribute('aria-busy'));
       await page.click('#zip');
       await page.click('#export');
       await page.locator('#stop').waitFor();
@@ -220,27 +227,41 @@ async function checkPopup(source, launch, unlocked) {
       const zip = readFileSync(await (await file).path());
       assert.equal(zip.readUInt32LE(), 0x04034b50);
       assert.ok(zip.includes('conversation.html') && zip.includes('manifest.json'));
+      assert.ok(zip.includes('11 个附件无页面直链') && !zip.includes('未取回 样本'));
       assert.ok(zip.includes('assets/01_photo.png') && zip.includes('assets/02_Canvas.txt') && zip.includes('offline-canvas'));
       assert.equal(downloads, 1);
       await page.goto(popup);
+      // Re-inject the packaged adapter via a fresh popup. A cache hit must not
+      // even temporarily move the reader's viewport.
+      await tab.evaluate(async () => {
+        document.querySelector('model-response').style.cssText = 'display:block;min-height:1300px';
+        scrollTo(0, 250);
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        window.movements = [];
+        addEventListener('scroll', () => window.movements.push(scrollY));
+      });
+      assert.match(await download('html'), /<h3>示例标题<\/h3>/);
+      assert.deepEqual(await tab.evaluate(() => [scrollY, ...window.movements]), [250]);
+      assert.equal(downloads, 2);
+      await tab.locator('message-content').evaluate(n => { n.textContent = '回答已更新'; });
       await page.click('#md');
       await page.click('#export');
       await page.locator('#stop').waitFor();
       const size = tab.viewportSize();
       await tab.mouse.click(size.width - 52, size.height - 38);
       await page.getByText('已停止导出').waitFor();
-      assert.equal(downloads, 1);
+      assert.equal(downloads, 2);
       console.log('PASS MV3 closed popup, progress recovery, stop without download, detached ZIP');
     }
     const html = await download('html');
     assert.match(html, /思考示例/);
     assert.match(html, /回答/);
     const pair = [
-      ['/api/auth/session', 'fixture=session', undefined, undefined],
-      ['/backend-api/conversation/' + demo.id, 'fixture=session', 'Bearer fixture-only', undefined],
+      ['/api/auth/session', 'fixture=session', undefined, undefined, undefined],
+      ['/backend-api/conversation/' + demo.id, 'fixture=session', 'Bearer fixture-only', undefined, 'demo-team'],
     ];
     assert.deepEqual(requests, [...pair, ...pair, ...pair, ...pair,
-      ['/backend-api/conversation/original', 'fixture=session', 'Bearer fixture-only', undefined]]);
+      ['/backend-api/conversation/original', 'fixture=session', 'Bearer fixture-only', undefined, 'demo-team']]);
     console.log('PASS MV3 popup: isolated fetch, scoped Bearer, branch selection, upstream HTML, Gemini and share controls');
     // The dock moves keyboard focus to Markdown in its closed shadow tree.
     await tab.evaluate(() => history.pushState(null, '', '/app/next'));
@@ -293,6 +314,9 @@ async function checkPopup(source, launch, unlocked) {
     await print.waitForSelector('article');
     await print.waitForFunction(() => document.title === 'Print called');
     assert.equal(await print.locator('article').count(), 2);
+    assert.equal(await print.locator('article.user table td').count(), 2);
+    assert.equal(await print.locator('article.user h3').innerText(), '示例标题');
+    assert.doesNotMatch(await print.locator('article.user').innerText(), /复制/);
     assert.equal(await print.locator('.print-bar button').isVisible(), true);
     await print.emulateMedia({ media: 'print', colorScheme: 'dark' });
     assert.equal(await print.locator('.print-bar').isVisible(), false);
