@@ -1,4 +1,4 @@
-import { validate, branchHeading, scopeLabel, diagnostics, formatBody, fileOverview } from './adapters/schema.js';
+import { validate, branchHeading, scopeLabel, diagnostics, formatBody, fileOverview, downloadSummary } from './adapters/schema.js';
 
 const escape = text => text.replaceAll('&', '&amp;').replaceAll('<', '&lt;')
   .replaceAll('>', '&gt;').replaceAll('"', '&quot;');
@@ -173,6 +173,7 @@ export function toHTML(conv, { includeThinking = false, notion = false } = {}) {
 <p>原会话 ${source ? '<a rel="noreferrer" href="' + escape(source) + '">' + escape(source) + '</a>' : ''}<br>导出时间 ${escape(conv.exportedAt)}</p>
 ${conv.branchLabel ? '<p>所选分支 · ' + escape(conv.branchLabel) + '</p>' : ''}
 ${lineage}
+${downloadSummary(conv) ? '<p>' + escape(downloadSummary(conv)) + '</p>' : ''}
 ${issues.map(s => '<p class="issue">需核对 · ' + escape(s) + '</p>').join('')}
 ${notes.map(s => '<p class="note">说明 · ' + escape(s) + '</p>').join('')}</header>`;
   const files = fileOverview(conv);

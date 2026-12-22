@@ -1789,6 +1789,145 @@ async function libraryFixture(rows, respond, zip = true) {
   return { conv, calls, pack };
 }
 
+test('Library ZIP recovers 71 distinct HTTP 200 envelopes using the conversation route and signed content', async () => {
+  const links = Array.from({ length: 71 }, (_, i) => '[sample' + i + '.zip](' + library('libfile_demo_' + i) + ')');
+  const { calls, pack } = await libraryFixture([
+    ['assistant', [links.join('\n')]], ['assistant', [links[0]]],
+  ], (u, init) => {
+    if (u.pathname === '/backend-api/estuary/content') {
+      assert.equal(init.headers, undefined);
+      assert.equal(init.credentials, 'same-origin');
+      return new Response(new Uint8Array([80, 75, 3, Number(u.searchParams.get('id'))]),
+        { headers: { 'Content-Type': 'application/zip' } });
+    }
+    if (u.pathname.endsWith('/download')) return json(200, { download_url: null, debug: 'omit' });
+    assert.equal(u.searchParams.get('conversation_id'), 'demo');
+    assert.equal(u.searchParams.get('inline'), 'false');
+    assert.equal(init.headers.Authorization, 'Bearer fixture');
+    const i = u.pathname.split('_').at(-1);
+    return json(200, { data: { file: { downloadUrl: '/backend-api/estuary/content?id=' + i + '&sig=omit' } } });
+  });
+  const { manifest, files, md, html } = await pack();
+  assert.equal(calls.length, 1 + 71 * 2);
+  const counts = { total: 71, downloaded: 71, failed: 0, successRate: 100 };
+  assert.deepEqual(manifest.downloadStats, { ...counts, noAddress: 0, library: counts });
+  assert.equal(manifest.failed.length, 0);
+  assert.deepEqual(manifest.files[2].messageIndices, [1, 2]);
+  assert.equal(manifest.files.length, 73);
+  manifest.files.slice(2).forEach((f, i) => assert.equal(files.get(f.path)[3], i));
+  for (const doc of [md, html]) assert.ok(doc.includes('附件已打包 71 / 71（100%）') && doc.includes('Library 71 / 71'));
+  const raw = files.get(manifest.downloadDiagnostics.path);
+  assert.equal(manifest.downloadDiagnostics.sha256, Buffer.from(await crypto.subtle.digest('SHA-256', raw)).toString('hex'));
+  assert.doesNotMatch(raw.toString(), /libfile_|sample|fixture|demo|omit|https?:|sig=|debug|Bearer|chatgpt/i);
+  const trace = JSON.parse(raw);
+  assert.deepEqual(trace.stats, manifest.downloadStats);
+  assert.equal(trace.files.length, 71);
+  assert.deepEqual(trace.files[0].attempts.map(a => [a.endpoint, a.status, a.outcome]),
+    [['file', 200, '文件下载地址为空'], ['conversation-file', 200, 'url'], ['content', 200, 'bytes']]);
+});
+
+test('Library diagnostics separate application errors, malformed JSON and blocked addresses without response data', async () => {
+  for (const [response, reason] of [
+    [() => json(200, { success: false, error: 'private-value', download_url: '/files/omit' }), '下载接口返回错误状态'],
+    [() => json(200, { 'private-key': 'private-value', data: { message: 'private-message' } }), '未返回文件下载地址'],
+    [() => new Response('{"private-key":', { headers: { 'Content-Type': 'application/private-type' } }), '文件元数据 JSON 不完整'],
+    [() => json(200, { result: { url: '/private-path?sig=private-value' } }), '非资源地址'],
+    [() => json(200, { download_url: 'https://files.oaiusercontent.com.evil.invalid/private-value' }), '跨域或不支持的地址'],
+  ]) {
+    const { calls, pack } = await libraryFixture([['assistant', ['[sample.sh](' + library('libfile_demo') + ')']]], response);
+    const { manifest, files, bytes } = await pack();
+    assert.equal(manifest.failed[0].reason, reason);
+    assert.equal(manifest.downloadStats.library.failed, 1);
+    assert.equal(manifest.downloadStats.successRate, 0);
+    assert.equal(manifest.files.length, 2);
+    assert.equal(calls.length, 3);
+    assert.ok(calls.every(c => c.url.pathname.startsWith('/backend-api/files/')));
+    const raw = files.get('download-diagnostics.json').toString();
+    assert.doesNotMatch(raw, /sample|demo|libfile|chatgpt|fixture|https?:|sig=/i);
+    assert.doesNotMatch(bytes.toString(), /private-|evil\.invalid/);
+    const attempts = JSON.parse(raw).files[0].attempts;
+    assert.equal(attempts.filter(a => a.status === 200).length, 3);
+    assert.ok(attempts.some(a => a.outcome === reason));
+  }
+});
+
+test('Library ZIP uses only explicit backing IDs and de-duplicates a referenced upload across turns', async () => {
+  const { calls, pack } = await libraryFixture([
+    ['assistant', ['[sheet.xlsx](' + library('libfile_sheet') + ')']],
+    ['user', ['Q'], { attachments: [{ id: 'file_backing', name: 'sheet.xlsx' }] }],
+    ['assistant', ['A'], { content_references: [{ name: 'sheet.xlsx', library_file_id: 'libfile_sheet', file_id: 'file_backing' }] }],
+    ['user', ['Q'], { attachments: [{ name: 'sheet.xlsx' }] }],
+  ], u => u.pathname === '/backend-api/files/file_backing/download' ?
+    json(200, { result: { links: { download: { href: '/files/demo' } } } }) : new Response('sheet', {
+      headers: { 'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' },
+    }));
+  const { manifest, html } = await pack();
+  assert.deepEqual(calls.map(c => c.url.pathname), ['/backend-api/files/file_backing/download', '/files/demo']);
+  assert.equal(manifest.files.length, 3);
+  assert.equal(manifest.files[2].fileId, 'libfile_sheet');
+  assert.deepEqual(manifest.files[2].messageIndices, [1, 2, 3]);
+  assert.equal(manifest.failed.length, 1);
+  assert.equal(manifest.failed[0].name, 'sheet.xlsx');
+  assert.equal(manifest.failed[0].possibleDuplicateOfMessage, 3);
+  assert.equal(manifest.downloadStats.noAddress, 1);
+  assert.equal(manifest.downloadStats.successRate, 50);
+  assert.equal(manifest.partial, false);
+  assert.equal(new JSDOM(html).window.document.querySelectorAll('.file-overview tbody tr').length, 1);
+});
+
+test('Library ZIP follows a returned file_id once and preserves content failures over later metadata errors', async () => {
+  const { pack, calls } = await libraryFixture([['assistant', [library('libfile_demo')]]], u => {
+    if (u.pathname.includes('libfile_')) return json(200, { data: { file_id: 'file_generated' } });
+    if (u.pathname.endsWith('/download')) return json(200, { signed_url: '/files/demo' });
+    if (u.pathname === '/files/demo') return json(404, { detail: 'omit' });
+    return json(200, { file_id: 'file_unrelated' });
+  });
+  const { manifest, files } = await pack();
+  assert.equal(manifest.failed[0].status, 404);
+  assert.equal(manifest.failed[0].reason, 'HTTP 404');
+  assert.ok(!calls.some(c => c.url.pathname.includes('unrelated')));
+  assert.ok(JSON.parse(files.get('download-diagnostics.json')).files[0].attempts.some(a => a.outcome === 'file-id'));
+});
+
+test('Library ZIP stops metadata requests after rate limiting while accounting for every unique file', async () => {
+  const { calls, pack } = await libraryFixture([['assistant', [[library('libfile_one'), library('libfile_two')].join('\n')]]],
+    () => json(429, { detail: 'omit' }));
+  const { manifest, files } = await pack();
+  assert.equal(calls.length, 1);
+  assert.equal(manifest.failed.length, 2);
+  assert.equal(manifest.downloadStats.library.failed, 2);
+  assert.equal(JSON.parse(files.get('download-diagnostics.json')).files[1].attempts[0].outcome, 'skipped');
+});
+
+test('ChatGPT ZIP pairs sediment pointers with named PNG files and suppresses unresolved generic previews', async () => {
+  const image = asset_pointer => ({ content_type: 'image_asset_pointer', asset_pointer });
+  const { pack, calls } = await libraryFixture([
+    ['user', [image('sediment://file_image')], { attachments: [{ id: 'file_image', name: 'sample.png' }] }],
+    ['user', [image('opaque-preview')], { attachments: [{ name: 'preview.png', id: 'opaque-upload' }] }],
+  ], () => new Response('image', { headers: { 'content-type': 'image/png' } }));
+  const { manifest } = await pack();
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url.pathname, '/backend-api/files/file_image/download');
+  assert.equal(manifest.files[2].name, 'sample.png');
+  assert.deepEqual(manifest.failed.map(f => f.name), ['preview.png']);
+  assert.equal(manifest.downloadStats.total, 2);
+  assert.equal(manifest.downloadStats.failed, manifest.failed.length);
+  assert.match(manifest.notes[0], /另有 1 个附件/);
+});
+
+test('Library ZIP accepts wrapped file URLs but rejects disguised JSON at the content step', async () => {
+  for (const data of ['/files/demo', { download_url: { url: '/files/demo' } }]) {
+    const { pack } = await libraryFixture([['assistant', ['[sample.zip](' + library('libfile_demo') + ')']]],
+      u => u.pathname === '/files/demo' ? new Response('{"status":"error","message":"omit"}',
+        { headers: { 'content-type': 'application/octet-stream' } }) : json(200, { data }));
+    const { files, bytes, manifest } = await pack();
+    assert.equal(manifest.failed[0].reason, '响应不是可用文件');
+    assert.equal(manifest.downloadStats.downloaded, 0);
+    assert.equal(JSON.parse(files.get('download-diagnostics.json')).files[0].attempts[1].endpoint, 'content');
+    assert.doesNotMatch(bytes.toString(), /omit/);
+  }
+});
+
 test('Library merges absolute, relative, citation and structured links, preserving filtered message numbers', async () => {
   const url = library('libfile_demo');
   const { conv, calls } = await libraryFixture([

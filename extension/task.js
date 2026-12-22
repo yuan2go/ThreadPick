@@ -1,7 +1,7 @@
 // One module instance per top-frame isolated world. No ports or popup heartbeat.
 import { identify, validate, capture, toHTML, toMarkdown, download, openOutput,
   report, selectMessages, roundCount, writeClipboard } from './export.js';
-import { diagnostics } from './adapters/schema.js';
+import { diagnostics, downloadSummary } from './adapters/schema.js';
 import { toNotionHTML } from './popup-html.js';
 import { canUse, EXPORT_FEATURES, PRESET_FEATURES, readEntitlements } from './entitlements.js';
 
@@ -122,7 +122,9 @@ export async function runExport({ target, format, options }, signal, progress) {
     selected.source.toUpperCase() + (selected.filtered ? ' · 已筛选' : '') +
     (selected.branches ? ' · 共 ' + selected.branches.length + ' 条分支，统计当前分支' : '') +
     (selected.lineage ? ' · 上游 ' + (selected.lineage.length - 1) + ' 层' : '');
-  return { stats, count, payload, text, warn, issues, notes };
+  const summary = downloadSummary(selected);
+  if (summary) stats.downloadStats = selected.downloadStats;
+  return { stats, count, payload, text: summary ? text + '\n' + summary : text, warn, issues, notes };
 }
 
 export function start({ target, format, options, requestId }) {
@@ -176,7 +178,7 @@ export function start({ target, format, options, requestId }) {
     payload = copyData;
     Object.assign(state, result, { running: false, ready: !!payload });
     if (payload) cache();
-    const label = result.count && !state.warn ?
+    const label = result.count && !state.warn && !result.stats.downloadStats ?
       (payload ? '导出完成（完整）· 可复制' : '导出完成（完整）') + ' · 共 ' + result.count + ' 条' : state.text;
     pill.show(label, false, !!payload, state.notes);
     if (!payload && !state.warn) setTimeout(pill.remove, state.notes?.length ? 9000 : 4000);

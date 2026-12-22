@@ -42,7 +42,11 @@ docker compose up -d --build --wait
 
 Gemini 会逐批保存页面可见的消息，按消息 ID 或可确认的重叠正文核对相邻批次。没有可靠重叠或内容冲突时停止导出。ChatGPT 降级、加载超限或检测到内容缺失时，文件名会带「待核对」，Markdown 索引也会标记为部分稿。在会话页右下角或重新打开的弹窗中点击「停止」可以取消导出。刷新、关闭原会话页或切换会话也会中断任务。复制完成前若关闭弹窗，可点击页内的「一键复制」。复制内容仅在内存中暂存，关闭提示、开启新任务或离开会话后清除。
 
-选择「完整归档 (.zip)」后解压整个目录，打开 conversation.html 或 conversation.md。图片、附件与可读的 Canvas 文本保存在 assets/，manifest.json 列出文件大小、SHA-256 和未取回原因。仅尝试同源资源、同源 Blob 和 Data URL，不跟随重定向。Canvas 源码按文本保存。单个资源最多 15 MiB，整包最多 100 MiB。跨域、链接失效、只有文件名或超限时保留占位，请根据清单核对并单独保存缺失的文件。
+选择「完整归档 (.zip)」后解压整个目录，打开 conversation.html 或 conversation.md。图片、附件与可读的 Canvas 文本保存在 assets/，manifest.json 列出文件大小、SHA-256 和未取回原因。支持同源资源、同源 Blob 和 Data URL。ChatGPT API 归档还会尝试平台提供的 `oaiusercontent.com` HTTPS 文件地址，跨域请求不携带登录凭据，受浏览器 CORS 限制。所有文件请求均不跟随重定向。Canvas 源码按文本保存。单个资源最多 15 MiB，整包最多 100 MiB。跨域受限、链接失效、只有文件名或超限时保留占位，请根据清单核对并单独保存缺失的文件。
+
+归档中的 `manifest.json` 用 `downloadStats` 统计去重后的附件总数、已打包数、未打包数和成功率，另列 Library 子集。无地址占位计入未打包，单独显示为说明。相邻轮次只有文件名相同的重新上传件会标记 `possibleDuplicateOfMessage`，不会据此认定已下载。消息条数与附件下载数分别核算。
+
+ChatGPT 接口归档有附件时，排查下载问题可单独提供解压出的 `download-diagnostics.json`。它只记录版本、统计、文件序号和类别、各次请求的接口类型、状态、响应类型、预设字段和处理结果。不要分享整个归档或 `manifest.json`，其中含有私人信息。
 
 弹窗直接下载的离线 HTML 禁用脚本和远程资源。Markdown 保留原始消息正文，其中可能包含隐私信息、代码及外部链接，分享前请检查并使用禁止自动加载远程内容的阅读器。
 

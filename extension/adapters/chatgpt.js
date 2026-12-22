@@ -6,7 +6,7 @@ globalThis.threadPickChatGPT = (() => {
 
   function isMedia(part) {
     return part?.asset_pointer || part?.assetPointer || part?.file_id || part?.fileId ||
-      part?.download_url || part?.sandbox_path ||
+      part?.download_url || part?.downloadUrl || part?.library_file_id || part?.libraryFileId || part?.sandbox_path ||
       /image|audio|video/.test(part?.content_type || part?.type);
   }
 
@@ -127,7 +127,7 @@ globalThis.threadPickChatGPT = (() => {
     return new Map(readNodes(nodes, new Set()).filter(m => m.id && m.media).map(m => [m.id, m]));
   }
 
-  const fileIdPattern = /^(?:libfile_|file-)[A-Za-z0-9_-]{1,180}$/;
+  const fileIdPattern = /^(?:libfile_|file[_-])[A-Za-z0-9_-]{1,180}$/;
   const tidyTitle = title => typeof title === 'string' ? title.replace(/\s+/g, ' ').trim() : '';
   function libraryId(value) {
     if (typeof value !== 'string' || !/^(?:https:\/\/chatgpt\.com)?\/library\?/i.test(value)) return;
@@ -152,11 +152,11 @@ globalThis.threadPickChatGPT = (() => {
     function visit(value, depth) {
       if (!value || depth > 6 || typeof value !== 'object') return;
       if (Array.isArray(value)) { for (const item of value) visit(item, depth + 1); return; }
-      const id = libraryId(value.url) || libraryId(value.library_url) || libraryId(value.download_url);
+      const id = libraryId(value.url) || libraryId(value.library_url) || libraryId(value.download_url || value.downloadUrl);
       const path = sandboxPath(value.sandbox_path || value.url);
       if (id || path || value.file_id || value.fileId || value.asset_pointer || value.assetPointer ||
-          value.download_url || fileIdPattern.test(value.id)) {
-        files.push({ ...value, file_id: id || value.file_id, sandbox_path: path, messageId });
+          value.download_url || value.downloadUrl || value.library_file_id || value.libraryFileId || fileIdPattern.test(value.id)) {
+        files.push({ ...value, sandbox_path: path, messageId });
       }
       for (const key of ['items', 'files', 'attachments', 'assets', 'parts', 'content_references',
         'citations', 'metadata', 'result', 'output', 'file', 'content']) visit(value[key], depth + 1);
@@ -210,19 +210,28 @@ globalThis.threadPickChatGPT = (() => {
     const imageName = /\.(?:png|jpe?g|webp|gif|avif|bmp|heic)$/i;
     const generic = name => !name || ['媒体', '未命名文件', '图片'].includes(name);
     function add(item, source, preview = false, attachment = false) {
-      const ids = [source?.file_id, source?.fileId, source?.id, source?.asset_pointer, source?.assetPointer]
-        .filter(v => typeof v === 'string' && v.trim()).map(v => v.trim().replace(/^file-service:\/\//, ''));
-      const fromLink = libraryId(source?.url) || libraryId(source?.download_url) || libraryId(source?.library_url);
-      if (fromLink) ids.unshift(fromLink);
-      const fileId = ids.find(id => fileIdPattern.test(id));
+      const fromLink = libraryId(source?.url) || libraryId(source?.download_url || source?.downloadUrl) ||
+        libraryId(source?.library_url);
+      const ids = [fromLink, source?.library_file_id, source?.libraryFileId, source?.file_id, source?.fileId,
+        source?.asset_pointer, source?.assetPointer, source?.id]
+        .filter(v => typeof v === 'string' && v.trim()).map(v => v.trim().replace(/^(?:file-service|sediment):\/\//, ''));
+      const valid = ids.filter(id => fileIdPattern.test(id));
+      const fileId = valid.find(id => id.startsWith('libfile_')) || valid[0];
+      const downloadId = valid.find(id => /^file[_-]/.test(id));
       const path = sandboxPath(source?.sandbox_path || source?.url);
       if (libraryId(item.src) || sandboxPath(item.src)) delete item.src;
-      if (fileId) item.fileId = fileId;
+      if (fileId) Object.assign(item, { fileId, conversationId });
+      if (downloadId && downloadId !== fileId) item.downloadId = downloadId;
       if (path) Object.assign(item, { sandboxPath: path, conversationId, messageId: source.messageId || row.id });
       if (fileId && (fromLink || fileId.startsWith('libfile_'))) item.libraryUrl = libraryUrl(fileId);
       const src = item.src;
-      let group = groups.find(g => fileId && g.item.fileId ? fileId === g.item.fileId :
-        ids.some(id => g.ids.has(id)) || (src && g.item.src === src) || (path && g.item.sandboxPath === path));
+      let group = groups.find(g => {
+        if (fileId && g.item.fileId) {
+          if (fileId.startsWith('libfile_') && g.item.fileId.startsWith('libfile_')) return fileId === g.item.fileId;
+          return valid.some(id => g.ids.has(id));
+        }
+        return ids.some(id => g.ids.has(id)) || (src && g.item.src === src) || (path && g.item.sandboxPath === path);
+      });
       if (!group && !generic(item.name)) {
         group = groups.find(g => g.item.name === item.name && (!ids.length || !g.ids.size) &&
           (!src || !g.item.src) && !(preview && g.preview));
@@ -240,30 +249,34 @@ globalThis.threadPickChatGPT = (() => {
       group.attachment ||= attachment;
       if ((generic(group.item.name) || (/\.\w+$/.test(item.name) && !/\.\w+$/.test(group.item.name))) &&
           !generic(item.name)) group.item.name = item.name;
-      if (item.fileId) group.item.fileId ||= item.fileId;
+      if (fileId) {
+        if (!group.item.fileId || fileId.startsWith('libfile_')) group.item.fileId = fileId;
+        group.item.conversationId = conversationId;
+        if (item.downloadId) group.item.downloadId = item.downloadId;
+      }
       if (item.libraryUrl) group.item.libraryUrl = item.libraryUrl;
       if (path && !group.item.sandboxPath) Object.assign(group.item, { sandboxPath: path, conversationId, messageId: item.messageId });
-      if (src && (source?.download_url || !group.item.src)) group.item.src = src;
+      if (src && (source?.download_url || source?.downloadUrl || !group.item.src)) group.item.src = src;
       if (item.generated) group.item.generated = true;
       if (item.kind === 'image') group.item.kind = 'image';
     }
     for (const [i, name] of (row.attachments || []).entries()) {
       const file = files[i];
       const image = /^image\//.test(file?.mime_type) || imageName.test(name);
-      add({ kind: image ? 'image' : 'file', name, src: file?.download_url || file?.url }, file, false, true);
+      add({ kind: image ? 'image' : 'file', name, src: file?.download_url || file?.downloadUrl || file?.url }, file, false, true);
     }
     for (const part of parts) {
       const type = part?.content_type || part?.type;
       if (!isMedia(part)) continue;
-      const src = part.download_url || part.url || part.image_url?.url;
+      const src = part.download_url || part.downloadUrl || part.url || part.image_url?.url;
       add({ name: part.name || part.filename || part.file_name || part.alt || '媒体',
-        kind: /image/.test(type) ? 'image' : 'file', src, generated: !!part.download_url }, part);
+        kind: /image/.test(type) ? 'image' : 'file', src, generated: !!(part.download_url || part.downloadUrl) }, part);
     }
     for (const ref of refs) {
       const name = [ref.name, ref.filename, ref.file_name, ref.title, ref.sandbox_path?.split('/').pop()]
         .find(v => typeof v === 'string' && v.trim() && !/^(?:https?:|sandbox:|data:|blob:)/i.test(v));
       const image = /image/.test(ref.content_type || ref.type || ref.mime_type) || imageName.test(name);
-      add({ name: name || '媒体', kind: image ? 'image' : 'file', src: ref.download_url || ref.url,
+      add({ name: name || '媒体', kind: image ? 'image' : 'file', src: ref.download_url || ref.downloadUrl || ref.url,
         generated: true }, ref);
     }
     if (visible?.role === row.role) {
@@ -273,11 +286,11 @@ globalThis.threadPickChatGPT = (() => {
       (item.kind === 'image' || /\.(?:mp[34]|wav|mov|webm|ogg)$/i.test(item.name)));
     let anonymous = false;
     const media = [], names = new Set();
-    for (const { item, ids, attachment } of groups) {
+    for (const { item, attachment } of groups) {
       if (generic(item.name) && (item.fileId || item.sandboxPath)) {
         item.name = item.sandboxPath?.split('/').pop() || (item.libraryUrl ? '下载文件' : '媒体');
       }
-      if (item.name === '媒体' && !ids.size && !item.src && !item.sandboxPath) {
+      if (item.name === '媒体' && !item.fileId && !item.src && !item.sandboxPath) {
         if (named || anonymous) continue;
         anonymous = true;
       }

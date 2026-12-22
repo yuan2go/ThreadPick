@@ -27,7 +27,7 @@ const validAssets = assets => assets === undefined || (Array.isArray(assets) && 
 const validRefs = m => m.fileRefs === undefined || (Array.isArray(m.fileRefs) && m.fileRefs.every(ref =>
   nonempty(ref?.name) && (ref.path === undefined || m.assets?.some(a => a.path === ref.path)) &&
   (ref.url === undefined || (string(ref.url) &&
-    /^https:\/\/(?:chatgpt\.com\/library\?file_id=(?:file-|libfile_)[\w-]{1,180}|(?:chatgpt\.com|chat\.openai\.com)\/(?:files|assets)\/[\w./-]+)$/.test(ref.url)))));
+    /^https:\/\/(?:chatgpt\.com\/library\?file_id=(?:file[_-]|libfile_)[\w-]{1,180}|(?:chatgpt\.com|chat\.openai\.com)\/(?:files|assets)\/[\w./-]+)$/.test(ref.url)))));
 const validMessages = rows => Array.isArray(rows) && rows.every(m =>
   ['user', 'assistant'].includes(m?.role) && nonempty(m.id) && string(m.content) &&
   (m.layerStart === undefined || nonempty(m.layerStart)) &&
@@ -156,6 +156,14 @@ export function diagnostics(conv) {
   return { issues, notes, partial: issues.length > 0 };
 }
 
+export function downloadSummary({ downloadStats: stats }) {
+  if (!stats?.total) return '';
+  const { total, downloaded, failed, noAddress, successRate, library } = stats;
+  return '附件已打包 ' + downloaded + ' / ' + total + '（' + successRate + '%）· 未打包 ' + failed +
+    (noAddress ? '（含无地址 ' + noAddress + '）' : '') +
+    (library.total ? ' · Library ' + library.downloaded + ' / ' + library.total : '');
+}
+
 // Resolve links from the exported rows, so filtering never exposes filenames
 // from omitted rounds. Only validated archive paths can be rendered locally.
 export function fileOverview(conv) {
@@ -270,6 +278,7 @@ export function toMarkdown(conv, { includeThinking = false, indexed = false, pre
       label(layer.title) + '（' + layer.messageCount + ' 条）').join(' → ') + '\n';
   }
 
+  if (downloadSummary(conv)) md += '\n> ' + downloadSummary(conv) + '\n';
   const files = fileOverview(conv);
   if (files.length) {
     md += '\n## 会话文件与附件总览\n\n| 文件名 | 所属消息 | 链接 |\n| --- | --- | --- |\n';

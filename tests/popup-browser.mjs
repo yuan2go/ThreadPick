@@ -34,7 +34,7 @@ export async function popupBrowser(source, launch) {
 async function checkPopup(source, launch, unlocked) {
   const temp = mkdtempSync(join(tmpdir(), 'threadpick-popup-'));
   const path = join(temp, 'extension');
-  const origin = 'http://127.0.0.1:18736';
+  const origin = 'https://127.0.0.1:18736';
   const demo = JSON.parse(readFileSync('frontend/sample.json', 'utf8'));
   demo.parent_conversation_id = 'original';
   demo.mapping.answer.message.content.parts.push('[sample.zip](/library?file_id=libfile_demo)');
@@ -55,14 +55,15 @@ async function checkPopup(source, launch, unlocked) {
     };
     edit('manifest.json', s => {
       const manifest = JSON.parse(s);
-      const local = ['http://127.0.0.1/*'];
+      const local = ['https://127.0.0.1/*'];
       manifest.content_scripts[0].matches = manifest.web_accessible_resources[0].matches = local;
       return JSON.stringify({ ...manifest, host_permissions: local });
     });
+    edit('archive.js', s => s.replace('https://chatgpt.com', origin));
     edit('adapters/schema.js', s => s.replace('https://chatgpt.com', origin).replace('https://gemini.google.com', origin));
     if (!unlocked) edit('entitlements.js', s => s.replace('unlockAll: true', 'unlockAll: false'));
     // Open popup.html as a separate extension tab, pointing at the synthetic tab.
-    edit('popup.js', s => s.replaceAll('active: true, currentWindow: true', "url: 'http://127.0.0.1/*'"));
+    edit('popup.js', s => s.replaceAll('active: true, currentWindow: true', "url: 'https://127.0.0.1/*'"));
     ctx = await chromium.launchPersistentContext('', {
       ...launch, headless: true, ignoreDefaultArgs: ['--disable-extensions'],
       args: ['--disable-extensions-except=' + path, '--load-extension=' + path],
@@ -85,9 +86,9 @@ async function checkPopup(source, launch, unlocked) {
         assert.equal(headers['chatgpt-account-id'], 'demo-team');
         assert.equal(headers.cookie, 'fixture=session');
         assert.equal(headers.referer, undefined);
-        return route.fulfill({ json: { download_url: '/files/sample?sig=temporary-only' } });
+        return route.fulfill({ json: { data: { downloadUrl: '/backend-api/estuary/content?id=sample&sig=temporary-only' } } });
       }
-      if (url.pathname === '/files/sample') {
+      if (url.pathname === '/backend-api/estuary/content') {
         const headers = await req.allHeaders();
         assert.equal(headers.authorization, undefined);
         assert.equal(headers['chatgpt-account-id'], undefined);
@@ -198,9 +199,11 @@ async function checkPopup(source, launch, unlocked) {
     assert.ok(md.includes('会话文件与附件总览') && md.includes('https://chatgpt.com/library?file_id=libfile_demo'));
     if (unlocked) {
       const bundle = await download('zip');
+      await page.locator('#status').filter({ hasText: 'Library 1 / 1' }).waitFor();
       assert.match(bundle, /assets\/01_sample\.zip/);
       assert.match(bundle, /offline-sample-bytes/);
       assert.match(bundle, /在线原链/);
+      assert.ok(bundle.includes('download-diagnostics.json') && bundle.includes('Library 1 / 1'));
       assert.doesNotMatch(bundle, /fixture-only|temporary-only|demo-team/);
       console.log('PASS MV3 Library: scoped metadata fetch, file download, local and online links');
     }
