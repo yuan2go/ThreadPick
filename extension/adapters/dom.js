@@ -4,7 +4,7 @@ globalThis.threadPickDOM = (() => {
   const hidden = '[hidden],[aria-hidden="true"],.sr-only,.cdk-visually-hidden,[inert],' +
     '[data-message-author-role="system"],[data-message-author-role="tool"],[data-channel="analysis"]';
   const controls = 'button,[role="button"]';
-  const queryBody = 'user-query,user-query-content,.user-query,.user-message,.query-text,.query-text-line';
+  const queryBody = 'user-query,user-query-content,.user-query,.user-message,.query-text,.query-text-line,[data-role="user"]';
   const action = text =>
     /^(?:复制|编辑|朗读|点赞|点踩|重试|更多|分享|展开|收起|折叠|显示更多|显示更少)(?:代码|消息|提示词|问题|全文|内容|选项)?$/.test(text) ||
     /^(?:copy|edit|read aloud|like|dislike|retry|more|share|expand|collapse|show more|show less)(?: (?:prompt|message|text|options|code))?$/i.test(text);
@@ -21,13 +21,17 @@ globalThis.threadPickDOM = (() => {
     return style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse';
   }
 
+  function bareLink(n, label) {
+    const visible = label.trim().replace(/\/$/, ''), href = n.href.replace(/\/$/, '');
+    return visible === href || 'https://' + visible === href;
+  }
+
   function link(n, label) {
     const fallback = label.replace(/[[\]]/g, '\\$&');
     if (!n.hasAttribute('href') || !/^https?:$/.test(n.protocol)) return fallback;
     const url = new URL(n.href);
     const sensitive = /^(?:sig|signature|token|access_token|id_token|auth|key|api_key|x-amz-signature|x-goog-signature)$/i;
-    const visible = label.trim().replace(/\/$/, ''), href = url.href.replace(/\/$/, '');
-    const bare = visible === href || 'https://' + visible === href;
+    const bare = bareLink(n, label);
     if (url.username || url.password || /^(?:files\.oaiusercontent\.com|.*\.blob\.core\.windows\.net)$/i.test(url.hostname) ||
         [url.searchParams, new URLSearchParams(url.hash.slice(1))].some(params =>
           Array.from(params.keys()).some(key => sensitive.test(key)))) {
@@ -122,7 +126,8 @@ globalThis.threadPickDOM = (() => {
         // Ignore markup whitespace between wrappers, never indentation inside a line.
         if (query && !n.nodeValue.trim() && (n.previousSibling?.matches?.('p,.query-text-line') ||
             n.nextSibling?.matches?.('p,.query-text-line'))) return '';
-        return n.nodeValue.replace(/</g, '&lt;').replace(/>/g, '&gt;');
+        // Pasted fences may span many sibling elements. Escape prose after joining.
+        return query ? n.nodeValue : escapeText(n.nodeValue);
       }
       if (n.nodeType !== 1 || excluded.has(n) || n.matches(noise) ||
           (n !== root && (n.matches(hidden) || invisible(n)))) return '';
@@ -143,7 +148,7 @@ globalThis.threadPickDOM = (() => {
       }
       if (tag === 'img') return image(n);
       if (n.matches(fileCard) ||
-          (tag === 'a' && !/^https?:\/\//i.test(n.textContent.trim()) &&
+          (tag === 'a' && !bareLink(n, n.textContent) && !/^https?:\/\//i.test(n.textContent.trim()) &&
            filename.test(n.textContent.slice(0, 300)) && /^(?:data:|blob:|https?:)/.test(n.href))) return card(n);
       if (n.matches(controls)) {
         if (!query) return card(n);
@@ -151,14 +156,18 @@ globalThis.threadPickDOM = (() => {
         const text = n.textContent.trim();
         if (!n.matches(queryBody) && !n.querySelector(queryBody)) {
           const label = n.getAttribute('aria-label') || n.title;
-          if (action(text) || (action(label) && !n.querySelector('p,span,img') &&
+          if (action(text) || (action(label) && !n.querySelector('img') &&
               !/展开|收起|折叠|expand|collapse/i.test(label))) return '';
           const file = filename.exec(text.slice(0, 300))?.[0];
           const fileButton = filename.test(label.slice(0, 300)) ||
-            (file && (n.dataset.url || n.dataset.downloadUrl || (file === text && !n.querySelector('p,span'))));
+            (file && (n.dataset.url || n.dataset.downloadUrl ||
+              (tag === 'button' && file === text && !/\s/.test(text) && !n.querySelector('p,span'))));
           if (fileButton && !n.querySelector(fileCard)) return card(n);
         }
       }
+      if (query && tag === 'span' && /^(展开|折叠|收起|显示更多|显示更少|show more|show less|expand|collapse)$/i.test(n.textContent.trim()) &&
+          !n.closest('.query-text,.query-text-line') && n.parentElement?.matches(controls) &&
+          n.parentElement.querySelector('.query-text,.query-text-line')) return '';
       if (n.matches('.katex-display,.katex,math,[data-math],math-block,math-inline')) {
         const tex = n.querySelector('annotation[encoding="application/x-tex"]')?.textContent ||
           n.dataset.math || n.querySelector('[data-math]')?.dataset.math;
@@ -201,16 +210,58 @@ globalThis.threadPickDOM = (() => {
     }
     // Collapse spacing introduced by nested blocks, preserving blank lines inside fences.
     let fence = '', blank = false;
-    return walk(root).trim().split('\n').filter(line => {
+    const lines = [];
+    for (let line of walk(root).trim().split('\n')) {
       if (fence) {
-        if (line.trim() === fence) fence = '';
-        return true;
+        if (line.trim() === fence) {
+          fence = '';
+          line = line.trim();
+        }
+        lines.push(line);
+        continue;
       }
+      if (query) line = escapeText(listLine.test(line) ? line.trimEnd() : line.trim());
       fence = line.match(/^\s*(`{3,}|~{3,})/)?.[1] || '';
-      const skip = blank && !line.trim();
+      if (!blank || line.trim()) lines.push(line);
       blank = !line.trim();
-      return !skip;
-    }).join('\n');
+    }
+    return lines.join('\n');
+  }
+
+  const escapeText = text => text.replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const listLine = /^\s+(?:[-*+]|\d+[.)])\s+/;
+
+  function fallbackPrompt(node) {
+    // A detached clone has no computed visibility. Check the live counterparts
+    // before stripping UI and hidden subtrees, without touching the page.
+    // An inert document prevents cloned images from initiating requests.
+    const clone = document.implementation.createHTMLDocument('').importNode(node, true);
+    const links = [];
+    const originals = node.querySelectorAll('*');
+    clone.querySelectorAll('*').forEach((copy, i) => {
+      if (!clone.contains(copy)) return;
+      const el = originals[i];
+      if (el.matches(hidden + ',' + thinking + ',svg,mat-icon,script,style,template,textarea,input,nav,aside,' +
+          '[data-testid="message-actions"],.response-actions') || invisible(el)) {
+        copy.remove();
+      } else if (el.matches(controls) && !el.matches(queryBody) && !el.querySelector(queryBody) &&
+          (action(el.getAttribute('aria-label') || el.title) || action(el.textContent.trim()))) {
+        copy.remove();
+      } else if (el.matches('a[href]')) {
+        links.push([el, copy]);
+      } else if (el.localName === 'br') {
+        copy.replaceWith('\n');
+      } else if (el.matches('p,.query-text-line')) {
+        copy.append('\n');
+      }
+    });
+    // Apply the same signed-link policy after hidden descendants are gone.
+    for (const [el, anchor] of links) {
+      if (clone.contains(anchor) && link(el, anchor.textContent.trim()) === '〔临时链接〕') {
+        anchor.textContent = '〔临时链接〕';
+      }
+    }
+    return escapeText(clone.textContent.trim());
   }
 
   function roleOf(n) {
@@ -253,7 +304,11 @@ globalThis.threadPickDOM = (() => {
         .filter(n => !Array.from(thoughtNodes).some(p => p !== n && p.contains(n)))
         .map(n => markdown(n, warnings, new Set(n.querySelectorAll('summary')))).filter(Boolean).join('\n\n');
       const media = [], attachments = [];
-      const content = markdown(node, warnings, thoughtNodes, media, attachments);
+      let content = markdown(node, warnings, thoughtNodes, media, attachments);
+      if (!content && role === 'user' && !attachments.length && !media.length &&
+          (node.matches(queryBody) || node.querySelector(queryBody)) && node.textContent.trim()) {
+        content = fallbackPrompt(node);
+      }
       if (!content && !thought && !attachments.length && !media.length) {
         warnings.add('页面中存在未加载的消息，请核对原文。');
         continue;

@@ -17,7 +17,7 @@ function fixture(url, body = '') {
   const { window } = new JSDOM('<title>测试 / 会话</title><main>' + body + '</main>',
     { url, runScripts: 'outside-only' });
   const target = identify(url);
-  // Use Node's unref'd timeout signal. jsdom otherwise keeps each mock request alive for 30s.
+  // Use Node's unref'd timeout signal so deadlines don't keep mock requests alive.
   window.AbortSignal = AbortSignal;
   const load = name => window.eval(source(name));
   load('adapters/dom.js');
@@ -185,10 +185,101 @@ test('ChatGPT rejects HTML, incomplete 200 bodies and error envelopes even with 
       new Response(body, { headers: { 'Content-Type': type } });
     await assert.rejects(run(), error => {
       assert.doesNotMatch(error.message, /synthetic-reference/);
-      if (typeof message === 'string') assert.equal(error.message, message);
+      if (typeof message === 'string') {
+        assert.ok(error.message.startsWith(message));
+        assert.match(error.message, /HTTP 200 · Content-Type: [\w/+.-]+ · 长度: \d+ 字节 · 错误: (HTML|响应为空|SyntaxError)$/);
+      }
       else assert.match(error.message, message);
       return true;
     });
+  }
+});
+
+test('ChatGPT keeps one 120s deadline through a large streamed body beyond 30s', async () => {
+  const { window, run } = fixture(chat);
+  const deadlines = [];
+  let now = 0;
+  window.AbortSignal = { timeout(ms) {
+    const controller = new AbortController();
+    deadlines.push({ controller, at: now + ms });
+    return controller.signal;
+  } };
+  const size = 20 * 1024 * 1024;
+  const doc = chain('demo', null, [['q', 'x'.repeat(size)]]);
+  const raw = Buffer.from(JSON.stringify(doc));
+  window.fetch = async (url, { signal, headers }) => {
+    assert.equal(headers.Accept, 'application/json');
+    if (url.endsWith('session')) return json(200, { accessToken: 'fixture' });
+    let offset = 0;
+    return new Response(new ReadableStream({
+      pull(stream) {
+        now += 2000;
+        for (const { at, controller } of deadlines) if (now >= at) controller.abort();
+        signal.throwIfAborted();
+        stream.enqueue(raw.subarray(offset, offset += 1024 * 1024));
+        if (offset >= raw.length) stream.close();
+      },
+    }), { headers: { 'Content-Type': 'application/json' } });
+  };
+  const conv = await run();
+  assert.deepEqual(deadlines.map(d => d.at), [120000, 120000]);
+  assert.ok(now > 30000 && now < 120000);
+  assert.equal(conv.messages[0].content.length, size);
+});
+
+test('ChatGPT retries one empty or aborted body, never retries a manual stop or navigation', async () => {
+  for (const failure of ['empty', 'abort', 'timeout', 'stop', 'navigate', 'offline']) {
+    const { window, run } = fixture(chat, visible);
+    const ctrl = new AbortController();
+    let count = 0;
+    window.fetch = async (url, { signal }) => {
+      if (url.endsWith('session')) return json(200, { accessToken: 'fixture' });
+      if (++count === 2 && failure !== 'timeout') {
+        if (failure === 'offline') throw Error('synthetic-private');
+        return json(200, chain('demo', null, [['q', '重试成功']]));
+      }
+      return { status: 200, headers: new Headers(), async text() {
+        if (failure === 'empty' || failure === 'offline') return '  ';
+        if (failure === 'navigate') window.history.replaceState(null, '', '/c/other');
+        if (failure === 'stop') {
+          ctrl.abort();
+          assert.equal(signal.aborted, true);
+        }
+        throw new DOMException('synthetic-private', 'AbortError');
+      } };
+    };
+    const request = run({ signal: ctrl.signal });
+    if (failure === 'stop') await assert.rejects(request, { name: 'AbortError' });
+    else if (failure === 'navigate') await assert.rejects(request, /切换/);
+    else if (failure === 'offline') await assert.rejects(request, /重试会话接口时网络请求失败/);
+    else if (failure === 'timeout') await assert.rejects(request, {
+      message: '读取超长会话响应超时（已等待 120 秒），请检查网络后重试。',
+    });
+    else assert.equal((await request).messages[0].content, '重试成功');
+    assert.equal(count, ['stop', 'navigate'].includes(failure) ? 1 : 2);
+  }
+});
+
+test('ChatGPT failure summaries expose byte counts but never raw bodies, parser messages or MIME parameters', async () => {
+  for (const [raw, mime, reason, calls] of [
+    ['', 'application/json', '响应为空', 2],
+    ['{"示例":synthetic-marker}', 'application/json; boundary=synthetic-marker', 'SyntaxError', 1],
+    ['<html>synthetic-marker', 'text/html; private=synthetic-marker', 'HTML', 1],
+    ['synthetic-marker', 'application/x-synthetic-marker', 'SyntaxError', 1],
+  ]) {
+    const { window, run } = fixture(chat, visible);
+    let count = 0;
+    window.fetch = async url => {
+      if (url.endsWith('session')) return json(200, { accessToken: 'synthetic-marker' });
+      count++;
+      return new Response(raw, { headers: { 'Content-Type': mime } });
+    };
+    await assert.rejects(run(), error => {
+      assert.ok(error.message.includes('长度: ' + Buffer.byteLength(raw) + ' 字节 · 错误: ' + reason));
+      assert.doesNotMatch(error.message, /synthetic-marker|示例|Unexpected/);
+      return true;
+    });
+    assert.equal(count, calls);
   }
 });
 
@@ -329,6 +420,144 @@ test('Gemini retains overlapping virtual windows even when node count and height
   assert.equal(conv.partial, false);
 });
 
+test('Gemini jumps over a large real header, debounces prepends and restores the reading anchor', async () => {
+  const { window, run, progress } = fixture(gem, '<section><header>说明</header>' +
+    '<user-query>后问</user-query><model-response>后答</model-response></section>');
+  const box = window.document.querySelector('section');
+  const anchor = box.querySelector('user-query');
+  let top = 4000, added = 0;
+  const writes = [], waits = [];
+  anchor.getClientRects = () => [{}];
+  anchor.getBoundingClientRect = () => ({ top: 4010 + added - top, bottom: 4100 + added - top });
+  box.firstElementChild.getBoundingClientRect = () => ({ height: 4010 });
+  Object.defineProperties(box, {
+    clientHeight: { value: 300 }, scrollHeight: { get: () => 5000 + added },
+    scrollTop: { get: () => top, set(value) {
+      top = value;
+      writes.push(value);
+      if (!value && !added) queueMicrotask(() => {
+        added = 430;
+        anchor.insertAdjacentHTML('beforebegin', '<user-query>前问</user-query><model-response>前答</model-response>');
+      });
+    } },
+  });
+  const timers = new Set();
+  window.clearTimeout = id => timers.delete(id);
+  window.setTimeout = (cb, ms) => {
+    const id = Symbol();
+    timers.add(id);
+    setImmediate(() => { if (timers.delete(id)) { waits.push(ms); cb(); } });
+    return id;
+  };
+  const conv = await run();
+  assert.deepEqual(conv.messages.map(m => m.content), ['前问', '前答', '后问', '后答']);
+  assert.deepEqual(waits, [180, 350, 350, 350]);
+  assert.equal(writes[0], 0);
+  assert.equal(progress.length, 4);
+  assert.equal(top, 4430);
+  assert.equal(anchor.getBoundingClientRect().top, 10);
+});
+
+test('Gemini steps with overlap for a virtual top spacer and preserves every window', async () => {
+  const { window, run } = fixture(gem, '<section></section>');
+  const box = window.document.querySelector('section');
+  let top = 900;
+  const writes = [];
+  function render() {
+    const first = Math.floor(top / 100);
+    box.innerHTML = '<div class="spacer"></div>' + Array.from({ length: 5 }, (_, i) =>
+      '<user-query data-message-id="q' + (first+i) + '">问题' + (first+i) + '</user-query>').join('');
+    box.firstElementChild.getBoundingClientRect = () => ({ height: top });
+    const node = box.querySelector('user-query');
+    node.getClientRects = () => node.isConnected ? [{}] : [];
+    node.getBoundingClientRect = () => ({ top: 0, bottom: 100 });
+  }
+  render();
+  Object.defineProperties(box, {
+    clientHeight: { value: 400 }, scrollHeight: { value: 1400 },
+    scrollTop: { get: () => top, set(value) { writes.push(value); top = value; render(); } },
+  });
+  window.setTimeout = queueMicrotask;
+  const conv = await run();
+  assert.deepEqual(writes.slice(0, 3), [600, 300, 0]);
+  assert.equal(top, 900);
+  assert.deepEqual(conv.messages.map(m => m.id), Array.from({ length: 14 }, (_, i) => 'q' + i));
+  assert.equal(conv.partial, false);
+  writes.length = 0;
+  assert.deepEqual((await run()).messages, conv.messages);
+  assert.deepEqual(writes, []);
+});
+
+test('Gemini waits for slow history even when the loader is stable or replaced, and never caches a stalled result', async () => {
+  for (const mode of ['stable', 'replaced', 'stalled']) {
+    const { window, run, progress } = fixture(gem, '<section><mat-spinner></mat-spinner>' +
+      '<user-query>后问</user-query><model-response>后答</model-response></section>');
+    const box = window.document.querySelector('section');
+    let spinner = box.firstElementChild, elapsed = 0;
+    const rect = () => ({ width: 16, height: 16 });
+    spinner.getBoundingClientRect = rect;
+    window.setTimeout = (cb, ms) => {
+      elapsed += ms;
+      if (spinner.isConnected && mode !== 'stalled' && elapsed >= 4200) {
+        spinner.remove();
+        box.insertAdjacentHTML('afterbegin', '<user-query>前问</user-query><model-response>前答</model-response>');
+      } else if (spinner.isConnected && mode !== 'stable') {
+        spinner.replaceWith(spinner.cloneNode());
+        spinner = box.firstElementChild;
+        spinner.getBoundingClientRect = rect;
+      }
+      queueMicrotask(cb);
+    };
+    const conv = await run();
+    assert.ok(progress.length < 200);
+    if (mode === 'stalled') {
+      assert.ok(conv.partial);
+      assert.match(conv.warnings[0], /仍在加载/);
+      spinner.remove();
+      const before = progress.length;
+      assert.equal((await run()).partial, false);
+      assert.ok(progress.length > before);
+    } else {
+      assert.deepEqual(conv.messages.map(m => m.content), ['前问', '前答', '后问', '后答']);
+      assert.equal(conv.partial, false);
+    }
+  }
+});
+
+test('Gemini reuses a complete isolated snapshot across injection and formats until edits, new turns, TTL or options change', async () => {
+  const { window, run } = fixture(gem, '<user-query>问题<img alt="样本.png" src="data:image/png;base64,YQ=="></user-query>' +
+    '<model-response>回答</model-response>');
+  const root = window.document.documentElement;
+  const main = window.document.querySelector('main');
+  let top = 64, writes = 0, now = 0;
+  window.Date.now = () => now;
+  window.setTimeout = queueMicrotask;
+  Object.defineProperty(root, 'scrollTop', { get: () => top, set(v) { top = v; writes++; } });
+  const first = await window.threadPickGemini(identify(gem), () => {});
+  delete first.messages[0].media;
+  first.messages[0].content = 'mutated';
+  window.eval(source('adapters/gemini.js'));
+  writes = 0;
+  const archived = await window.threadPickGemini(identify(gem), () => {}, undefined, { archive: true });
+  assert.equal(writes, 0);
+  assert.match(archived.messages[0].content, /问题/);
+  assert.equal(archived.messages[0].media[0].name, '样本.png');
+  for (const change of [
+    () => { main.lastElementChild.textContent = '修改'; },
+    () => { main.insertAdjacentHTML('beforeend', '<user-query>新问</user-query>'); },
+    () => { now += 60001; },
+    () => window.threadPickGemini.clearCache(),
+    () => ({ includeThinking: true }),
+  ]) {
+    writes = 0;
+    const conv = await run(change());
+    assert.ok(writes > 0);
+    assert.equal(conv.messages[1].content, '修改');
+    assert.equal(conv.messages.length, main.children.length);
+    assert.equal(top, 64);
+  }
+});
+
 test('Gemini refuses to splice disjoint virtual windows and restores scroll on failure', async () => {
   const { window, run } = fixture(gem, '<user-query>last</user-query><model-response>A</model-response>');
   const root = window.document.documentElement;
@@ -368,7 +597,7 @@ test('Gemini stops after three stable snapshots despite off-topic or persistent 
     };
     box.querySelector('mat-progress-spinner').getBoundingClientRect = rect;
     const conv = await run();
-    assert.deepEqual([progress.length, elapsed, top, conv.messages.length], [3, 2400, minimum, 2]);
+    assert.deepEqual([progress.length, elapsed, top, conv.messages.length], [3, 1050, minimum, 2]);
     assert.deepEqual(conv.warnings, []);
   }
 });
@@ -808,6 +1037,49 @@ test('Gemini retains seven interactive, short, long and media-only prompts witho
   assert.doesNotMatch(toMarkdown(conv), /复制|编辑|展开|朗读|更多/);
 });
 
+test('Gemini recovers nine early user prompts from unfamiliar wrappers without hidden or action text', async () => {
+  const prompts = Array.from({ length: 9 }, (_, i) => '请进一步说明合成问题' + i);
+  const { window, run } = fixture(gem, prompts.map((text, i) =>
+    '<user-query><custom-query role="toolbar"><x-expand role="button"><span>' + text + '</span></x-expand>' +
+    '<span style="display:none">隐藏文字</span><span aria-hidden="true">隐藏说明</span>' +
+    '<svg><title>图标</title></svg><button aria-label="复制">操作</button><button>编辑</button>' +
+    '</custom-query></user-query><model-response>答' + i + '</model-response>').join('') +
+    '<user-query><div role="button">请帮我分析这个文件 sample.pdf</div></user-query>' +
+    '<user-query><div role="button"><span class="query-text">短追问</span><span>展开</span></div></user-query>');
+  window.setTimeout = queueMicrotask;
+  const before = window.document.querySelector('main').innerHTML;
+  const conv = await run();
+  assert.deepEqual(conv.messages.filter(m => m.role === 'user').map(m => m.content),
+    [...prompts, '请帮我分析这个文件 sample.pdf', '短追问']);
+  assert.equal(window.document.querySelector('main').innerHTML, before);
+  assert.deepEqual(conv.warnings, []);
+  assert.doesNotMatch(toMarkdown(conv), /操作|编辑|隐藏|展开|图标/);
+});
+
+test('Gemini fallback cannot resurrect hidden messages, controls or signed links', async () => {
+  const { window, run } = fixture(gem, '<user-query><button aria-label="复制">复制</button><span hidden>hidden-only</span></user-query>' +
+    '<user-query><div role="toolbar"><a href="https://example.org/?token=omit">https://example.org/?token=omit</a></div></user-query>' +
+    '<model-response>回答</model-response>');
+  window.setTimeout = queueMicrotask;
+  const conv = await run();
+  assert.deepEqual(conv.messages.map(m => m.content), ['〔临时链接〕', '回答']);
+  assert.match(conv.warnings[0], /未加载/);
+});
+
+test('Gemini trims pasted headings while preserving literal fenced code in Markdown and print HTML', async () => {
+  const lines = ['  ## 标题   ', '   ### 小节 ', '  ~~~js ', '  if (x &lt; y) {', '    run()', '  }', '  ~~~ '];
+  const { window, run } = fixture(gem, '<user-query>' + lines.map(s =>
+    '<p class="query-text-line">' + s + '</p>').join('') + '</user-query>');
+  window.setTimeout = queueMicrotask;
+  const conv = await run();
+  assert.equal(conv.messages[0].content, '## 标题\n### 小节\n~~~js\n  if (x < y) {\n    run()\n  }\n~~~');
+  conv.messages.push({ id: 'raw', role: 'user', content: '  ## 原始标题\n   ### 原始小节' });
+  const doc = new JSDOM(toHTML(conv)).window.document;
+  assert.deepEqual(Array.from(doc.querySelectorAll('article h3'), n => n.textContent),
+    ['标题', '小节', '原始标题', '原始小节']);
+  assert.equal(doc.querySelector('pre code').textContent, '  if (x < y) {\n    run()\n  }');
+});
+
 test('Gemini pasted lines preserve indentation, blank code lines, tables and attachment previews', async () => {
   const lines = ['```js', 'if (ok) {', '  run()', '}', '```', '~~~py', 'one', '', '', 'two', '~~~',
     '| 左 | 右 |', '|---|---|', '| 1 | 2 |'];
@@ -830,11 +1102,12 @@ test('Gemini pasted lines preserve indentation, blank code lines, tables and att
 
 test('bare URLs stay plain while named links and signed URL redaction survive', async () => {
   const { window, run } = fixture(gem, '<user-query><a href="https://example.org/"> https://example.org/ </a> ' +
-    '<a href="https://example.org/path/">example.org/path</a> <a href="https://example.org">示例</a> ' +
+    '<a href="https://example.org/path/">example.org/path</a> <a href="https://example.org/path.pdf">example.org/path.pdf</a> ' +
+    '<a href="https://example.org">示例</a> ' +
     '<a href="https://example.org/?token=omit">https://example.org/?token=omit</a></user-query>');
   window.setTimeout = queueMicrotask;
   assert.equal((await run()).messages[0].content,
-    'https://example.org/ example.org/path [示例](https://example.org/) 〔临时链接〕');
+    'https://example.org/ example.org/path example.org/path.pdf [示例](https://example.org/) 〔临时链接〕');
 });
 
 test('Gemini loads all 220 turns over 55 prepends and waits for three stable top rounds', async () => {
@@ -1085,12 +1358,21 @@ test('action dispatch survives a closed popup, rejects duplicate starts, restore
   await tick(); // No popup listeners or progress acknowledgements.
   assert.equal(count, 1);
   assert.equal((await send('export-status')).running, false);
+  loading = true; // After a status poll a warm copy must not enter another scroll wait.
   await send('start-export', 'copy', 'copy');
   await tick();
   assert.match((await send('export-status', 'copy')).payload.md, /question/);
   assert.equal((await send('export-status', 'other')).payload, undefined);
+  const prior = waits.length;
   window.history.pushState(null, '', '/app/changed');
+  window.dispatchEvent(new window.PopStateEvent('popstate'));
   assert.equal(await send('export-status', 'copy'), null);
+  window.history.pushState(null, '', gem);
+  assert.equal((await send('start-export', 'returned')).running, true);
+  await tick();
+  assert.ok(waits.length > prior, 'leaving and returning invalidates the snapshot');
+  await send('export-stop', 'returned');
+  await tick();
   window.close();
 });
 

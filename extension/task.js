@@ -4,7 +4,7 @@ import { identify, validate, capture, toHTML, toMarkdown, download, openOutput,
 import { toNotionHTML } from './popup-html.js';
 import { canUse, EXPORT_FEATURES, PRESET_FEATURES, readEntitlements } from './entitlements.js';
 
-let active;
+let active, pageUrl;
 
 function progressPill(stop, dismiss, copy) {
   const host = document.createElement('div');
@@ -63,7 +63,7 @@ export async function runExport({ target, format, options }, signal, progress) {
   if (!permitted(format, options, await readEntitlements())) throw Error('请激活 Pro 后重试。');
   check();
   const data = await capture(target, includeThinking, null, progress, {
-    ...options, signal, archive: format === 'zip', inspectOnly: format === 'inspect',
+    ...options, includeThinking: !!includeThinking, signal, archive: format === 'zip', inspectOnly: format === 'inspect',
   });
   check();
   if (data.error) throw Error(data.error);
@@ -116,6 +116,7 @@ export async function runExport({ target, format, options }, signal, progress) {
 export function start({ target, format, options, requestId }) {
   const actual = identify(location.href);
   if (!actual || actual.url !== target.url) return { error: '会话已切换，请重新打开扩展。' };
+  navigated();
   if (active?.state.running) return { error: '正在读取会话，请稍后再试。' };
   active?.dismiss();
   const controller = new AbortController();
@@ -177,11 +178,19 @@ export function start({ target, format, options, requestId }) {
 }
 
 function navigated() {
-  if (active && identify(location.href)?.url !== active.state.url) active.dismiss();
+  // Status polling also calls this guard. Only a changed conversation invalidates the snapshot.
+  const url = identify(location.href)?.url;
+  if (pageUrl === url) return;
+  pageUrl = url;
+  globalThis.threadPickGemini?.clearCache?.();
+  if (active && url !== active.state.url) active.dismiss();
 }
 globalThis.navigation?.addEventListener('currententrychange', navigated);
 globalThis.addEventListener('popstate', navigated);
-globalThis.addEventListener('pagehide', () => active?.dismiss());
+globalThis.addEventListener('pagehide', () => {
+  globalThis.threadPickGemini?.clearCache?.();
+  active?.dismiss();
+});
 chrome.runtime.onMessage.addListener((msg, sender, respond) => {
   if (sender.id !== chrome.runtime.id || !msg.type?.startsWith('threadpick-export-')) return;
   navigated();

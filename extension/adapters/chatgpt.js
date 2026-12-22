@@ -118,20 +118,64 @@ globalThis.threadPickChatGPT = (() => {
     return messages;
   }
 
-  async function get(path, headers = {}, signal) {
-    const timeout = AbortSignal.timeout(30000);
-    const controller = new AbortController();
-    const cancel = () => controller.abort();
-    signal?.addEventListener('abort', cancel, { once: true });
-    timeout.addEventListener('abort', cancel, { once: true });
-    try {
-      return await fetch(location.origin + path, {
-        credentials: 'same-origin', mode: 'same-origin', redirect: 'error', cache: 'no-store',
-        referrerPolicy: 'no-referrer',
-        headers, signal: controller.signal,
-      });
-    } catch {
-      return null;
+  function diagnostic(type, raw, cause) {
+    // Parser messages and arbitrary response headers can contain private data.
+    const mime = type.split(';')[0].trim().toLowerCase();
+    const safe = /^(?:application\/(?:json|problem\+json|octet-stream)|text\/(?:plain|html|json))$/.test(mime) ?
+      mime : mime ? '其他' : '未提供';
+    return 'HTTP 200 · Content-Type: ' + safe + ' · 长度: ' + new Blob([raw]).size + ' 字节 · 错误: ' + cause;
+  }
+
+  async function get(path, headers, signal, checkPage) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      checkPage();
+      // The same per-attempt deadline covers both headers and the entire stream.
+      const timeout = AbortSignal.timeout(120000);
+      const controller = new AbortController();
+      const cancel = () => controller.abort();
+      signal?.addEventListener('abort', cancel, { once: true });
+      timeout.addEventListener('abort', cancel, { once: true });
+      let response, raw;
+      try {
+        response = await fetch(location.origin + path, {
+          credentials: 'same-origin', mode: 'same-origin', redirect: 'error', cache: 'no-store',
+          referrerPolicy: 'no-referrer', headers: { Accept: 'application/json', ...headers }, signal: controller.signal,
+        });
+        checkPage();
+        if (response.status === 200) raw = await response.text();
+      } catch (error) {
+        checkPage(); // User cancellation and navigation always take precedence over retry.
+        if (timeout.aborted || error.name === 'AbortError' || error.name === 'TimeoutError') {
+          if (!attempt) continue;
+          throw Error('读取超长会话响应超时（已等待 120 秒），请检查网络后重试。');
+        }
+        if (!response && !attempt) return null; // Only the first unavailable API request can fall back.
+        if (!response) throw Error('重试会话接口时网络请求失败，请检查网络后重试。');
+        if (!attempt) continue;
+        throw Error('会话接口响应读取中断（HTTP 200），请检查网络后重试。');
+      } finally {
+        signal?.removeEventListener('abort', cancel);
+        timeout.removeEventListener('abort', cancel);
+      }
+      checkPage();
+      if (response.status !== 200) {
+        if (attempt) throw Error('重试会话接口失败（HTTP ' + response.status + '），请刷新页面后重试。');
+        return { status: response.status };
+      }
+      const type = response.headers.get('content-type') || '';
+      if (/text\/html\b/i.test(type) || /^\s*<(?:!doctype|html)\b/i.test(raw)) {
+        throw Error('会话接口返回了网页而非数据（可能触发人机验证或登录态已过期），请刷新当前 ChatGPT 页面后重试。' +
+          diagnostic(type, raw, 'HTML'));
+      }
+      const empty = !raw.trim();
+      if (empty && !attempt) continue;
+      try {
+        return { status: 200, data: JSON.parse(raw) };
+      } catch (error) {
+        if (error.name !== 'SyntaxError') throw Error('会话数据解析失败，请刷新页面后重试。');
+        throw Error('会话接口返回了不完整或非 JSON 数据（HTTP 200），请刷新页面后重试。' +
+          diagnostic(type, raw, empty ? '响应为空' : 'SyntaxError'));
+      }
     }
   }
 
@@ -147,19 +191,7 @@ globalThis.threadPickChatGPT = (() => {
     return '缺少有效的消息树或当前分支，请刷新页面后重试';
   }
 
-  async function conversationData(response, checkPage) {
-    const type = response.headers.get('content-type') || '';
-    const text = await response.text().catch(() => '');
-    checkPage();
-    if (/^text\/html\b/i.test(type) || /^\s*<(?:!doctype|html)\b/i.test(text)) {
-      throw Error('会话接口返回了网页而非数据（可能触发人机验证或登录态已过期），请刷新当前 ChatGPT 页面后重试。');
-    }
-    let doc;
-    try {
-      doc = JSON.parse(text);
-    } catch {
-      throw Error('会话接口返回了不完整或非 JSON 数据（HTTP 200），请刷新页面后重试。');
-    }
+  function conversationData(doc) {
     if (!doc?.mapping || typeof doc.mapping !== 'object' || Array.isArray(doc.mapping) ||
         typeof doc.current_node !== 'string' || !doc.current_node.trim() ||
         !Object.hasOwn(doc.mapping, doc.current_node)) {
@@ -208,14 +240,14 @@ globalThis.threadPickChatGPT = (() => {
         visitedIds.add(id);
         checkPage();
         await progress(`正在追溯第 ${depth} 层上游会话…`);
-        const response = await request(id);
-        checkPage();
-        if (response?.status !== 200) {
-          stop(response ? 'HTTP ' + response.status : '网络请求失败');
-          break;
-        }
         try {
-          const parent = await conversationData(response, checkPage);
+          const response = await request(id);
+          checkPage();
+          if (response?.status !== 200) {
+            stop(response ? 'HTTP ' + response.status : '网络请求失败');
+            break;
+          }
+          const parent = conversationData(response.data);
           const parentRows = parentPath(parent, next, childPath);
           const rows = fromPath(parentRows, warnings, media);
           const name = typeof parent.title === 'string' && parent.title.trim() ? parent.title : id;
@@ -259,8 +291,8 @@ globalThis.threadPickChatGPT = (() => {
     if (target.api) {
       await progress('正在读取当前登录状态…');
       checkPage();
-      const session = await get('/api/auth/session', {}, options.signal);
-      const auth = session?.status === 200 ? await session.json().catch(() => null) : null;
+      const session = await get('/api/auth/session', {}, options.signal, checkPage);
+      const auth = session?.data;
       const token = auth?.accessToken;
       checkPage();
       if (typeof token === 'string' && token.trim()) {
@@ -271,14 +303,14 @@ globalThis.threadPickChatGPT = (() => {
         function request(id) {
           checkPage();
           if (!valid(id)) throw Error('会话 ID 无效。');
-          return get('/backend-api/conversation/' + encodeURIComponent(id), headers, options.signal);
+          return get('/backend-api/conversation/' + encodeURIComponent(id), headers, options.signal, checkPage);
         }
         await progress('正在通过接口读取完整会话…');
         const response = await request(target.id);
         checkPage();
         if (response?.status === 200) {
           // A broken 200 response must not silently become a shorter DOM export.
-          const doc = await conversationData(response, checkPage);
+          const doc = conversationData(response.data);
           return exportAPI(doc, target, options, request, progress, checkPage);
         }
       }

@@ -65,8 +65,8 @@ function body(text) {
       const list = listBlock(lines, i, item);
       blocks.push(list.html);
       i = list.index - 1;
-    } else if (/^#{1,6} /.test(line)) {
-      blocks.push('<h3>' + inline(line.replace(/^#+ /, '')) + '</h3>');
+    } else if (/^\s*#{1,6}\s+/.test(line)) {
+      blocks.push('<h3>' + inline(line.replace(/^\s*#{1,6}\s+/, '')) + '</h3>');
     } else if (/^>/.test(line)) {
       const quote = [line];
       while (lines[i + 1]?.startsWith('>')) quote.push(lines[++i]);
