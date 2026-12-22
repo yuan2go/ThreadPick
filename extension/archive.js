@@ -94,7 +94,7 @@ export async function archive(conv, { includeThinking = false, signal, progress 
   const rows = conv.branches ? conv.branches.flatMap(b => b.messages) : [...conv.messages];
   const panels = { media: conv.panels };
   if (conv.panels?.length) rows.push(panels);
-  const entries = [], failed = [], seen = new Map();
+  const entries = [], failed = [], seen = new Map(), downloaded = new Map();
   // Stored ZIP, no compression. Include both directory headers in the byte budget.
   const cost = (name, bytes) => bytes.length + 76 + encoder.encode(root + name).length * 2;
   let used = 22;
@@ -102,13 +102,16 @@ export async function archive(conv, { includeThinking = false, signal, progress 
   for (const row of new Set(rows)) {
     const items = [...(row.media || [])];
     const mediaNames = new Set(items.map(item => item.name));
-    for (const name of row.attachments || []) {
+    for (const name of new Set(row.attachments || [])) {
       if (!mediaNames.has(name)) items.push({ name, kind: 'file' });
     }
     for (const [index, item] of items.entries()) {
       signal?.throwIfAborted();
       const name = safe(item.name || '附件');
-      const key = item.src ? 'url:' + item.src : item.text ? 'text:' + item.text : 'missing:' + row.id + ':' + index + ':' + name;
+      // Share successfully downloaded bytes, but count failures per message.
+      const sourceKey = item.src ? 'url:' + item.src : item.text ? 'text:' + item.text : null;
+      const key = JSON.stringify(row.id ?? null) + ':' + (sourceKey || 'missing:' + index + ':' + name);
+      if (sourceKey && downloaded.has(sourceKey)) seen.set(key, downloaded.get(sourceKey));
       if (!seen.has(key)) {
         progress('正在归档第 ' + (seen.size + 1) + ' 个文件…');
         try {
@@ -119,6 +122,7 @@ export async function archive(conv, { includeThinking = false, signal, progress 
           const asset = { path, name, image: !!imageTypes[type] };
           entries.push({ meta, bytes, asset });
           used += cost(path, bytes);
+          if (sourceKey) downloaded.set(sourceKey, asset);
           seen.set(key, asset);
         } catch (error) {
           signal?.throwIfAborted();

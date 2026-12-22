@@ -82,6 +82,91 @@ function conversation() {
 
 const json = (status, data) => new Response(JSON.stringify(data), { status, headers: { 'Content-Type': 'application/json' } });
 
+function apiRows(rows, html = '') {
+  const { window, run } = fixture(chat, html);
+  const mapping = { root: { parent: null } };
+  let parent = 'root';
+  rows.forEach(([role, parts, metadata], i) => {
+    const id = 'm' + i;
+    mapping[id] = { parent, message: { id, author: { role }, content: { parts }, metadata } };
+    parent = id;
+  });
+  window.fetch = async url => json(200, url.endsWith('/session') ? { accessToken: 'fixture' } :
+    { id: 'demo', mapping, current_node: parent });
+  return run({ archive: true });
+}
+
+const control = type => '\uE200' + type + '\uE202{"citation":{"refs":["turn0search0"]}}\uE201';
+
+test('ChatGPT cleans control spans, maps only exact safe references and formats question replies across exports', async () => {
+  const reply = '<send_user_message_question_reply>[{"questionItemId":"local","question":"甲","answer":"乙"},' +
+    '{"question":"丙","answer":"丁"}]</send_user_message_question_reply>';
+  const cite = control('cite');
+  const content = '前  ' + ['genui','filecite','entity','navlist','image_group','unknown'].map(control).join(' ') +
+    ' 后\uE202。\n\n来源' + cite + '。' + control('unsafe') + '\uE201';
+  const conv = await apiRows([['user', [reply]], ['assistant', [content], { content_references: [
+    { matched_text: cite, start_idx: content.indexOf(cite), end_idx: content.indexOf(cite) + cite.length,
+      items: [{ title: '文章', url: 'https://example.org/a' }] },
+    { matched_text: control('unsafe'), url: 'https://example.org/?token=omit' },
+    { matched_text: control('entity'), url: 'javascript:omit' },
+  ] }]]);
+  assert.equal(conv.messages[0].content, '- **问题**：甲 / **回答**：乙\n- **问题**：丙 / **回答**：丁');
+  assert.equal(conv.messages[1].content, '前 后。\n\n来源[文章](https://example.org/a)。');
+  const files = unzipStored(Buffer.from(await (await archive(conv)).arrayBuffer()), 'demo');
+  for (const output of [toMarkdown(conv), toHTML(conv), files.get('conversation.md'), files.get('conversation.html')]) {
+    const text = output.toString();
+    assert.doesNotMatch(text, /[\uE200-\uE202]|genui|turn0search0|omit|questionItemId|send_user_message/);
+    assert.match(text, /https:\/\/example.org\/a/);
+    assert.match(text, /回答/);
+  }
+});
+
+test('ChatGPT preserves literal Markdown, math, malformed replies and code parts while cleaning adjacent prose', async () => {
+  const token = control('genui');
+  const bad = '<send_user_message_question_reply>[invalid]</send_user_message_question_reply>';
+  const literals = ['`' + token + '`', '``a`' + token + '``', '$' + token + '$', '$$\n' + token + '\n$$',
+    '\\(' + token + '\\)', '\\[' + token + '\\]', '[链接](https://example.org)',
+    '```js\n  ' + token + '\n```', '~~~\n' + token + '\n~~~'].join('\n');
+  const conv = await apiRows([['user', [bad]], ['assistant', [literals + '\n结束' + token]],
+    ['assistant', [{ type: 'code', text: token }]]]);
+  assert.equal(conv.messages[0].content, bad);
+  assert.equal(conv.messages[1].content, literals + '\n结束');
+  assert.equal(conv.messages[2].content, '```\n' + token + '\n```');
+});
+
+test('Gemini fallback reads only rendered slot text and never unassigned light DOM', async () => {
+  const { window, run } = fixture(gem, '<user-query>unassigned</user-query>' +
+    '<user-query><span slot="prompt">visible</span>unassigned</user-query><model-response>answer</model-response>');
+  for (const node of window.document.querySelectorAll('user-query')) {
+    node.attachShadow({ mode: 'open' }).innerHTML = '<div role="toolbar"><slot name="prompt"></slot>' +
+      '<button>复制</button><span hidden>hidden</span></div>';
+  }
+  window.setTimeout = queueMicrotask;
+  const conv = await run();
+  assert.deepEqual(conv.messages.map(m => m.content), ['visible', 'answer']);
+  assert.equal(conv.partial, true);
+  assert.match(conv.warnings.join(''), /空壳 1 条/);
+});
+
+test('ChatGPT ZIP keeps same-label previews at distinct URLs and reuses an exact URL', async () => {
+  const html = '<div data-message-author-role="assistant" data-message-id="m0">' +
+    ['YQ==', 'Yg==', 'YQ=='].map(value => '<img alt="chart" src="data:image/png;base64,' + value + '">').join('') + '</div>';
+  const conv = await apiRows([['assistant', ['A']]], html);
+  const files = unzipStored(Buffer.from(await (await archive(conv)).arrayBuffer()), 'demo');
+  assert.equal(files.get('assets/01_chart.png').toString(), 'a');
+  assert.equal(files.get('assets/02_chart.png').toString(), 'b');
+  assert.equal(JSON.parse(files.get('manifest.json')).files.length, 4);
+});
+
+test('ChatGPT keeps safe URL-shaped citation titles without exposing signed URLs', async () => {
+  const url = 'https://example.org/a', signed = url + '?token=omit';
+  const refs = [url, signed].map((value, i) => ({ matched_text: control('cite' + i), url: value, title: value }));
+  const conv = await apiRows([['assistant', ['A ' + refs.map(ref => ref.matched_text).join(' ')],
+    { content_references: refs }]]);
+  assert.equal(conv.messages[0].content, 'A [example.org](https://example.org/a)');
+  assert.doesNotMatch(toHTML(conv), /omit/);
+});
+
 test('ChatGPT API exports precisely 220 turns on the selected path and preserves rich content', async () => {
   const { window, run } = fixture(chat);
   const calls = [];
@@ -341,6 +426,120 @@ test('DOM excludes hidden branches, signed URLs, fragments and toolbar noise', a
   assert.equal(conv.messages[0].thinking, '思考示例');
   assert.doesNotMatch(toMarkdown(conv), /secret|思考示例/);
   assert.doesNotMatch(toHTML(conv), /secret|思考示例/);
+});
+
+test('Gemini walks open roots, slots and turn wrappers once and keeps chip-only turns', async () => {
+  const { window, run } = fixture(gem, '<section id="host"><user-query-content slot="query">甲</user-query-content></section>' +
+    '<div class="conversation-container" data-turn-id="b"><message-content><div class="user-query-container">' +
+    '<button aria-label="展开"><span class="query-text-line">乙</span><span class="query-text-line">丙</span></button>' +
+    '<button>复制</button></div></message-content><model-response>答二</model-response></div>' +
+    '<div data-message-author-role="user"><file-chip data-file-name="文档.pdf"></file-chip></div>' +
+    '<model-response>答三</model-response><user-query id="shadow"></user-query><model-response>答四</model-response>' +
+    '<div hidden><user-query>隐藏</user-query></div>');
+  window.document.querySelector('#host').attachShadow({ mode: 'open' }).innerHTML =
+    '<slot name="query"></slot><model-response>答一</model-response>';
+  window.document.querySelector('#shadow').attachShadow({ mode: 'open' }).innerHTML =
+    '<div class="image-chip"><img alt="图.png"></div>';
+  window.setTimeout = queueMicrotask;
+  const conv = await run();
+  assert.deepEqual(conv.messages.map(m => m.content), ['甲', '答一', '乙\n丙', '答二', '', '答三', '〔图片 · 图.png〕', '答四']);
+  assert.deepEqual(conv.messages[4].attachments, ['文档.pdf']);
+  assert.equal(conv.messages[6].media[0].kind, 'image');
+  assert.deepEqual(conv.warnings, []);
+});
+
+test('Gemini rescans shell and unmounted user rows, retaining hydrated turns as they leave the viewport', async () => {
+  const { window, run, progress } = fixture(gem, '<section></section>');
+  const box = window.document.querySelector('section');
+  const writes = [];
+  let top = 1600;
+  function render() {
+    box.innerHTML = Array.from({ length: 20 }, (_, i) => {
+      const visible = i * 100 >= top && i * 100 < top + 400;
+      const text = visible || i < 4 || i >= 14 ? '问' + i : '';
+      const query = i === 8 && !visible ? '' : '<user-query>' + text + '</user-query>';
+      return '<div class="conversation-container" data-turn-id="t' + i + '">' + query +
+        '<model-response>答' + i + '</model-response></div>';
+    }).join('');
+  }
+  Object.defineProperties(box, {
+    clientHeight: { value: 400 }, scrollHeight: { value: 2000 },
+    scrollTop: { get: () => top, set(value) { top = value; writes.push(top); render(); } },
+  });
+  render();
+  window.setTimeout = queueMicrotask;
+  const conv = await run();
+  assert.deepEqual(conv.messages.map(m => m.content), Array.from({ length: 20 }, (_, i) => ['问' + i, '答' + i]).flat());
+  assert.equal(new Set(conv.messages.map(m => m.id)).size, 40);
+  assert.equal(conv.partial, false);
+  assert.ok(writes.includes(600) && writes.includes(1200) && progress.length < 15);
+  assert.equal(top, 1600);
+  writes.length = 0;
+  assert.deepEqual((await run()).messages, conv.messages);
+  assert.deepEqual(writes, []);
+});
+
+test('Gemini follows recycled fixed-size windows down to recover shells behind a trailing spacer', async () => {
+  const { window, run } = fixture(gem, '<section></section>');
+  const box = window.document.querySelector('section');
+  let top = 600, descending = false;
+  function render() {
+    const first = Math.floor(top / 100);
+    box.innerHTML = '<div class="spacer"></div>' + Array.from({ length: 5 }, (_, i) => {
+      const k = i + first;
+      const text = k !== 4 || descending ? '问' + k : '';
+      return '<user-query data-message-id="q' + k + '">' + text + '</user-query>' +
+        '<model-response data-message-id="a' + k + '">答' + k + '</model-response>';
+    }).join('') + '<div class="spacer"></div>';
+    box.firstElementChild.getBoundingClientRect = () => ({ height: first * 100 });
+    box.lastElementChild.getBoundingClientRect = () => ({ height: 1200 - top });
+    box.querySelector('user-query').getBoundingClientRect = () => ({ top: 0, bottom: 50 });
+  }
+  Object.defineProperties(box, {
+    clientHeight: { value: 400 }, scrollHeight: { value: 1600 },
+    scrollTop: { get: () => top, set(value) { descending = value > top; top = value; render(); } },
+  });
+  render();
+  window.setTimeout = queueMicrotask;
+  const conv = await run();
+  assert.equal(conv.partial, false);
+  assert.deepEqual(conv.messages.map(m => m.content), Array.from({ length: 17 }, (_, i) => ['问' + i, '答' + i]).flat());
+  assert.equal(top, 600);
+});
+
+test('Gemini retries a disjoint top jump in overlapping steps when virtualization has no spacer', async () => {
+  const { window, run } = fixture(gem, '<section></section>');
+  const box = window.document.querySelector('section');
+  const writes = [];
+  let top = 1200;
+  function render() {
+    const first = Math.floor(top / 100);
+    box.innerHTML = Array.from({ length: 4 }, (_, i) =>
+      '<user-query data-message-id="q' + (first + i) + '">问' + (first + i) + '</user-query>').join('');
+  }
+  Object.defineProperties(box, {
+    clientHeight: { value: 400 }, scrollHeight: { value: 1600 },
+    scrollTop: { get: () => top, set(value) { top = value; writes.push(top); render(); } },
+  });
+  render();
+  window.setTimeout = queueMicrotask;
+  const conv = await run();
+  assert.deepEqual(conv.messages.map(m => m.content), Array.from({ length: 16 }, (_, i) => '问' + i));
+  assert.equal(conv.partial, false);
+  assert.deepEqual(writes.slice(0, 4), [0, 900, 600, 300]);
+  assert.equal(top, 1200);
+});
+
+test('Gemini distinguishes persistent empty shells from anonymous or attachment turns', async () => {
+  const { window, run } = fixture(gem, '<user-query></user-query><model-response>甲</model-response>' +
+    '<div class="user-query-container"><button class="attachment-chip">a.zip</button></div><model-response>乙</model-response>');
+  window.setTimeout = queueMicrotask;
+  const partial = await run();
+  assert.equal(partial.partial, true);
+  assert.match(partial.warnings.join(''), /空壳 1 条，其中用户 1 条/);
+  assert.deepEqual(partial.messages[1].attachments, ['a.zip']);
+  window.document.querySelector('user-query').textContent = '已加载';
+  assert.equal((await run()).partial, false);
 });
 
 test('Gemini prepends 40 turns at a time, from 20 to all 200, then restores the container', async () => {
@@ -1263,6 +1462,47 @@ test('ZIP preserves local assets, Canvas, hashes and failed placeholders without
     assert.equal(bytes.length, size);
     assert.equal(Buffer.from(await crypto.subtle.digest('SHA-256', bytes)).toString('hex'), sha256);
   }
+});
+
+test('ChatGPT ZIP joins file IDs, pointers, previews and anonymous placeholders per message', async () => {
+  const image = { content_type: 'image_asset_pointer' };
+  const png = { name: '图.png', id: 'file-a' };
+  const conv = await apiRows([
+    ['user', [{ ...image, asset_pointer: 'file-service://file-a' }, image], { attachments: [png] }],
+    ['assistant', [image, image]],
+    ['user', [{ ...image, file_id: 'file-b' }, { ...image, asset_pointer: 'file-service://file-b' }],
+      { attachments: [png] }],
+    ['user', [image], { attachments: [{ name: '文档.pdf' }] }],
+    ['assistant', [{ ...image, url: 'data:image/png;base64,YQ==' }],
+      { attachments: [{ name: '图.png', download_url: 'data:image/png;base64,YQ==' }] }],
+  ]);
+  const files = unzipStored(Buffer.from(await (await archive(conv)).arrayBuffer()), 'demo');
+  const manifest = JSON.parse(files.get('manifest.json'));
+  assert.deepEqual(manifest.failed.map(f => f.name), ['图.png', '媒体', '图.png', '媒体', '文档.pdf', '媒体']);
+  assert.equal(manifest.warnings.length, 1);
+  assert.equal(Number(manifest.warnings[0].match(/\d+/)[0]), manifest.failed.length);
+  assert.equal(files.get('assets/01_图.png').toString(), 'a');
+  assert.doesNotMatch(Buffer.concat([...files.values()]).toString(), /file-service|file-a|file-b/);
+});
+
+test('ChatGPT ZIP prioritizes named images but keeps same-name files with different identities', async () => {
+  const conv = await apiRows([['user', [{ type: 'image' }, { type: 'image', file_id: 'one' }], {
+    attachments: [{ name: '图.png', id: 'one' }, { name: '图.png', id: 'two' }],
+  }]]);
+  const files = unzipStored(Buffer.from(await (await archive(conv)).arrayBuffer()), 'demo');
+  const manifest = JSON.parse(files.get('manifest.json'));
+  assert.deepEqual(manifest.failed.map(f => f.name), ['图.png', '图.png']);
+  assert.match(manifest.warnings[0], /另有 2 个附件/);
+});
+
+test('ChatGPT ZIP counts a failed URL once per message, not once per file list or conversation', async () => {
+  const url = 'https://example.invalid/image';
+  const conv = await apiRows(['user', 'assistant'].map(role =>
+    [role, [{ type: 'image', url }], { attachments: [{ name: '图.png', url }] }]));
+  const files = unzipStored(Buffer.from(await (await archive(conv)).arrayBuffer()), 'demo');
+  const manifest = JSON.parse(files.get('manifest.json'));
+  assert.deepEqual(manifest.failed.map(f => f.name), ['图.png', '图.png']);
+  assert.match(manifest.warnings[0], /未取回 2 个附件/);
 });
 
 test('ChatGPT ZIP pairs DOM images by message ID and records inaccessible API media', async () => {

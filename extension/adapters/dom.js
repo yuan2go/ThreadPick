@@ -4,11 +4,13 @@ globalThis.threadPickDOM = (() => {
   const hidden = '[hidden],[aria-hidden="true"],.sr-only,.cdk-visually-hidden,[inert],' +
     '[data-message-author-role="system"],[data-message-author-role="tool"],[data-channel="analysis"]';
   const controls = 'button,[role="button"]';
-  const queryBody = 'user-query,user-query-content,.user-query,.user-message,.query-text,.query-text-line,[data-role="user"]';
+  const queryBody = 'user-query,user-query-content,.user-query-container,.user-query,.user-message,.query-text,' +
+    '.query-text-line,[data-role="user"],[data-message-author-role="user"],[data-turn="user"],' +
+    '[data-author="user"],[data-sender="user"]';
   const action = text =>
     /^(?:复制|编辑|朗读|点赞|点踩|重试|更多|分享|展开|收起|折叠|显示更多|显示更少)(?:代码|消息|提示词|问题|全文|内容|选项)?$/.test(text) ||
     /^(?:copy|edit|read aloud|like|dislike|retry|more|share|expand|collapse|show more|show less)(?: (?:prompt|message|text|options|code))?$/i.test(text);
-  const fileCard = '[data-testid*="file"]:not([data-testid*="profile"]),[data-testid*="attachment"],.file-preview,.attachment-chip,[data-file-name],a[download]';
+  const fileCard = '[data-testid*="file"]:not([data-testid*="profile"]),[data-testid*="attachment"],.file-preview,.attachment-chip,.file-chip,.image-chip,file-chip,uploaded-file,[data-file-name],a[download]';
   const canvasSelector = 'canvas-editor,[data-canvas],.canvas-content,[data-testid="canvas"],immersive-editor';
   const noise = '[role="toolbar"],nav,form,textarea,script,style,svg,mat-icon,' +
     '[data-testid="message-actions"],.response-actions,.code-block-decoration,.code-block-header';
@@ -26,7 +28,7 @@ globalThis.threadPickDOM = (() => {
     return visible === href || 'https://' + visible === href;
   }
 
-  function link(n, label) {
+  function link(n, label, citation = false) {
     const fallback = label.replace(/[[\]]/g, '\\$&');
     if (!n.hasAttribute('href') || !/^https?:$/.test(n.protocol)) return fallback;
     const url = new URL(n.href);
@@ -35,11 +37,12 @@ globalThis.threadPickDOM = (() => {
     if (url.username || url.password || /^(?:files\.oaiusercontent\.com|.*\.blob\.core\.windows\.net)$/i.test(url.hostname) ||
         [url.searchParams, new URLSearchParams(url.hash.slice(1))].some(params =>
           Array.from(params.keys()).some(key => sensitive.test(key)))) {
+      if (citation) return '';
       return bare || /https?:\/\//i.test(label) ? '〔临时链接〕' : fallback;
     }
     if (n.getAttribute('href').trim().startsWith('#')) return fallback;
-    if (bare) return label;
-    return '[' + (fallback || url.href) + '](' + url.href.replace(/\(/g, '%28').replace(/\)/g, '%29') + ')';
+    if (bare && !citation) return label;
+    return '[' + (bare ? url.hostname : fallback || url.href) + '](' + url.href.replace(/\(/g, '%28').replace(/\)/g, '%29') + ')';
   }
   function ticks(s, min) {
     let size = min;
@@ -92,6 +95,13 @@ globalThis.threadPickDOM = (() => {
       .map(canvasText).filter(Boolean);
   }
 
+  // Follow the rendered tree once, including assigned light children of open roots.
+  const parentOf = n => n.assignedSlot || n.parentElement || n.getRootNode().host;
+  function renderedChildren(n) {
+    if (n.localName === 'slot') return n.assignedNodes({ flatten: true });
+    return (n.shadowRoot || n).childNodes;
+  }
+
   function markdown(root, warnings, excluded = new Set(), media = [], attachments = []) {
     const query = roleOf(root) === 'user' && (root.matches(queryBody) || !!root.querySelector(queryBody));
     function image(img, fallback) {
@@ -119,7 +129,7 @@ globalThis.threadPickDOM = (() => {
       }
       return images;
     }
-    const children = n => Array.from(n.childNodes, walk).join('');
+    const children = n => Array.from(renderedChildren(n), walk).join('');
     const block = s => s.trim() ? '\n\n' + s.trim() + '\n\n' : '';
     function walk(n) {
       if (n.nodeType === 3) {
@@ -130,6 +140,7 @@ globalThis.threadPickDOM = (() => {
         return query ? n.nodeValue : escapeText(n.nodeValue);
       }
       if (n.nodeType !== 1 || excluded.has(n) || n.matches(noise) ||
+          (n !== root && n.matches(thinking) && !root.matches(thinking)) ||
           (n !== root && (n.matches(hidden) || invisible(n)))) return '';
       const tag = n.localName;
       if (n.matches(canvasSelector)) {
@@ -232,36 +243,21 @@ globalThis.threadPickDOM = (() => {
   const listLine = /^\s+(?:[-*+]|\d+[.)])\s+/;
 
   function fallbackPrompt(node) {
-    // A detached clone has no computed visibility. Check the live counterparts
-    // before stripping UI and hidden subtrees, without touching the page.
-    // An inert document prevents cloned images from initiating requests.
-    const clone = document.implementation.createHTMLDocument('').importNode(node, true);
-    const links = [];
-    const originals = node.querySelectorAll('*');
-    clone.querySelectorAll('*').forEach((copy, i) => {
-      if (!clone.contains(copy)) return;
-      const el = originals[i];
-      if (el.matches(hidden + ',' + thinking + ',svg,mat-icon,script,style,template,textarea,input,nav,aside,' +
-          '[data-testid="message-actions"],.response-actions') || invisible(el)) {
-        copy.remove();
-      } else if (el.matches(controls) && !el.matches(queryBody) && !el.querySelector(queryBody) &&
-          (action(el.getAttribute('aria-label') || el.title) || action(el.textContent.trim()))) {
-        copy.remove();
-      } else if (el.matches('a[href]')) {
-        links.push([el, copy]);
-      } else if (el.localName === 'br') {
-        copy.replaceWith('\n');
-      } else if (el.matches('p,.query-text-line')) {
-        copy.append('\n');
-      }
-    });
-    // Apply the same signed-link policy after hidden descendants are gone.
-    for (const [el, anchor] of links) {
-      if (clone.contains(anchor) && link(el, anchor.textContent.trim()) === '〔临时链接〕') {
-        anchor.textContent = '〔临时链接〕';
-      }
+    // A light DOM clone would include unassigned children and miss shadow text.
+    // Walk rendered nodes without modifying the page or loading any resources.
+    const skip = hidden + ',' + thinking + ',svg,mat-icon,script,style,template,textarea,input,nav,aside,' +
+      '[data-testid="message-actions"],.response-actions';
+    function text(el) {
+      if (el.nodeType === 3) return el.nodeValue;
+      if (el.nodeType !== 1 || el.matches(skip) || invisible(el)) return '';
+      if (el.localName === 'br') return '\n';
+      const value = Array.from(renderedChildren(el), text).join('');
+      if (el.matches(controls) && !el.matches(queryBody) && !el.querySelector(queryBody) &&
+          (action(el.getAttribute('aria-label') || el.title) || action(value.trim()))) return '';
+      if (el.matches('a[href]') && link(el, value.trim()) === '〔临时链接〕') return '〔临时链接〕';
+      return el.matches('p,.query-text-line') ? value + '\n' : value;
     }
-    return escapeText(clone.textContent.trim());
+    return escapeText(text(node).trim());
   }
 
   function roleOf(n) {
@@ -274,23 +270,41 @@ globalThis.threadPickDOM = (() => {
     return '';
   }
 
-  function messageNodes(root, selector) {
+  function messageNodes(root, selector, composed = false) {
     const result = [];
+    const skip = hidden + ',nav,aside,' + thinking;
     const checked = new Map();
     function suppressed(n) {
       if (!n) return false;
-      if (!checked.has(n)) checked.set(n, invisible(n) || suppressed(n.parentElement));
+      if (!checked.has(n)) checked.set(n, invisible(n) || suppressed(parentOf(n)));
       return checked.get(n);
     }
+    function visit(node) {
+      if (node.nodeType !== 1 || node.matches(skip)) return;
+      if (node.matches(selector) && roleOf(node)) {
+        // Some layouts use message-content for both sides of a turn.
+        const wrapper = node.matches('message-content,.response-content,.conversation-container') &&
+          (node.shadowRoot || node).querySelector(queryBody);
+        if (!wrapper) {
+          if (!suppressed(node)) result.push(node);
+          return;
+        }
+      }
+      for (const child of renderedChildren(node)) visit(child);
+    }
+    if (composed) {
+      for (const child of renderedChildren(root)) visit(child);
+      return result;
+    }
     for (const node of root.querySelectorAll(selector)) {
-      if (result.at(-1)?.contains(node) || node.closest(hidden + ',nav,aside,' + thinking) || suppressed(node)) continue;
+      if (result.at(-1)?.contains(node) || node.closest(skip) || suppressed(node)) continue;
       if (!['user', 'assistant'].includes(roleOf(node))) continue;
       result.push(node);
     }
     return result;
   }
 
-  function readNodes(nodes, warnings) {
+  function readNodes(nodes, warnings, keepShells = false) {
     const messages = [];
     for (const node of nodes) {
       const role = roleOf(node);
@@ -306,16 +320,25 @@ globalThis.threadPickDOM = (() => {
       const media = [], attachments = [];
       let content = markdown(node, warnings, thoughtNodes, media, attachments);
       if (!content && role === 'user' && !attachments.length && !media.length &&
-          (node.matches(queryBody) || node.querySelector(queryBody)) && node.textContent.trim()) {
+          (node.matches(queryBody) || node.querySelector(queryBody))) {
         content = fallbackPrompt(node);
       }
-      if (!content && !thought && !attachments.length && !media.length) {
+      const empty = !content && !thought && !attachments.length && !media.length;
+      if (empty && !keepShells) {
         warnings.add('页面中存在未加载的消息，请核对原文。');
         continue;
       }
-      const id = node.dataset.messageId || node.querySelector('[data-message-id]')?.dataset.messageId ||
+      let id = node.dataset.messageId || node.querySelector('[data-message-id]')?.dataset.messageId ||
         node.closest('[data-message-id]')?.dataset.messageId || node.id;
-      messages.push({ id, role, content, ...(attachments.length && { attachments }),
+      if (keepShells && !id) {
+        for (let el = node; el; el = parentOf(el)) {
+          const key = el.dataset.turnId || el.dataset.queryId || el.dataset.responseId || el.dataset.messageUuid ||
+            (el.matches('.conversation-container') && (el.id || el.dataset.id));
+          if (key) { id = role + '-' + key; break; }
+          if (el.matches('.conversation-container,main,[role="main"]')) break;
+        }
+      }
+      messages.push({ id, role, content, ...(empty && { pending: true }), ...(attachments.length && { attachments }),
         ...(media.length && { media }), ...(thought && { thinking: thought }) });
     }
     return messages;
@@ -327,5 +350,5 @@ globalThis.threadPickDOM = (() => {
   function readMessages(root, selector, warnings) {
     return assignIds(readNodes(messageNodes(root, selector), warnings));
   }
-  return { codeBlock, roleOf, messageNodes, readNodes, assignIds, readMessages, canvasPanels };
+  return { codeBlock, link, roleOf, parentOf, queryBody, messageNodes, readNodes, assignIds, readMessages, canvasPanels };
 })();
