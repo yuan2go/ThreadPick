@@ -112,13 +112,17 @@ globalThis.threadPickChatGPT = (() => {
     const text = items.map(t => typeof t === 'string' ? t :
       [t?.summary, t?.content, t?.text, t?.recap].filter(v => typeof v === 'string').join('\n'))
       .filter(Boolean).join('\n\n');
-    return cleanText(text, 'assistant');
+    // An empty thoughts/parts array can accompany a readable public recap.
+    const cleaned = cleanText(text, 'assistant');
+    if (cleaned.trim()) return cleaned;
+    const recap = [c.summary, c.recap].find(s => typeof s === 'string' && s.trim());
+    return recap ? cleanText(recap, 'assistant').trim() : '';
   }
 
   function visibleMedia() {
-    const { messageNodes, readNodes } = globalThis.threadPickDOM;
+    const { messageNodes, readNodes, fileCard } = globalThis.threadPickDOM;
     const nodes = messageNodes(document, '[data-message-author-role],[data-turn]').filter(n =>
-      n.querySelector('img,canvas,canvas-editor,[data-canvas],.canvas-content,[data-testid="canvas"],a[download],.attachment-chip,button'));
+      n.querySelector('img,canvas,canvas-editor,[data-canvas],.canvas-content,[data-testid="canvas"],button,' + fileCard));
     return new Map(readNodes(nodes, new Set()).filter(m => m.id && m.media).map(m => [m.id, m]));
   }
 

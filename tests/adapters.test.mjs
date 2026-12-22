@@ -201,6 +201,74 @@ test('ChatGPT original thought and interruption states are notes across filename
   assert.equal(html.querySelectorAll('article[data-review]').length, 2);
 });
 
+test('ChatGPT ZIP keeps all 42 messages complete with unreadable reasoning and four addressless files', async () => {
+  const names = ['a.pdf', 'b.txt', 'c.md', 'd.zip'];
+  const rows = Array.from({ length: 42 }, (_, i) => [i % 2 ? 'assistant' : 'user', ['sample ' + i]]);
+  rows[0].push({ attachments: names.map(name => ({ name })) });
+  rows[1][1].push({ type: 'thoughts', text: '' });
+  const current = await apiRows(rows);
+  const { notes, issues, ...legacy } = structuredClone(current);
+  legacy.partial = true;
+  for (const conv of [current, legacy]) {
+    const files = unzipStored(Buffer.from(await (await archive(conv)).arrayBuffer()), 'demo');
+    const manifest = JSON.parse(files.get('manifest.json'));
+    assert.equal(manifest.messageCount, 42);
+    assert.equal(manifest.partial, false);
+    assert.deepEqual(manifest.issues, []);
+    assert.deepEqual(manifest.failed.map(f => f.name), names);
+    assert.deepEqual(manifest.notes, ['有思考过程缺少可读取的文字。',
+      '另有 4 个附件无页面直链，已保留文件名占位（详见 manifest.json）']);
+    assert.equal(manifest.status, '导出完成（完整）');
+    assert.doesNotMatch(filename(conv, 'zip'), /待核对/);
+    const report = exporter.report(conv, 42);
+    assert.match(report, /导出完成（完整）· 42 \/ 42 条 · 来源：API/);
+    assert.equal(report.match(/说明 · /g).length, 2);
+    const md = files.get('conversation.md').toString();
+    assert.equal(readExport(md).rows.length, 42);
+    assert.equal(readExport(md).partial, false);
+    for (const text of [md, files.get('conversation.html').toString(), report]) {
+      assert.doesNotMatch(text, /需核对|待核对/);
+    }
+  }
+});
+
+test('Legacy API notes never suppress unknown, explicit or unexplained integrity failures', async () => {
+  const { notes, issues, ...legacy } = await apiRows([['user', ['Q']]]);
+  const thought = '有思考过程缺少可读取的文字。';
+  const summary = '另有 4 个附件无页面直链，已保留文件名占位（详见 manifest.json）';
+  const conv = { ...legacy, partial: true, warnings: [thought, summary] };
+  assert.doesNotMatch(exporter.report(conv, 1), /需核对/);
+  assert.doesNotMatch(filename(conv, 'md'), /待核对/);
+  for (const change of [{ warnings: [] }, { warnings: [thought, '未取回 1 个附件（HTTP 403）'] },
+    { warnings: [summary + '…'] }, { issues: [thought], notes: [] }, { issues: [], notes: [thought, summary] },
+    { source: 'dom' }]) {
+    assert.match(exporter.report({ ...conv, ...change }, 1), /需核对/);
+    assert.match(filename({ ...conv, ...change }, 'md'), /待核对/);
+  }
+});
+
+test('ChatGPT reads a supplied recap when the thoughts array is empty and respects opt-in', async () => {
+  const conv = await apiRows([['assistant', [{ type: 'thoughts', thoughts: [], summary: 'recap text' }, 'A']]]);
+  assert.deepEqual(conv.notes, []);
+  assert.equal(conv.messages[0].thinking, 'recap text');
+  assert.doesNotMatch(toMarkdown(conv), /recap text/);
+  assert.match(toMarkdown(conv, { includeThinking: true }), /recap text/);
+});
+
+test('ChatGPT ZIP recovers a matching standalone file card but never borrows another message’s file', async () => {
+  const conv = await apiRows([['user', ['Q'], { attachments: [{ name: 'a.txt' }, { name: 'b.txt' }] }]],
+    '<div data-message-author-role="user" data-message-id="m0"><div class="file-card" ' +
+    'data-file-name="a.txt" data-download-url="data:text/plain,local">a.txt</div></div>' +
+    '<div data-message-author-role="user" data-message-id="other"><div class="file-card" ' +
+    'data-file-name="b.txt" data-download-url="data:text/plain,unrelated">b.txt</div></div>');
+  const files = unzipStored(Buffer.from(await (await archive(conv)).arrayBuffer()), 'demo');
+  const manifest = JSON.parse(files.get('manifest.json'));
+  assert.equal(files.get('assets/01_a.txt').toString(), 'local');
+  assert.deepEqual(manifest.failed.map(f => f.name), ['b.txt']);
+  assert.match(manifest.notes[0], /1 个附件无页面直链/);
+  assert.equal(manifest.partial, false);
+});
+
 test('ZIP notes keep anonymous media auditable per message without marking the export partial', async () => {
   const conv = await apiRows(['user','assistant'].map(role => [role, [{ type: 'image' }, { type: 'image' }]]));
   const files = unzipStored(Buffer.from(await (await archive(conv)).arrayBuffer()), 'demo');

@@ -113,6 +113,8 @@ async function start() {
     save({ theme: document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark' });
     theme();
   });
+  const version = chrome.runtime.getManifest?.().version;
+  if (version) el('build-version').textContent = 'ThreadPick ' + version;
   function settings(open) {
     el('conversation').hidden = open || !target;
     el('unsupported').hidden = open || !!target;

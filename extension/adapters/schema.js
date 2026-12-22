@@ -127,12 +127,27 @@ export function scopeLabel(conv) {
     '共 ' + (range?.totalRounds ?? roundCount(conv.messages)) + ' 轮', conv.assistantOnly && '仅助手'].filter(Boolean).join(' · ');
 }
 
-// Older callers only supplied warnings. New exports distinguish lost content
-// from information about the original conversation.
+// The pre-split ChatGPT adapter set partial for every warning. Only migrate
+// its exact informational messages. Unknown/explicit integrity flags win.
+const legacyApiNotes = new Set([
+  '有思考过程缺少可读取的文字。',
+  '有思考过程缺少对应的最终回复。',
+  '有消息尚未生成完毕或已中断，请核对原文。',
+  '有消息尚未生成完毕或已中断。',
+]);
+function legacyNote(text) {
+  return legacyApiNotes.has(text) ||
+    /^另有 [1-9]\d* 个附件无页面直链，已保留文件名占位（详见 manifest\.json）$/.test(text);
+}
+
 export function diagnostics(conv) {
-  const notes = [...new Set(conv.notes || [])];
-  const issues = [...new Set(conv.issues ?? (conv.warnings || []).filter(s => !notes.includes(s)))];
-  if (conv.partial && !issues.length) issues.push('可能缺少历史消息，请核对首尾。');
+  const legacy = conv.source === 'api' && conv.issues === undefined && conv.notes === undefined;
+  const warnings = conv.warnings || [];
+  const notes = [...new Set(legacy ? warnings.filter(legacyNote) : conv.notes || [])];
+  const issues = [...new Set(conv.issues ?? warnings.filter(s => !notes.includes(s)))];
+  if (conv.partial && !issues.length && !(legacy && notes.length)) {
+    issues.push('可能缺少历史消息，请核对首尾。');
+  }
   return { issues, notes, partial: issues.length > 0 };
 }
 
