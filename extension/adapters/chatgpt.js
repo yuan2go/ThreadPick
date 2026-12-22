@@ -112,13 +112,17 @@ globalThis.threadPickChatGPT = (() => {
     const text = items.map(t => typeof t === 'string' ? t :
       [t?.summary, t?.content, t?.text, t?.recap].filter(v => typeof v === 'string').join('\n'))
       .filter(Boolean).join('\n\n');
-    return cleanText(text, 'assistant');
+    // An empty thoughts/parts array can accompany a readable public recap.
+    const cleaned = cleanText(text, 'assistant');
+    if (cleaned.trim()) return cleaned;
+    const recap = [c.summary, c.recap].find(s => typeof s === 'string' && s.trim());
+    return recap ? cleanText(recap, 'assistant').trim() : '';
   }
 
   function visibleMedia() {
-    const { messageNodes, readNodes } = globalThis.threadPickDOM;
+    const { messageNodes, readNodes, fileCard } = globalThis.threadPickDOM;
     const nodes = messageNodes(document, '[data-message-author-role],[data-turn]').filter(n =>
-      n.querySelector('img,canvas,canvas-editor,[data-canvas],.canvas-content,[data-testid="canvas"],a[download],.attachment-chip,button'));
+      n.querySelector('img,canvas,canvas-editor,[data-canvas],.canvas-content,[data-testid="canvas"],button,' + fileCard));
     return new Map(readNodes(nodes, new Set()).filter(m => m.id && m.media).map(m => [m.id, m]));
   }
 
@@ -184,32 +188,43 @@ globalThis.threadPickChatGPT = (() => {
     else delete row.attachments;
   }
 
-  function fromPath(path, warnings, media) {
+  function fromPath(path, warnings, media, notes) {
     const messages = [], pending = [], seen = new Set();
+    const unreadable = '有思考过程缺少可读取的文字。';
+    const noReply = '有思考过程缺少对应的最终回复。';
+    const interrupted = '有消息尚未生成完毕或已中断。';
+    const streaming = '消息仍在流式生成，请等待完成后重新导出。';
+    let missingThought = false;
     function flush() {
       if (!pending.length) return;
       const last = messages.at(-1);
       if (last?.role === 'assistant') {
         last.thinking = [last.thinking, ...pending].filter(Boolean).join('\n\n');
       } else {
-        warnings.add('有思考过程缺少对应的最终回复。');
+        notes.add(noReply);
         messages.push({ role: 'assistant', id: 'thinking-' + messages.length,
-          content: '〔未收到最终回复〕', thinking: pending.join('\n\n') });
+          content: '〔未收到最终回复〕', thinking: pending.join('\n\n'), notes: [noReply] });
       }
       pending.length = 0;
     }
     for (const { key, message: m } of path) {
       const role = m.author?.role, meta = m.metadata || {}, c = m.content || {};
       if (!visible(m)) continue;
+      const live = meta.is_streaming === true || m.is_streaming === true;
       if (role === 'assistant' && thoughts.has(c.content_type)) {
+        // A live recap may have no final message to carry its issue yet.
+        if (live) warnings.add(streaming);
         const value = reasoning(c);
         if (value) pending.push(value);
-        else warnings.add('有思考过程缺少可读取的文字。');
+        else { notes.add(unreadable); missingThought = true; }
         continue;
       }
-      if (m.status && m.status !== 'finished_successfully' && m.status !== 'completed') {
-        warnings.add('有消息尚未生成完毕或已中断，请核对原文。');
-      }
+      const rowNotes = new Set(), rowIssues = new Set();
+      if (role === 'assistant' && missingThought) rowNotes.add(unreadable);
+      missingThought = false;
+      // A saved in_progress status alone does not prove a stream is active.
+      if (live) rowIssues.add(streaming);
+      else if (m.status && !['finished_successfully', 'completed'].includes(m.status)) rowNotes.add(interrupted);
       if (role === 'user') flush();
       const parts = Array.isArray(c.parts) && c.parts.length ? c.parts : [c];
       const body = [];
@@ -217,9 +232,9 @@ globalThis.threadPickChatGPT = (() => {
         if (role === 'assistant' && thoughts.has(part?.content_type || part?.type)) {
           const value = reasoning(part);
           if (value) pending.push(value);
-          else warnings.add('有思考过程缺少可读取的文字。');
+          else rowNotes.add(unreadable);
         } else {
-          body.push(partText(part, warnings));
+          body.push(partText(part, rowIssues));
         }
       }
       let content = body.join('\n').replace(/\r\n?/g, '\n');
@@ -231,9 +246,13 @@ globalThis.threadPickChatGPT = (() => {
       });
       if (!content.trim() && !files.length) {
         content = '〔本条消息没有可提取的正文〕';
-        warnings.add('存在空正文，已保留消息位置。');
+        rowIssues.add('存在空正文，已保留消息位置。');
       }
       const row = { id: m.id || key, role, content };
+      if (rowNotes.size) row.notes = [...rowNotes];
+      if (rowIssues.size) row.issues = [...rowIssues];
+      for (const note of rowNotes) notes.add(note);
+      for (const issue of rowIssues) warnings.add(issue);
       if (typeof m.id === 'string' && m.id) identified.add(row);
       if (seen.has(row.id)) throw Error('主线中存在重复的消息 ID，已停止导出。');
       seen.add(row.id);
@@ -346,12 +365,13 @@ globalThis.threadPickChatGPT = (() => {
       branchMode === 'all' ? branches[0].path : threadPickMainline(doc, target.id);
     const title = doc.title || document.title || target.id;
     const media = options.archive ? visibleMedia() : null;
-    const warnings = new Set(), messages = fromPath(path, warnings, media);
+    const warnings = new Set(), notes = new Set();
+    const messages = fromPath(path, warnings, media, notes);
     const result = { source: 'api', title, messages };
     if (selected) result.branchLabel = selected.label;
     if (branchMode === 'all') {
       result.branches = branches.map(b => ({
-        ...metadata(b), messages: b.isCurrent ? messages : fromPath(b.path, warnings, media),
+        ...metadata(b), messages: b.isCurrent ? messages : fromPath(b.path, warnings, media, notes),
       }));
     }
     if (traceUpstream) {
@@ -378,7 +398,7 @@ globalThis.threadPickChatGPT = (() => {
           }
           const parent = conversationData(response.data);
           const parentRows = parentPath(parent, next, childPath);
-          const rows = fromPath(parentRows, warnings, media);
+          const rows = fromPath(parentRows, warnings, media, notes);
           const name = typeof parent.title === 'string' && parent.title.trim() ? parent.title : id;
           parents.unshift({ messages: rows, title: name });
           childPath = parentRows;
@@ -405,7 +425,7 @@ globalThis.threadPickChatGPT = (() => {
           .replace(/共 \d+ 条$/, '共 ' + branch.messageCount + ' 条');
       }
     }
-    return { ...result, partial: warnings.size > 0, warnings: [...warnings] };
+    return { ...result, partial: warnings.size > 0, issues: [...warnings], notes: [...notes], warnings: [...warnings, ...notes] };
   }
 
   return async function capture(target, progress, current = () =>
@@ -454,6 +474,6 @@ globalThis.threadPickChatGPT = (() => {
     const messages = readMessages(document,
       '[data-message-author-role],[data-turn="user"],[data-turn="assistant"],[data-testid^="conversation-turn-"]',
       warnings);
-    return { source: 'dom', title: document.title, messages, partial: true, warnings: [...warnings] };
+    return { source: 'dom', title: document.title, messages, partial: true, issues: [...warnings], notes: [], warnings: [...warnings] };
   };
 })();

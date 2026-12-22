@@ -1,4 +1,5 @@
 import './audit.js';
+import { diagnostics } from './adapters/schema.js';
 import { toMarkdown, toHTML } from './export.js';
 
 const encoder = new TextEncoder();
@@ -99,6 +100,13 @@ export async function archive(conv, { includeThinking = false, signal, progress 
   const cost = (name, bytes) => bytes.length + 76 + encoder.encode(root + name).length * 2;
   let used = 22;
   const originalWarnings = warnings.length;
+  const original = diagnostics(conv);
+  const locations = new Map();
+  for (const branch of conv.branches || [{ messages: conv.messages }]) {
+    branch.messages.forEach((row, index) => locations.set(row, {
+      messageIndex: index + 1, ...(conv.branches && { branchIndex: branch.index }),
+    }));
+  }
   for (const row of new Set(rows)) {
     const items = [...(row.media || [])];
     const mediaNames = new Set(items.map(item => item.name));
@@ -129,7 +137,11 @@ export async function archive(conv, { includeThinking = false, signal, progress 
           // Do not expose a failing URL or signed query from a browser exception.
           const reason = error instanceof AssetError ? error.message : '地址失效、超时或无法读取';
           const label = String(item.name || '附件').replace(/(?:https?:|blob:|data:)\S+/gi, 'file');
-          failed.push({ name: label, reason });
+          // Preserve independent anonymous assets without exposing message or file IDs.
+          const location = label === '媒体' ? { ...locations.get(row), mediaIndex: index + 1 } : {};
+          failed.push({ name: label, reason, ...location });
+          if (reason === noAddress) row.hasNote = true;
+          else row.hasIssue = true;
           seen.set(key, null);
         }
       }
@@ -141,13 +153,21 @@ export async function archive(conv, { includeThinking = false, signal, progress 
     signal?.throwIfAborted();
     // Rebuild summaries if the final size budget evicts another asset.
     warnings.length = originalWarnings;
+    const issues = [...original.issues], notes = [...original.notes];
     const counts = new Map();
     for (const { reason } of failed) counts.set(reason, (counts.get(reason) || 0) + 1);
     if (counts.has(noAddress)) {
-      warnings.push('另有 ' + counts.get(noAddress) + ' 个附件无页面直链，已保留文件名占位（详见 manifest.json）');
+      const note = '另有 ' + counts.get(noAddress) + ' 个附件无页面直链，已保留文件名占位（详见 manifest.json）';
+      notes.push(note);
+      warnings.push(note);
       counts.delete(noAddress);
     }
-    for (const [reason, count] of counts) warnings.push('未取回 ' + count + ' 个附件（' + reason + '）');
+    for (const [reason, count] of counts) {
+      const issue = '未取回 ' + count + ' 个附件（' + reason + '）';
+      issues.push(issue);
+      warnings.push(issue);
+    }
+    Object.assign(conv, { issues, notes, partial: issues.length > 0 });
     conv.panelAssets = panels.assets;
     const docs = [['conversation.md', encoder.encode(toMarkdown(conv, { includeThinking, indexed: true }))],
       ['conversation.html', encoder.encode(toHTML(conv, { includeThinking }))]];
@@ -156,7 +176,8 @@ export async function archive(conv, { includeThinking = false, signal, progress 
     files.push(...entries.map(e => e.meta));
     const manifest = { platform, id, title, url, source, exportedAt, lineage,
       messageCount: conv.messages.length, roundRange: conv.roundRange, assistantOnly: conv.assistantOnly,
-      rangeRequested: conv.rangeRequested, files, failed, warnings };
+      rangeRequested: conv.rangeRequested, files, failed, warnings, issues, notes, partial: conv.partial,
+      status: conv.partial ? '导出完成（需核对）' : '导出完成（完整）', emptyShells: conv.emptyShells };
     docs.push(['manifest.json', encoder.encode(JSON.stringify(manifest, null, 2))]);
     const size = docs.reduce((n, [path, bytes]) => n + cost(path, bytes), used);
     if (size <= total && files.length < 65535) {
@@ -168,7 +189,10 @@ export async function archive(conv, { includeThinking = false, signal, progress 
     if (!entries.length) throw new AssetError('会话正文超过 ZIP 容量上限，请按轮次分段导出。');
     const removed = entries.pop();
     used -= cost(removed.meta.path, removed.bytes);
-    for (const row of rows) if (row.assets) row.assets = row.assets.filter(a => a !== removed.asset);
+    for (const row of rows) if (row.assets?.includes(removed.asset)) {
+      row.hasIssue = true;
+      row.assets = row.assets.filter(a => a !== removed.asset);
+    }
     failed.push({ name: removed.meta.name, reason: full().message });
   }
 }

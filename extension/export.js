@@ -1,4 +1,4 @@
-import { identify, validate, filterConversation, toMarkdown as renderMarkdown, filename } from './adapters/schema.js';
+import { identify, validate, diagnostics, filterConversation, toMarkdown as renderMarkdown, filename } from './adapters/schema.js';
 import { toHTML } from './popup-html.js';
 import { readExport } from './reader.js';
 
@@ -72,13 +72,13 @@ export function selectMessages(conv, options = {}) {
 
 export function report(conv, count) {
   const n = conv.messages.length;
-  const problems = [...new Set(conv.warnings)];
-  if (conv.partial && !problems.length) problems.push('可能缺少历史消息，请核对首尾。');
+  const { issues, notes } = diagnostics(conv);
   const summary = (conv.branches ? conv.branches.length + ' 条分支 · 当前分支 ' : '') +
     count + ' / ' + n + ' 条 · 来源：' + conv.source.toUpperCase() +
     (conv.lineage ? ' · 上游 ' + (conv.lineage.length - 1) + ' 层' : '');
-  return problems.length ? '需核对：' + summary + '\n' + problems.join('\n') :
-    (count === n ? '✓ 完整性校验通过：' : '✓ 已筛选：') + summary;
+  const status = issues.length ? '需核对：' : notes.length ? '✓ 导出完成（完整）· ' :
+    count === n ? '✓ 完整性校验通过：' : '✓ 已筛选：';
+  return [status + summary, ...issues, ...notes.map(note => '说明 · ' + note)].join('\n');
 }
 
 export function openOutput(conv, includeThinking, vault = false) {

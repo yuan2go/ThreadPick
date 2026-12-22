@@ -6,9 +6,9 @@ globalThis.threadPickGemini ??= (() => {
   const selector = queryBody + ',model-response,message-content,[data-message-id],[data-message-author-role],' +
     '.model-response,.assistant-message,.response-content,[data-turn="assistant"],[data-role="model"],[data-role="assistant"]';
   const loading = '[aria-busy="true"],[role="progressbar"],mat-spinner,mat-progress-spinner,' +
-    '.loading,.loading-indicator,[data-loading="true"]';
+    '.loading,.loading-indicator,mat-progress-bar,.spinner,[data-loading="true"],[data-streaming="true"],[data-is-streaming="true"]';
   const maxRounds = 200, maxDuration = 180000, maxIdleBusy = 40, cacheTTL = 60000;
-  function waitForPage(root, scroller, deadline, signal, scroll) {
+  function waitForPage(root, scroller, deadline, signal, scroll, delay = 350) {
     return new Promise((resolve, reject) => {
       let timer, height = scroller.scrollHeight;
       const limit = Math.min(deadline, Date.now() + 800);
@@ -44,7 +44,7 @@ globalThis.threadPickGemini ??= (() => {
         attributeFilter: ['style', 'class', 'aria-busy', 'data-loading'] });
       try {
         scroll();
-        schedule(height === scroller.scrollHeight ? 350 : 180);
+        schedule(height === scroller.scrollHeight ? delay : 180);
       } catch (error) {
         cleanup();
         reject(error);
@@ -148,16 +148,26 @@ globalThis.threadPickGemini ??= (() => {
   function busy(nodes) {
     const end = ancestors(nodes.at(-1));
     const region = ancestors(nodes[0]).find(el => end.includes(el));
-    const indicators = Array.from((region.shadowRoot || region).querySelectorAll(loading));
-    if (region.matches(loading)) indicators.push(region);
-    return indicators.some(n => {
+    const indicators = new Set((region.shadowRoot || region).querySelectorAll(loading));
+    for (const node of nodes) {
+      if (node.shadowRoot) for (const el of node.shadowRoot.querySelectorAll(loading)) indicators.add(el);
+    }
+    if (region.matches(loading)) indicators.add(region);
+    return Array.from(indicators).some(n => {
       if (n.closest('[hidden],[inert],[aria-hidden="true"],nav,aside,header,footer,form,textarea,' +
           '[role="navigation"],[role="complementary"],[role="toolbar"],[role="textbox"],[contenteditable="true"]')) return false;
       const rect = n.getBoundingClientRect();
-      if ((!rect.width && !rect.height) || (n.matches('[role="progressbar"]') && rect.height <= 3)) return false;
+      if (!(rect.width > 0 && rect.height > 0) ||
+          (n.matches('[role="progressbar"],mat-progress-bar') && rect.height <= 3)) return false;
+      const path = [n, ...ancestors(n)];
+      const inMessage = nodes.some(node => path.includes(node));
+      // Only the message stream and its own pagination indicator can block capture.
+      if (!inMessage && n !== region && !n.contains(nodes[0])) {
+        if (parentOf(n) !== region || n.matches('[aria-busy="true"]:not([role="progressbar"]):not([data-loading="true"])')) return false;
+      }
       // A footer spinner after the final message is unrelated to loading older turns.
-      if (!nodes.at(-1).contains(n) && (nodes.at(-1).compareDocumentPosition(n) & Node.DOCUMENT_POSITION_FOLLOWING)) return false;
-      for (let el = n; el; el = el.parentElement) {
+      if (!inMessage && !nodes.at(-1).contains(n) && (nodes.at(-1).compareDocumentPosition(n) & Node.DOCUMENT_POSITION_FOLLOWING)) return false;
+      for (const el of path) {
         const style = getComputedStyle(el);
         if (style.display === 'none' || /hidden|collapse/.test(style.visibility) ||
             style.opacity === '0' || style.position === 'fixed') return false;
@@ -196,13 +206,13 @@ globalThis.threadPickGemini ??= (() => {
       JSON.stringify(row.media) === JSON.stringify(saved[i].media));
   }
   // Use plain data only. Export filters delete fields, and ZIP adds assets to rows.
-  function result(messages, warnings) {
+  function result(messages, warnings, emptyShells = []) {
     const copy = messages.map(row => ({ ...row,
       ...(row.attachments && { attachments: [...row.attachments] }),
       ...(row.media && { media: row.media.map(item => ({ ...item })) }),
     }));
     return { source: 'dom', title: document.title, messages: assignIds(copy),
-      partial: warnings.size > 0, warnings: [...warnings] };
+      partial: warnings.size > 0, issues: [...warnings], notes: [], warnings: [...warnings], emptyShells };
   }
 
   async function capture(target, progress, current = () =>
@@ -218,8 +228,17 @@ globalThis.threadPickGemini ??= (() => {
       throw Error('未找到 Gemini 消息，请等待会话加载完毕。');
     }
     const warnings = new Set();
+    const scroller = container(initial);
+    // Only the current capture keeps handles for unresolved rows. Never cache DOM nodes.
+    const shells = new WeakMap();
     const read = list => {
       const rows = readNodes(list, warnings, true);
+      rows.forEach((row, i) => {
+        if (row.pending) shells.set(row, {
+          node: list[i], top: scroller.scrollTop, index: i, size: rows.length,
+          before: rows[i - 1], after: rows[i + 1],
+        });
+      });
       if (includeThinking === false) for (const row of rows) delete row.thinking;
       return rows;
     };
@@ -233,7 +252,6 @@ globalThis.threadPickGemini ??= (() => {
       return result(snapshot.history, warnings);
     }
     clearCache();
-    const scroller = container(initial);
     const top = scroller.scrollTop, viewport = scroller.clientHeight;
     const viewTop = () => scroller === document.scrollingElement ? 0 : scroller.getBoundingClientRect().top;
     const anchor = initial.find(n => n.getBoundingClientRect().bottom > viewTop()) || initial[0];
@@ -326,17 +344,96 @@ globalThis.threadPickGemini ??= (() => {
       }
       if (stable < 3 && idleBusy < maxIdleBusy) warnings.add('已达到 ' + (Date.now() >= deadline ? '180 秒' : '200 次') +
         '加载上限，可能缺少历史消息，请核对会话首尾。');
+      // Intersection-driven queries may only hydrate near the viewport center.
+      const checkPage = () => {
+        signal?.throwIfAborted();
+        if (!current() || !root.isConnected || !scroller.isConnected) throw Error('会话已切换，请重新打开扩展。');
+      };
+      const locate = row => {
+        const { node, index, size, before, after } = shells.get(row);
+        const list = nodes();
+        const inspect = el => readNodes([el], new Set(), true)[0];
+        if (row.id) {
+          if (list.includes(node) && inspect(node).id === row.id) return node;
+          const matches = list.filter(el => {
+            const candidate = inspect(el);
+            return candidate.role === row.role && candidate.id === row.id;
+          });
+          return matches.length === 1 ? matches[0] : null;
+        }
+        // A remounted anonymous node is safe only in the same window with
+        // matching neighbours. Never infer its identity from an index alone.
+        if (list.includes(node) && !virtual) return node;
+        if (list.length !== size || !list[index] || inspect(list[index]).role !== row.role) return null;
+        const anchored = (saved, i) => saved && !saved.pending && same(saved, inspect(list[i]));
+        return anchored(before, index - 1) || anchored(after, index + 1) ? list[index] : null;
+      };
+      const targets = history.filter(row => row.pending && row.role === 'user');
+      for (const [index, row] of targets.entries()) {
+        checkPage();
+        if (Date.now() >= deadline) break;
+        await progress('正在核对未加载的提问 ' + (index + 1) + ' / ' + targets.length);
+        checkPage();
+        let node = locate(row);
+        if (!node) {
+          await waitForPage(root, scroller, deadline, signal, () => { scroller.scrollTop = shells.get(row).top; }, 200);
+          checkPage();
+          node = locate(row);
+        }
+        if (!node) continue;
+        await waitForPage(root, scroller, deadline, signal, () => node.scrollIntoView?.({ block: 'center' }), 240);
+        checkPage();
+        const mounted = locate(row);
+        if (!mounted) continue;
+        shells.get(row).node = mounted;
+        const [retry] = read([mounted]);
+        if (retry.role === row.role && !retry.pending) history[history.indexOf(row)] = retry;
+      }
+      checkPage();
+      if (targets.length && !loadingHistory) {
+        const finalNodes = nodes();
+        if (!finalNodes.length || busy(finalNodes)) warnings.add('Gemini 仍在加载，请等待生成完成后重新导出。');
+        else {
+          // Centering may remount a subset of the history. Every visible row
+          // must still match the captured sequence before we certify or cache it.
+          let cursor = 0;
+          for (const row of read(finalNodes)) {
+            while (cursor < history.length && !combine(history[cursor], row)) cursor++;
+            if (cursor === history.length) {
+              warnings.add('核对期间 Gemini 消息发生变化，请等待回复完成后重新导出。');
+              break;
+            }
+            cursor++;
+          }
+        }
+      }
+      if (targets.length && Date.now() >= deadline && stable >= 3) warnings.add('已达到 180 秒加载上限，请核对会话首尾。');
       const missing = history.filter(row => row.pending);
+      const emptyShells = missing.map(row => {
+        const { node } = shells.get(row);
+        const tagName = ['user-query', 'user-query-content', 'model-response', 'message-content', 'div', 'span']
+          .includes(node.localName) ? node.localName : 'other';
+        return { role: row.role, tagName, childCount: node.childElementCount };
+      });
       if (missing.length) {
         warnings.add('页面中存在未加载的消息（空壳 ' + missing.length + ' 条，其中用户 ' +
           missing.filter(row => row.role === 'user').length + ' 条），请核对原文。');
-        history = history.filter(row => !row.pending);
+        // Mark the nearest exported neighbour for quick inspection without
+        // inserting a synthetic user turn into the conversation or index.
+        let gap = false;
+        history = history.filter(row => {
+          if (row.pending) { gap = true; return false; }
+          if (gap) row.gapBefore = true;
+          gap = false;
+          return true;
+        });
+        if (gap && history.length) history.at(-1).gapAfter = true;
       }
       if (!warnings.size && history.length) {
         // Restoring the viewport may remount the starting virtual window.
         remember(target.url, includeThinking, history, virtual || descending ? [page, startPage] : [page]);
       }
-      return result(history, warnings);
+      return result(history, warnings, emptyShells);
     } finally {
       // Never change the viewport of a different conversation.
       if (current() && scroller.isConnected) {

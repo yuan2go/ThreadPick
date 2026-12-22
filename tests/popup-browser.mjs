@@ -318,7 +318,15 @@ async function checkPopup(source, launch, unlocked) {
     assert.equal(await print.locator('article.user h3').innerText(), '示例标题');
     assert.doesNotMatch(await print.locator('article.user').innerText(), /复制/);
     assert.equal(await print.locator('.print-bar button').isVisible(), true);
+    for (const role of ['user', 'assistant']) {
+      await print.locator('#show-' + role + ' + span').click();
+      assert.equal(await print.locator('article:visible').count(), 1);
+      assert.equal(await print.locator('article.' + role).isVisible(), true);
+      assert.equal(await print.locator('nav a:visible').count(), 1);
+    }
     await print.emulateMedia({ media: 'print', colorScheme: 'dark' });
+    assert.equal(await print.locator('article:visible').count(), 2);
+    assert.equal(await print.locator('.filters').isVisible(), false);
     assert.equal(await print.locator('.print-bar').isVisible(), false);
     assert.equal(await print.evaluate(() => getComputedStyle(document.body).backgroundColor), 'rgb(255, 255, 255)');
     const pdf = await print.pdf({ preferCSSPageSize: true });

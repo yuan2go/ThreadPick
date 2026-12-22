@@ -29,6 +29,7 @@ const validMessages = rows => Array.isArray(rows) && rows.every(m =>
   (m.layerStart === undefined || nonempty(m.layerStart)) &&
   (m.thinking === undefined || string(m.thinking)) &&
   validAssets(m.assets) &&
+  (m.issues === undefined || strings(m.issues)) && (m.notes === undefined || strings(m.notes)) &&
   (m.attachments === undefined || strings(m.attachments)));
 
 function validBranches(branches, filtered) {
@@ -62,6 +63,7 @@ export function validate(conv) {
       !/^\d{4}-\d\d-\d\dT/.test(conv.exportedAt) || !Number.isFinite(Date.parse(conv.exportedAt)) ||
       !(conv.source === 'dom' || (conv.source === 'api' && target.api)) ||
       (conv.partial !== undefined && typeof conv.partial !== 'boolean') ||
+      (conv.issues !== undefined && !strings(conv.issues)) || (conv.notes !== undefined && !strings(conv.notes)) ||
       !strings(conv.warnings) || !validMessages(conv.messages) || !validAssets(conv.panelAssets) ||
       (conv.source !== 'api' && [conv.branchLabel, conv.branches, conv.lineage].some(v => v !== undefined)) ||
       (conv.branchLabel !== undefined && !nonempty(conv.branchLabel)) ||
@@ -125,6 +127,64 @@ export function scopeLabel(conv) {
     '共 ' + (range?.totalRounds ?? roundCount(conv.messages)) + ' 轮', conv.assistantOnly && '仅助手'].filter(Boolean).join(' · ');
 }
 
+// The pre-split ChatGPT adapter set partial for every warning. Only migrate
+// its exact informational messages. Unknown/explicit integrity flags win.
+const legacyApiNotes = new Set([
+  '有思考过程缺少可读取的文字。',
+  '有思考过程缺少对应的最终回复。',
+  '有消息尚未生成完毕或已中断，请核对原文。',
+  '有消息尚未生成完毕或已中断。',
+]);
+function legacyNote(text) {
+  return legacyApiNotes.has(text) ||
+    /^另有 [1-9]\d* 个附件无页面直链，已保留文件名占位（详见 manifest\.json）$/.test(text);
+}
+
+export function diagnostics(conv) {
+  const legacy = conv.source === 'api' && conv.issues === undefined && conv.notes === undefined;
+  const warnings = conv.warnings || [];
+  const notes = [...new Set(legacy ? warnings.filter(legacyNote) : conv.notes || [])];
+  const issues = [...new Set(conv.issues ?? warnings.filter(s => !notes.includes(s)))];
+  if (conv.partial && !issues.length && !(legacy && notes.length)) {
+    issues.push('可能缺少历史消息，请核对首尾。');
+  }
+  return { issues, notes, partial: issues.length > 0 };
+}
+
+// Transform prose before computing the Markdown index. Keep literals byte-for-byte
+// and do not shift the generated document or message headings.
+export function formatBody(value, shiftHeadings = false) {
+  const text = value.replace(/\r\n?/g, '\n');
+  const tokens = new RegExp([
+    /^[ \t]*(?<fence>`{3,}|~{3,})[^\n]*(?:\n|$)/,
+    /(?<!`)(?<ticks>`+)(?!`)[\s\S]*?(?<!`)\k<ticks>(?!`)/,
+    /\$\$[\s\S]*?\$\$|\$[^\n$]+\$/,
+    /(?<!\\)\\\[(?<block>[\s\S]*?)\\\]|(?<!\\)\\\((?<math>[^\n]*?)\\\)/,
+    /^(?<indent>[ \t]*)(?<heading>#{1,6})(?=[ \t]|$)/,
+    /(?<image>!)?\[(?<label>[^\]\n]+)\]\((?<url>https?:\/\/(?:[^\s()]|\([^\s()]*\))+)\)/,
+  ].map(re => re.source).join('|'), 'gm');
+  let cursor = 0, out = '';
+  for (let match; (match = tokens.exec(text)); ) {
+    const { fence, heading, indent, block, math, image, label, url } = match.groups;
+    if (fence) {
+      const close = new RegExp('^[ \\t]*' + fence[0] + '{' + fence.length + ',}[ \\t]*$', 'gm');
+      close.lastIndex = tokens.lastIndex;
+      if (!close.test(text)) break;
+      tokens.lastIndex = close.lastIndex;
+      continue;
+    }
+    let replacement;
+    if (heading && shiftHeadings) replacement = indent + '#'.repeat(Math.min(6, heading.length + 2));
+    else if (block !== undefined) replacement = '$$' + block + '$$';
+    else if (math !== undefined) replacement = '$' + math + '$';
+    else if (label && !image && Array.from(label).length > 120) replacement = label + ' [来源](' + url + ')';
+    else continue;
+    out += text.slice(cursor, match.index) + replacement;
+    cursor = tokens.lastIndex;
+  }
+  return out + text.slice(cursor);
+}
+
 export function filename(conv, format, opts = {}) {
   const title = Array.from(conv.title.replace(/[<>:"/\\|?*\x00-\x1f]/g, ' ').replace(/\s+/g, ' ').trim())
     .slice(0, 48).join('').replace(/[. ]+$/, '');
@@ -132,7 +192,7 @@ export function filename(conv, format, opts = {}) {
   const requested = opts.startRound !== undefined || opts.endRound !== undefined || opts.roundRange || conv.rangeRequested;
   const start = opts.startRound ?? range?.start ?? 1;
   const end = opts.endRound ?? range?.end ?? roundCount(conv.messages);
-  return [conv.platform, title, conv.id.slice(0, 24), conv.filtered && '已筛选', conv.partial && '待核对',
+  return [conv.platform, title, conv.id.slice(0, 24), conv.filtered && '已筛选', diagnostics(conv).partial && '待核对',
     conv.branches && '全分支', conv.lineage?.length > 1 && '含上游' + (conv.lineage.length-1) + '层',
     requested && 'R' + start + '-' + end, (opts.assistantOnly ?? conv.assistantOnly) && '仅助手'].filter(Boolean).join('-') + '.' + format;
 }
@@ -161,7 +221,10 @@ export function toMarkdown(conv, { includeThinking = false, indexed = false, pre
     ' · 导出时间 ' + conv.exportedAt + ' · 来源 ' + conv.source +
     (conv.branches ? ' · 当前分支共 ' : ' · 共 ') + conv.messages.length + ' 条\n';
   if (conv.rangeRequested || conv.assistantOnly) md += '\n' + scopeLabel(conv) + '\n';
-  for (const warning of conv.warnings) md += '\n> ' + label(warning) + '\n';
+  const { issues, notes, partial } = diagnostics(conv);
+  if (partial || notes.length) md += '\n> ' + (partial ? '导出完成（需核对）' : '导出完成（完整）') + '\n';
+  for (const issue of issues) md += '> 需核对 · ' + label(issue) + '\n';
+  for (const note of notes) md += '> 说明 · ' + label(note) + '\n';
   for (const a of conv.panelAssets || []) md += '\n[Canvas · ' + label(a.name) + '](' + a.path + ')\n';
 
   if (conv.branchLabel) md += '\n**所选分支** ' + label(conv.branchLabel) + '\n';
@@ -180,9 +243,9 @@ export function toMarkdown(conv, { includeThinking = false, indexed = false, pre
       const parts = [];
       if (includeThinking && m.thinking) {
         const heading = preset === 'obsidian' ? '> [!note]- 思考过程' : '> **思考过程**';
-        parts.push(heading + '\n> ' + m.thinking.replace(/\r\n?/g, '\n').replace(/\n/g, '\n> '));
+        parts.push(heading + '\n> ' + formatBody(m.thinking, true).replace(/\n/g, '\n> '));
       }
-      if (m.content) parts.push(m.content);
+      if (m.content) parts.push(formatBody(m.content, true));
       for (const name of m.attachments || []) parts.push('〔附件〕 ' + label(name));
       for (const asset of m.assets || []) {
         parts.push((asset.image ? '!' : '') + '[' + label(asset.name).replace(/[[\]\\]/g, '\\$&') + '](' + asset.path + ')');
@@ -202,7 +265,7 @@ export function toMarkdown(conv, { includeThinking = false, indexed = false, pre
     }
   } else append(conv.messages, true);
   if (indexed) {
-    const index = { v: 2, id: conv.id, size: md.length, partial: !!conv.partial || !!conv.filtered, issues: conv.warnings.length, rows };
+    const index = { v: 2, id: conv.id, size: md.length, partial: partial || !!conv.filtered, issues: issues.length, rows };
     if (conv.lineage?.length > 1) index.source = 'trace';
     md += '<!-- ThreadPick ' + JSON.stringify(index) + ' -->\n';
   }
