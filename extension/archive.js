@@ -31,28 +31,34 @@ function source(src, origin) {
   return url;
 }
 
-async function getAsset(item, origin, signal, remaining) {
-  if (item.kind === 'canvas' && typeof item.text === 'string') {
-    if (item.text.length > single) throw limit();
-    const bytes = encoder.encode(item.text);
-    if (bytes.length > single) throw limit();
-    return { bytes, type: 'text/plain' };
-  }
-  const url = source(item.src, origin);
+async function readAsset(item, origin, signal, remaining, fileFetch, metadata = false) {
+  signal?.throwIfAborted();
   const controller = new AbortController();
   const cancel = () => controller.abort();
   const timer = setTimeout(cancel, 15000);
   signal?.addEventListener('abort', cancel, { once: true });
+  let status;
   try {
+    let url;
+    if (metadata) url = new URL(item.src, origin);
+    else {
+      const direct = new URL(item.src, origin);
+      // Signed file CDN URLs must pass ordinary browser CORS. Never send
+      // cookies or the ChatGPT authorization headers to another origin.
+      const cdn = fileFetch && direct.protocol === 'https:' && !direct.username && !direct.password &&
+        !direct.port && /^(?:[\w-]+\.)*oaiusercontent\.com$/i.test(direct.hostname);
+      url = cdn ? direct : source(item.src, origin);
+    }
     const local = url.protocol === 'data:' || url.protocol === 'blob:';
-    const response = await fetch(url.href, {
-      credentials: local ? 'omit' : 'same-origin', mode: local ? 'cors' : 'same-origin',
+    const sameOrigin = !local && url.origin === origin;
+    const response = await (fileFetch || fetch)(url.href, {
+      credentials: sameOrigin ? 'same-origin' : 'omit', mode: sameOrigin ? 'same-origin' : 'cors',
       redirect: 'error', cache: 'no-store', signal: controller.signal, referrerPolicy: 'no-referrer',
     });
-    if (!response.ok || !response.body) throw new AssetError('HTTP ' + response.status);
-    const type = response.headers.get('content-type')?.split(';')[0].toLowerCase() || '';
-    if (item.kind === 'image' && !imageTypes[type]) throw new AssetError('图片格式不可用');
-    if (!local && /html|xml/.test(type)) throw new AssetError('响应不是可用文件');
+    status = response.status;
+    if (!response.ok || !response.body || status === 206) throw new AssetError('HTTP ' + status);
+    const type = response.headers.get('content-type')?.split(';')[0].trim().toLowerCase() || '';
+    if (/html|xml/.test(type)) throw new AssetError('响应不是可用文件');
     function check(size) {
       if (size > single) throw limit();
       if (size > remaining) throw full();
@@ -68,7 +74,23 @@ async function getAsset(item, origin, signal, remaining) {
       chunks.push(value);
     }
     if (!size) throw new AssetError('文件为空');
-    return { bytes: new Uint8Array(await new Blob(chunks).arrayBuffer()), type };
+    const bytes = new Uint8Array(await new Blob(chunks).arrayBuffer());
+    const prefix = new TextDecoder().decode(bytes.subarray(0, 1024)).trimStart();
+    if (/^(?:<!doctype\s+html|<html\b|<head\b|<body\b|<form\b)/i.test(prefix)) throw new AssetError('响应不是可用文件');
+    if (metadata && (/json/.test(type) || prefix.startsWith('{'))) {
+      let data;
+      try { data = JSON.parse(new TextDecoder().decode(bytes)); } catch { /* Invalid envelope. */ }
+      if (typeof data?.download_url !== 'string' || !data.download_url.trim()) throw new AssetError('未返回文件下载地址');
+      const filename = [data.file_name, data.filename, data.name].find(n => typeof n === 'string' && n.trim());
+      return { download: data.download_url, filename };
+    }
+    if ((/json/.test(type) || /^\{\s*"(?:error|detail|download_url)"\s*:/.test(prefix)) &&
+        !/\.json$/i.test(item.name)) throw new AssetError('响应不是可用文件');
+    if (item.kind === 'image' && !imageTypes[type] && type !== 'application/octet-stream') throw new AssetError('图片格式不可用');
+    return { bytes, type };
+  } catch (error) {
+    if (error instanceof AssetError) error.status = status;
+    throw error;
   } finally {
     clearTimeout(timer);
     controller.abort();
@@ -76,21 +98,63 @@ async function getAsset(item, origin, signal, remaining) {
   }
 }
 
+async function getAsset(item, origin, signal, remaining, fileFetch) {
+  if (item.kind === 'canvas' && typeof item.text === 'string') {
+    if (item.text.length > single) throw limit();
+    const bytes = encoder.encode(item.text);
+    if (bytes.length > single) throw limit();
+    return { bytes, type: 'text/plain' };
+  }
+  const candidates = [];
+  if (item.src) candidates.push([item.src, false]);
+  if (fileFetch) {
+    const { fileId, conversationId, messageId, sandboxPath } = item;
+    if (/^(?:file-|libfile_)[\w-]{1,180}$/.test(fileId)) {
+      candidates.push(['/backend-api/files/' + fileId + '/download', true],
+        ['/backend-api/files/download/' + fileId, true]);
+    }
+    if (/^[\w-]{1,150}$/.test(conversationId || '') && /^[\w-]{1,150}$/.test(messageId || '') &&
+        /^\/mnt\/data\/[^\\?#%\x00-\x1f]+$/.test(sandboxPath) && !sandboxPath.split('/').includes('..')) {
+      const query = new URLSearchParams({ conversation_id: conversationId, message_id: messageId, sandbox_path: 'sandbox:' + sandboxPath });
+      candidates.push(['/backend-api/conversation/' + conversationId + '/interpreter/download?' + query, true]);
+    }
+  }
+  let failure = new AssetError(noAddress);
+  for (const [src, metadata] of candidates) {
+    signal?.throwIfAborted();
+    try {
+      const result = await readAsset({ ...item, src }, origin, signal, remaining, fileFetch, metadata);
+      if (!result.download) return result;
+      const filename = result.filename && !/[\\/:\x00-\x1f]/.test(result.filename) ? result.filename : undefined;
+      const binary = await readAsset({ ...item, name: filename || item.name, src: result.download }, origin, signal, remaining, fileFetch);
+      return { ...binary, filename };
+    } catch (error) {
+      signal?.throwIfAborted();
+      if ([401, 403, 429].includes(error.status) || /超过/.test(error.message)) throw error;
+      failure = error;
+    }
+  }
+  throw failure;
+}
+
 async function sha256(bytes) {
   const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
   return Array.from(hash, n => n.toString(16).padStart(2, '0')).join('');
 }
 
-function basename(name, type) {
+function basename(name, type, generated) {
   const stem = safe(name);
   const ext = imageTypes[type];
   if (ext) return stem.replace(/\.(png|jpe?g|webp|gif|avif|bmp)$/i, '') + '.' + ext;
-  // Store active formats (including Canvas HTML) as inert source text.
+  if (generated && /\.(?:sh|py|js|ts|jsonl|sql|yaml|yml|toml|log|tar|gz|7z|webp|png|jpe?g|gif|mp3|mp4|wav)$/i.test(stem)) return stem;
+  // HTML and unrecognized active formats stay inert.
   return /\.(?:pdf|txt|md|csv|docx|xlsx|pptx|zip|json)$/i.test(stem) ? stem : stem + '.txt';
 }
 
-export async function archive(conv, { includeThinking = false, signal, progress = () => {} } = {}) {
-  const { platform, id, title, url, source, exportedAt, lineage, warnings } = conv;
+export async function archive(conv, { includeThinking = false, signal, progress = () => {}, fileFetch } = {}) {
+  const { platform, id, url, source, exportedAt, lineage, warnings } = conv;
+  const title = conv.title.replace(/\s+/g, ' ').trim();
+  if (platform !== 'chatgpt' || source !== 'api') fileFetch = undefined;
   const root = safe(title) + '-' + safe(id) + '/';
   const rows = conv.branches ? conv.branches.flatMap(b => b.messages) : [...conv.messages];
   const panels = { media: conv.panels };
@@ -107,6 +171,34 @@ export async function archive(conv, { includeThinking = false, signal, progress 
       messageIndex: index + 1, ...(conv.branches && { branchIndex: branch.index }),
     }));
   }
+  // Aggregate after branch/range selection. A later occurrence may supply
+  // the original filename or direct URL missing from the first reference.
+  const groups = new Map();
+  for (const row of locations.keys()) {
+    for (const item of row.media || []) {
+      if (!item.fileId || (!item.libraryUrl && !fileFetch)) continue;
+      const key = item.fileId;
+      let group = groups.get(key);
+      if (!group) {
+        group = { item: { ...item }, indices: new Set(), refs: [] };
+        groups.set(key, group);
+      }
+      const best = group.item;
+      if (!best.src && item.src) best.src = item.src;
+      if (!best.sandboxPath && item.sandboxPath) {
+        const { sandboxPath, messageId, conversationId } = item;
+        Object.assign(best, { sandboxPath, messageId, conversationId });
+      }
+      if (!best.libraryUrl && item.libraryUrl) best.libraryUrl = item.libraryUrl;
+      if (/^(媒体|未命名文件|下载文件|图片)$/.test(best.name) || (!/\.\w+$/.test(best.name) && /\.\w+$/.test(item.name))) best.name = item.name;
+      group.indices.add(locations.get(row).messageIndex);
+      if (item.refIndex == null) item.refIndex = (row.fileRefs ??= []).push({ name: item.name, fileId: key }) - 1;
+      group.refs.push(row.fileRefs[item.refIndex]);
+    }
+  }
+  for (const { item, refs } of groups.values()) {
+    for (const ref of refs) Object.assign(ref, { name: item.name, url: item.libraryUrl || ref.url });
+  }
   for (const row of new Set(rows)) {
     const items = [...(row.media || [])];
     const mediaNames = new Set(items.map(item => item.name));
@@ -115,18 +207,29 @@ export async function archive(conv, { includeThinking = false, signal, progress 
     }
     for (const [index, item] of items.entries()) {
       signal?.throwIfAborted();
-      const name = safe(item.name || '附件');
-      // Share successfully downloaded bytes, but count failures per message.
-      const sourceKey = item.src ? 'url:' + item.src : item.text ? 'text:' + item.text : null;
-      const key = JSON.stringify(row.id ?? null) + ':' + (sourceKey || 'missing:' + index + ':' + name);
+      const group = groups.get(item.fileId);
+      const original = group?.item || item;
+      let name = safe(original.name || '附件');
+      const ref = row.fileRefs?.[item.refIndex];
+      const info = group || ref ? {
+        fileId: original.fileId || null, sourceUrl: original.libraryUrl || ref?.url || null,
+        messageIndices: group ? [...group.indices] : [locations.get(row).messageIndex],
+      } : {};
+      // Known file IDs share one result. Anonymous failures remain per message.
+      const sourceKey = group ? 'id:' + item.fileId : item.src ? 'url:' + item.src : item.text ? 'text:' + item.text : null;
+      const key = group ? sourceKey : JSON.stringify(row.id ?? null) + ':' + (sourceKey || 'missing:' + index + ':' + name);
       if (sourceKey && downloaded.has(sourceKey)) seen.set(key, downloaded.get(sourceKey));
       if (!seen.has(key)) {
         progress('正在归档第 ' + (seen.size + 1) + ' 个文件…');
         try {
-          const { bytes, type } = await getAsset(item, new URL(url).origin, signal, total - used);
-          const path = 'assets/' + String(entries.length + 1).padStart(2, '0') + '_' + basename(name, type);
+          const { bytes, type, filename } = await getAsset(original, new URL(url).origin, signal, total - used, fileFetch);
+          if (filename && !/\.\w+$/.test(name)) {
+            name = safe(filename);
+            for (const link of group?.refs || (ref ? [ref] : [])) link.name = name;
+          }
+          const path = 'assets/' + String(entries.length + 1).padStart(2, '0') + '_' + basename(name, type, !!(group || original.generated || original.sandboxPath));
           if (used + cost(path, bytes) > total) throw full();
-          const meta = { path, name, size: bytes.length, sha256: await sha256(bytes) };
+          const meta = { path, name, size: bytes.length, sha256: await sha256(bytes), ...info };
           const asset = { path, name, image: !!imageTypes[type] };
           entries.push({ meta, bytes, asset });
           used += cost(path, bytes);
@@ -136,17 +239,24 @@ export async function archive(conv, { includeThinking = false, signal, progress 
           signal?.throwIfAborted();
           // Do not expose a failing URL or signed query from a browser exception.
           const reason = error instanceof AssetError ? error.message : '地址失效、超时或无法读取';
-          const label = String(item.name || '附件').replace(/(?:https?:|blob:|data:)\S+/gi, 'file');
+          const label = String(original.name || '附件').replace(/(?:https?:|blob:|data:)\S+/gi, 'file');
           // Preserve independent anonymous assets without exposing message or file IDs.
           const location = label === '媒体' ? { ...locations.get(row), mediaIndex: index + 1 } : {};
-          failed.push({ name: label, reason, ...location });
-          if (reason === noAddress) row.hasNote = true;
-          else row.hasIssue = true;
-          seen.set(key, null);
+          const detail = group || ref ? { fileId: info.fileId, url: info.sourceUrl, messageIndices: info.messageIndices,
+            status: error instanceof AssetError ? error.status ?? null : null } : {};
+          failed.push({ name: label, reason, ...location, ...detail });
+          seen.set(key, { failure: reason });
         }
       }
       const asset = seen.get(key);
-      if (asset && !row.assets?.includes(asset)) (row.assets ??= []).push(asset);
+      if (asset.failure) {
+        if (asset.failure === noAddress) row.hasNote = true;
+        else row.hasIssue = true;
+        if (ref) ref.failed = true;
+      } else {
+        if (ref) ref.path = asset.path;
+        if (!row.assets?.includes(asset)) (row.assets ??= []).push(asset);
+      }
     }
   }
   while (true) {
@@ -191,8 +301,12 @@ export async function archive(conv, { includeThinking = false, signal, progress 
     used -= cost(removed.meta.path, removed.bytes);
     for (const row of rows) if (row.assets?.includes(removed.asset)) {
       row.hasIssue = true;
+      for (const ref of row.fileRefs || []) {
+        if (ref.path === removed.meta.path) { delete ref.path; ref.failed = true; }
+      }
       row.assets = row.assets.filter(a => a !== removed.asset);
     }
-    failed.push({ name: removed.meta.name, reason: full().message });
+    const { name, fileId, sourceUrl, messageIndices } = removed.meta;
+    failed.push({ name, reason: full().message, ...(messageIndices && { fileId, url: sourceUrl, messageIndices, status: null }) });
   }
 }

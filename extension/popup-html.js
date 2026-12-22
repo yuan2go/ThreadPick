@@ -1,4 +1,4 @@
-import { validate, branchHeading, scopeLabel, diagnostics, formatBody } from './adapters/schema.js';
+import { validate, branchHeading, scopeLabel, diagnostics, formatBody, fileOverview } from './adapters/schema.js';
 
 const escape = text => text.replaceAll('&', '&amp;').replaceAll('<', '&lt;')
   .replaceAll('>', '&gt;').replaceAll('"', '&quot;');
@@ -17,7 +17,7 @@ function sandboxLabel(path, description) {
 }
 
 function inline(text) {
-  const pattern = /(`+)(.+?)\1|!?\[([^\]\n]*)\]\((sandbox:[^)\n]+)\)|!?\[(sandbox:[^\]\n]+)\]|\*\*([^*]+)\*\*|(?<!!)\[([^[\]]+)\]\((https?:\/\/(?:[^\s()]|\([^\s()]*\))+)\)/gi;
+  const pattern = /(`+)(.+?)\1|!?\[([^\]\n]*)\]\((sandbox:[^)\n]+)\)|!?\[(sandbox:[^\]\n]+)\]|\*\*([^*]+)\*\*|(?<!!)\[([^[\]]+)\]\((https?:\/\/(?:[^\s()]|\([^\s()]*\))+|assets\/\d+_[\p{L}\p{N}._-]+)\)/giu;
   let html = '', start = 0;
   for (const match of text.matchAll(pattern)) {
     const [span, ticks, code, description, path, bare, strong, label, url] = match;
@@ -54,8 +54,8 @@ function listBlock(lines, index, match) {
   return { html: html + '</' + tag + '>', index };
 }
 
-function body(text) {
-  const lines = formatBody(text).split('\n'), blocks = [];
+function body(text, refs) {
+  const lines = formatBody(text, false, refs).split('\n'), blocks = [];
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i], fence = line.match(/^\s*(`{3,}|~{3,})(.*)$/);
     const item = line.match(listItem);
@@ -108,6 +108,14 @@ function rowStatus(m) {
   return '';
 }
 
+function fileLink(ref) {
+  const name = escape(ref.name);
+  const main = ref.path || ref.url;
+  return (main ? '<a rel="noreferrer" href="' + escape(main) + '">' + name + '</a>' : name) +
+    (ref.path && ref.url ? '（<a rel="noreferrer" href="' + escape(ref.url) + '">在线原链</a>）' : '') +
+    (ref.failed ? '〔未离线打包〕' : '');
+}
+
 function articles(messages, includeThinking, prefix = '', notion = false) {
   function thought(m) {
     if (!includeThinking || !m.thinking) return '';
@@ -117,10 +125,12 @@ function articles(messages, includeThinking, prefix = '', notion = false) {
   }
   return messages.map((m, i) => `${m.layerStart ? '<h2>会话分段 · ' + escape(m.layerStart) + '</h2>' : ''}<article id="${prefix}m${i}" class="${m.role}"${marked(m) ? ' data-review="true"' : ''}><h2>${i+1} · ${m.role === 'user' ? '用户' : '助手'}</h2>
 ${rowStatus(m)}${thought(m)}
-<div class="message">${body(m.content)}</div>
-${(m.assets || []).map(a => a.image ? '<p><img style="max-width:100%" src="' + a.path + '" alt="' + escape(a.name) + '"></p>' :
+<div class="message">${body(m.content, m.fileRefs)}</div>
+${(m.fileRefs || []).filter(ref => !ref.url || !m.content.includes('](' + ref.url + ')'))
+    .map(ref => '<p>' + fileLink(ref) + '</p>').join('')}
+${(m.assets || []).filter(a => a.image || !m.fileRefs?.some(ref => ref.path === a.path)).map(a => a.image ? '<p><img style="max-width:100%" src="' + a.path + '" alt="' + escape(a.name) + '"></p>' :
   '<p><a href="' + a.path + '">' + escape(a.name) + '</a></p>').join('')}
-${(m.attachments || []).map(s => '<p>附件 · ' + escape(s) + '</p>').join('')}</article>`).join(notion ? '<hr>' : '\n');
+${(m.attachments || []).filter(name => !m.fileRefs?.some(ref => ref.name === name)).map(s => '<p>附件 · ' + escape(s) + '</p>').join('')}</article>`).join(notion ? '<hr>' : '\n');
 }
 
 export function toNotionHTML(conv, options) {
@@ -165,7 +175,12 @@ ${conv.branchLabel ? '<p>所选分支 · ' + escape(conv.branchLabel) + '</p>' :
 ${lineage}
 ${issues.map(s => '<p class="issue">需核对 · ' + escape(s) + '</p>').join('')}
 ${notes.map(s => '<p class="note">说明 · ' + escape(s) + '</p>').join('')}</header>`;
-  if (notion) return header + content;
+  const files = fileOverview(conv);
+  const overview = files.length ? '<section class="file-overview"><h2>会话文件与附件总览</h2>' +
+    '<div class="table"><table><thead><tr><th>文件名</th><th>所属消息</th><th>链接</th></tr></thead><tbody>' +
+    files.map(f => '<tr><td>' + escape(f.name) + '</td><td>' + escape(f.numbers) + '</td><td>' +
+      fileLink(f) + '</td></tr>').join('') + '</tbody></table></div></section>' : '';
+  if (notion) return header + overview + content;
   return `<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src file:; style-src 'unsafe-inline'; base-uri 'none'">
@@ -227,7 +242,7 @@ nav.branches{position:sticky;top:2rem;max-height:calc(100vh - 4rem);overflow:aut
   img { max-height: 230mm; object-fit: contain }
 }
 </style></head><body>
-${(conv.panelAssets || []).map(a => '<p><a href="' + a.path + '">Canvas · ' + escape(a.name) + '</a></p>').join('')}${conv.branches ? nav : ''}<main>${header}${toolbar}
+${(conv.panelAssets || []).map(a => '<p><a href="' + a.path + '">Canvas · ' + escape(a.name) + '</a></p>').join('')}${conv.branches ? nav : ''}<main>${header}${overview}${toolbar}
 ${conv.branches ? '' : nav}
 ${content}</main></body></html>`;
 }

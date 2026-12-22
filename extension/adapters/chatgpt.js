@@ -6,6 +6,7 @@ globalThis.threadPickChatGPT = (() => {
 
   function isMedia(part) {
     return part?.asset_pointer || part?.assetPointer || part?.file_id || part?.fileId ||
+      part?.download_url || part?.sandbox_path ||
       /image|audio|video/.test(part?.content_type || part?.type);
   }
 
@@ -15,7 +16,7 @@ globalThis.threadPickChatGPT = (() => {
     const text = part?.text ?? part?.transcript ?? part?.code;
     if (typeof text === 'string') return type === 'code' ? codeBlock(text, part.language) : text;
     if (isMedia(part)) {
-      return '〔媒体引用 · ' + (part.name || part.alt || type || '媒体') + '〕';
+      return '〔媒体引用 · ' + (part.name || part.filename || part.file_name || part.alt || type || '媒体') + '〕';
     }
     if (/citation|reference/.test(type)) return '〔引用 · ' + (part.title || part.name || type) + '〕';
     warnings.add('存在无法转换的消息片段，已保留占位。');
@@ -126,17 +127,102 @@ globalThis.threadPickChatGPT = (() => {
     return new Map(readNodes(nodes, new Set()).filter(m => m.id && m.media).map(m => [m.id, m]));
   }
 
-  function collectMedia(row, parts, files, visible) {
-    // Identity is scoped to this message. Opaque API identifiers never become
-    // fetch targets or leave the adapter in serialized rows.
+  const fileIdPattern = /^(?:libfile_|file-)[A-Za-z0-9_-]{1,180}$/;
+  const tidyTitle = title => typeof title === 'string' ? title.replace(/\s+/g, ' ').trim() : '';
+  function libraryId(value) {
+    if (typeof value !== 'string' || !/^(?:https:\/\/chatgpt\.com)?\/library\?/i.test(value)) return;
+    try {
+      const url = new URL(value, 'https://chatgpt.com');
+      const ids = url.searchParams.getAll('file_id');
+      if (ids.length === 1 && fileIdPattern.test(ids[0])) return ids[0];
+    } catch { /* Not a Library reference. */ }
+  }
+  const libraryUrl = id => 'https://chatgpt.com/library?file_id=' + id;
+  function sandboxPath(value) {
+    if (typeof value !== 'string') return;
+    const path = value.replace(/^sandbox:/, '');
+    if (/^\/mnt\/data\/[^\\?#%\x00-\x1f]{1,500}$/.test(path) &&
+        !path.split('/').some(p => p === '..' || p === '.')) return path;
+  }
+
+  // Inspect only file descriptors in tool results, never execution text or
+  // reasoning. Keep source URLs out of the public file list.
+  function descriptors(values, messageId) {
+    const files = [];
+    function visit(value, depth) {
+      if (!value || depth > 6 || typeof value !== 'object') return;
+      if (Array.isArray(value)) { for (const item of value) visit(item, depth + 1); return; }
+      const id = libraryId(value.url) || libraryId(value.library_url) || libraryId(value.download_url);
+      const path = sandboxPath(value.sandbox_path || value.url);
+      if (id || path || value.file_id || value.fileId || value.asset_pointer || value.assetPointer ||
+          value.download_url || fileIdPattern.test(value.id)) {
+        files.push({ ...value, file_id: id || value.file_id, sandbox_path: path, messageId });
+      }
+      for (const key of ['items', 'files', 'attachments', 'assets', 'parts', 'content_references',
+        'citations', 'metadata', 'result', 'output', 'file', 'content']) visit(value[key], depth + 1);
+    }
+    visit(values, 0);
+    return files;
+  }
+
+  const proseTokens = new RegExp([
+    /^[ \t]*(?<fence>`{3,}|~{3,})[^\n]*(?:\n|$)/,
+    /(?<!`)(?<ticks>`+)(?!`)[\s\S]*?(?<!`)\k<ticks>(?!`)/,
+    /(?<card><card\b[^>]*>[\s\S]*?<\/card\s*>)/,
+    /!?\[(?<label>[^\]\n]*)\]\((?<href>(?:https:\/\/chatgpt\.com)?\/library\?[^\s)]+|sandbox:\/mnt\/data\/[^)\n]+)\)/,
+    /(?<![\w./:-])(?<bare>(?:https:\/\/chatgpt\.com)?\/library\?[^\s<>"'，。；）)\]]+)/,
+  ].map(re => re.source).join('|'), 'gmi');
+
+  function scanProse(text, role, files) {
+    if (!/\/library\?|<card\b|sandbox:\/mnt\/data\//i.test(text)) return text;
+    let start = 0, output = '';
+    proseTokens.lastIndex = 0;
+    for (let m; (m = proseTokens.exec(text)); ) {
+      const { fence, ticks, card, label, href, bare } = m.groups;
+      if (fence) {
+        const end = new RegExp('^[ \\t]*' + fence[0] + '{' + fence.length + ',}[ \\t]*$', 'gm');
+        end.lastIndex = proseTokens.lastIndex;
+        if (!end.test(text)) break;
+        proseTokens.lastIndex = end.lastIndex;
+        continue;
+      }
+      if (ticks) continue;
+      let replacement;
+      if (card) {
+        if (role !== 'assistant') continue;
+        replacement = '〔交互卡片，请在原会话查看〕';
+      } else {
+        const id = libraryId(href || bare), path = sandboxPath(href);
+        if (!id && !path) continue;
+        const name = label && !/^(?:https?:|sandbox:|\/library)/i.test(label) ? label.trim() : path?.split('/').pop();
+        files.push({ file_id: id, library_url: id && libraryUrl(id), sandbox_path: path, name });
+        if (!id) continue;
+        replacement = '[' + (name || '下载文件') + '](' + libraryUrl(id) + ')';
+      }
+      output += text.slice(start, m.index) + replacement;
+      start = proseTokens.lastIndex;
+    }
+    return output + text.slice(start);
+  }
+
+  function collectMedia(row, parts, files, visible, refs, conversationId, archive) {
     const groups = [];
     const imageName = /\.(?:png|jpe?g|webp|gif|avif|bmp|heic)$/i;
     const generic = name => !name || ['媒体', '未命名文件', '图片'].includes(name);
     function add(item, source, preview = false, attachment = false) {
       const ids = [source?.file_id, source?.fileId, source?.id, source?.asset_pointer, source?.assetPointer]
         .filter(v => typeof v === 'string' && v.trim()).map(v => v.trim().replace(/^file-service:\/\//, ''));
+      const fromLink = libraryId(source?.url) || libraryId(source?.download_url) || libraryId(source?.library_url);
+      if (fromLink) ids.unshift(fromLink);
+      const fileId = ids.find(id => fileIdPattern.test(id));
+      const path = sandboxPath(source?.sandbox_path || source?.url);
+      if (libraryId(item.src) || sandboxPath(item.src)) delete item.src;
+      if (fileId) item.fileId = fileId;
+      if (path) Object.assign(item, { sandboxPath: path, conversationId, messageId: source.messageId || row.id });
+      if (fileId && (fromLink || fileId.startsWith('libfile_'))) item.libraryUrl = libraryUrl(fileId);
       const src = item.src;
-      let group = groups.find(g => ids.some(id => g.ids.has(id)) || (src && g.item.src === src));
+      let group = groups.find(g => fileId && g.item.fileId ? fileId === g.item.fileId :
+        ids.some(id => g.ids.has(id)) || (src && g.item.src === src) || (path && g.item.sandboxPath === path));
       if (!group && !generic(item.name)) {
         group = groups.find(g => g.item.name === item.name && (!ids.length || !g.ids.size) &&
           (!src || !g.item.src) && !(preview && g.preview));
@@ -152,9 +238,13 @@ globalThis.threadPickChatGPT = (() => {
       for (const id of ids) group.ids.add(id);
       group.preview ||= preview;
       group.attachment ||= attachment;
-      if ((generic(group.item.name) || (imageName.test(item.name) && !imageName.test(group.item.name))) &&
+      if ((generic(group.item.name) || (/\.\w+$/.test(item.name) && !/\.\w+$/.test(group.item.name))) &&
           !generic(item.name)) group.item.name = item.name;
-      group.item.src ||= src;
+      if (item.fileId) group.item.fileId ||= item.fileId;
+      if (item.libraryUrl) group.item.libraryUrl = item.libraryUrl;
+      if (path && !group.item.sandboxPath) Object.assign(group.item, { sandboxPath: path, conversationId, messageId: item.messageId });
+      if (src && (source?.download_url || !group.item.src)) group.item.src = src;
+      if (item.generated) group.item.generated = true;
       if (item.kind === 'image') group.item.kind = 'image';
     }
     for (const [i, name] of (row.attachments || []).entries()) {
@@ -166,7 +256,15 @@ globalThis.threadPickChatGPT = (() => {
       const type = part?.content_type || part?.type;
       if (!isMedia(part)) continue;
       const src = part.download_url || part.url || part.image_url?.url;
-      add({ name: part.name || part.filename || part.alt || '媒体', kind: /image/.test(type) ? 'image' : 'file', src }, part);
+      add({ name: part.name || part.filename || part.file_name || part.alt || '媒体',
+        kind: /image/.test(type) ? 'image' : 'file', src, generated: !!part.download_url }, part);
+    }
+    for (const ref of refs) {
+      const name = [ref.name, ref.filename, ref.file_name, ref.title, ref.sandbox_path?.split('/').pop()]
+        .find(v => typeof v === 'string' && v.trim() && !/^(?:https?:|sandbox:|data:|blob:)/i.test(v));
+      const image = /image/.test(ref.content_type || ref.type || ref.mime_type) || imageName.test(name);
+      add({ name: name || '媒体', kind: image ? 'image' : 'file', src: ref.download_url || ref.url,
+        generated: true }, ref);
     }
     if (visible?.role === row.role) {
       for (const item of visible.media) add(item, null, true);
@@ -176,19 +274,40 @@ globalThis.threadPickChatGPT = (() => {
     let anonymous = false;
     const media = [], names = new Set();
     for (const { item, ids, attachment } of groups) {
-      if (item.name === '媒体' && !ids.size && !item.src) {
+      if (generic(item.name) && (item.fileId || item.sandboxPath)) {
+        item.name = item.sandboxPath?.split('/').pop() || (item.libraryUrl ? '下载文件' : '媒体');
+      }
+      if (item.name === '媒体' && !ids.size && !item.src && !item.sandboxPath) {
         if (named || anonymous) continue;
         anonymous = true;
       }
+      // Only stable, unsigned file links belong in shareable documents.
+      let url = item.libraryUrl;
+      if (!url && typeof item.src === 'string') {
+        try {
+          const direct = new URL(item.src, location.origin);
+          if (direct.origin === location.origin && !direct.username && !direct.password &&
+              !direct.search && !direct.hash && /^\/(?:files|assets)\/[\w./-]+$/.test(direct.pathname)) url = direct.href;
+        } catch { /* The archive records invalid download URLs. */ }
+      }
+      if (url || item.sandboxPath || item.generated || (item.src && attachment) || (!archive && item.fileId)) {
+        item.refIndex = (row.fileRefs ??= []).push({ name: item.name, fileId: item.fileId, url }) - 1;
+      }
       media.push(item);
-      if (attachment || item.kind !== 'image') names.add(item.name);
+      if (attachment || (item.kind !== 'image' && item.refIndex === undefined)) names.add(item.name);
     }
-    if (media.length) row.media = media;
+    if (archive && media.length) row.media = media;
     if (names.size) row.attachments = [...names];
     else delete row.attachments;
   }
 
-  function fromPath(path, warnings, media, notes) {
+  function fromPath(path, warnings, media, notes, conversationId) {
+    const tools = [];
+    const sources = new Map();
+    let previous;
+    function flushTools() {
+      if (previous && tools.length) previous.refs.push(...tools.splice(0));
+    }
     const messages = [], pending = [], seen = new Set();
     const unreadable = '有思考过程缺少可读取的文字。';
     const noReply = '有思考过程缺少对应的最终回复。';
@@ -209,6 +328,10 @@ globalThis.threadPickChatGPT = (() => {
     }
     for (const { key, message: m } of path) {
       const role = m.author?.role, meta = m.metadata || {}, c = m.content || {};
+      if ((role === 'tool' || c.content_type === 'tool_result') && (!m.channel || m.channel === 'final') &&
+          !meta.is_hidden && !meta.is_visually_hidden_from_conversation) {
+        tools.push(...descriptors([c, meta, m.citations], m.id || key));
+      }
       if (!visible(m)) continue;
       const live = meta.is_streaming === true || m.is_streaming === true;
       if (role === 'assistant' && thoughts.has(c.content_type)) {
@@ -225,7 +348,10 @@ globalThis.threadPickChatGPT = (() => {
       // A saved in_progress status alone does not prove a stream is active.
       if (live) rowIssues.add(streaming);
       else if (m.status && !['finished_successfully', 'completed'].includes(m.status)) rowNotes.add(interrupted);
-      if (role === 'user') flush();
+      if (role === 'user') {
+        flushTools();
+        flush();
+      }
       const parts = Array.isArray(c.parts) && c.parts.length ? c.parts : [c];
       const body = [];
       for (const part of parts) {
@@ -239,12 +365,14 @@ globalThis.threadPickChatGPT = (() => {
       }
       let content = body.join('\n').replace(/\r\n?/g, '\n');
       if (c.content_type === 'code' && c.parts?.length) content = codeBlock(content, c.language);
-      content = cleanText(content, role, meta.content_references);
+      const refs = descriptors([meta.content_references, meta.citations, c.citations, m.citations], m.id || key);
+      if (role === 'assistant') refs.push(...tools.splice(0));
+      content = scanProse(cleanText(content, role, meta.content_references), role, refs);
       const files = (Array.isArray(meta.attachments) ? meta.attachments : []).map(f => {
-        const name = typeof f === 'string' ? f : f?.name || f?.filename;
+        const name = typeof f === 'string' ? f : f?.name || f?.filename || f?.file_name;
         return typeof name === 'string' && name ? name : '未命名文件';
       });
-      if (!content.trim() && !files.length) {
+      if (!content.trim() && !files.length && !refs.length) {
         content = '〔本条消息没有可提取的正文〕';
         rowIssues.add('存在空正文，已保留消息位置。');
       }
@@ -257,12 +385,17 @@ globalThis.threadPickChatGPT = (() => {
       if (seen.has(row.id)) throw Error('主线中存在重复的消息 ID，已停止导出。');
       seen.add(row.id);
       if (files.length) row.attachments = files;
-      if (media) collectMedia(row, parts, meta.attachments, media.get(row.id));
+      previous = { parts, files: meta.attachments, refs };
+      sources.set(row, previous);
       messages.push(row);
       if (role === 'assistant') flush();
     }
     flush();
     if (!messages.length) throw Error('没有读到消息，请等待会话加载完毕后重试。');
+    flushTools();
+    for (const [row, { parts, files, refs }] of sources) {
+      collectMedia(row, parts, files, media?.get(row.id), refs, conversationId, !!media);
+    }
     return messages;
   }
 
@@ -363,15 +496,15 @@ globalThis.threadPickChatGPT = (() => {
     if (branchMode === 'selected' && !selected) throw Error('所选分支已不存在，请重新读取分支列表。');
     const path = selected ? selected.path :
       branchMode === 'all' ? branches[0].path : threadPickMainline(doc, target.id);
-    const title = doc.title || document.title || target.id;
+    const title = tidyTitle(doc.title) || tidyTitle(document.title) || target.id;
     const media = options.archive ? visibleMedia() : null;
     const warnings = new Set(), notes = new Set();
-    const messages = fromPath(path, warnings, media, notes);
+    const messages = fromPath(path, warnings, media, notes, target.id);
     const result = { source: 'api', title, messages };
     if (selected) result.branchLabel = selected.label;
     if (branchMode === 'all') {
       result.branches = branches.map(b => ({
-        ...metadata(b), messages: b.isCurrent ? messages : fromPath(b.path, warnings, media, notes),
+        ...metadata(b), messages: b.isCurrent ? messages : fromPath(b.path, warnings, media, notes, target.id),
       }));
     }
     if (traceUpstream) {
@@ -398,8 +531,8 @@ globalThis.threadPickChatGPT = (() => {
           }
           const parent = conversationData(response.data);
           const parentRows = parentPath(parent, next, childPath);
-          const rows = fromPath(parentRows, warnings, media, notes);
-          const name = typeof parent.title === 'string' && parent.title.trim() ? parent.title : id;
+          const rows = fromPath(parentRows, warnings, media, notes, id);
+          const name = tidyTitle(parent.title) || id;
           parents.unshift({ messages: rows, title: name });
           childPath = parentRows;
           result.lineage.unshift({ id, title: name, url: location.origin + '/c/' + id, messageCount: rows.length });
@@ -460,6 +593,17 @@ globalThis.threadPickChatGPT = (() => {
         if (response?.status === 200) {
           // A broken 200 response must not silently become a shorter DOM export.
           const doc = conversationData(response.data);
+          // Pass a request capability to this ZIP task, never credentials to
+          // conversation data, storage, output pages or the service worker.
+          if (options.archive) options.bindFileFetch?.(async (url, init) => {
+            checkPage();
+            const u = new URL(url);
+            const authenticated = u.origin === location.origin &&
+              /^\/backend-api\/(?:files\/|conversation\/[\w-]+\/interpreter\/download$)/.test(u.pathname);
+            const response = await fetch(url, authenticated ? { ...init, headers } : init);
+            checkPage();
+            return response;
+          });
           return exportAPI(doc, target, options, request, progress, checkPage);
         }
       }
@@ -474,6 +618,6 @@ globalThis.threadPickChatGPT = (() => {
     const messages = readMessages(document,
       '[data-message-author-role],[data-turn="user"],[data-turn="assistant"],[data-testid^="conversation-turn-"]',
       warnings);
-    return { source: 'dom', title: document.title, messages, partial: true, issues: [...warnings], notes: [], warnings: [...warnings] };
+    return { source: 'dom', title: tidyTitle(document.title) || target.id, messages, partial: true, issues: [...warnings], notes: [], warnings: [...warnings] };
   };
 })();

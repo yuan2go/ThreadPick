@@ -69,8 +69,10 @@ export async function runExport({ target, format, options }, signal, progress) {
   };
   if (!permitted(format, options, await readEntitlements())) throw Error('请激活 Pro 后重试。');
   check();
+  let fileFetch;
   const data = await capture(target, includeThinking, null, progress, {
     ...options, includeThinking: !!includeThinking, signal, archive: format === 'zip', inspectOnly: format === 'inspect',
+    bindFileFetch: fn => { fileFetch = fn; },
   });
   check();
   if (data.error) throw Error(data.error);
@@ -98,7 +100,7 @@ export async function runExport({ target, format, options }, signal, progress) {
     if (!selected.filtered && !selected.branches && !selected.branchLabel && !selected.assistantOnly && !selected.rangeRequested) {
       selected.panels = globalThis.threadPickDOM.canvasPanels();
     }
-    const blob = await archive(selected, { includeThinking, signal, progress });
+    const blob = await archive(selected, { includeThinking, signal, progress, fileFetch });
     check();
     download(selected, format, blob);
   } else if (format === 'html') {

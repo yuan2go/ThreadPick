@@ -37,6 +37,7 @@ async function checkPopup(source, launch, unlocked) {
   const origin = 'http://127.0.0.1:18736';
   const demo = JSON.parse(readFileSync('frontend/sample.json', 'utf8'));
   demo.parent_conversation_id = 'original';
+  demo.mapping.answer.message.content.parts.push('[sample.zip](/library?file_id=libfile_demo)');
   demo.mapping.question.message.id = 'question';
   const original = {
     id: 'original', title: '上游示例', current_node: 'question',
@@ -78,6 +79,21 @@ async function checkPopup(source, launch, unlocked) {
     await ctx.route(/^https?:/, async route => {
       const req = route.request(), url = new URL(req.url());
       if (url.origin !== origin) return route.abort();
+      if (url.pathname === '/backend-api/files/libfile_demo/download') {
+        const headers = await req.allHeaders();
+        assert.equal(headers.authorization, 'Bearer fixture-only');
+        assert.equal(headers['chatgpt-account-id'], 'demo-team');
+        assert.equal(headers.cookie, 'fixture=session');
+        assert.equal(headers.referer, undefined);
+        return route.fulfill({ json: { download_url: '/files/sample?sig=temporary-only' } });
+      }
+      if (url.pathname === '/files/sample') {
+        const headers = await req.allHeaders();
+        assert.equal(headers.authorization, undefined);
+        assert.equal(headers['chatgpt-account-id'], undefined);
+        assert.equal(headers.referer, undefined);
+        return route.fulfill({ contentType: 'application/zip', body: 'offline-sample-bytes' });
+      }
       if (url.pathname === '/api/auth/session' || url.pathname.startsWith('/backend-api/')) {
         const headers = await req.allHeaders();
         assert.equal(headers.accept, 'application/json');
@@ -179,6 +195,15 @@ async function checkPopup(source, launch, unlocked) {
     const md = await download('md');
     assert.equal(readExport(md, demo.id).rows.length, 2);
     assert.match(md, /来源 api/);
+    assert.ok(md.includes('会话文件与附件总览') && md.includes('https://chatgpt.com/library?file_id=libfile_demo'));
+    if (unlocked) {
+      const bundle = await download('zip');
+      assert.match(bundle, /assets\/01_sample\.zip/);
+      assert.match(bundle, /offline-sample-bytes/);
+      assert.match(bundle, /在线原链/);
+      assert.doesNotMatch(bundle, /fixture-only|temporary-only|demo-team/);
+      console.log('PASS MV3 Library: scoped metadata fetch, file download, local and online links');
+    }
     assert.doesNotMatch(md, /fixture-only|private=omit/);
     assert.equal(await page.locator('#branch-mode').inputValue(), 'current');
     assert.equal(await page.isChecked('#trace-upstream'), false);
@@ -260,7 +285,7 @@ async function checkPopup(source, launch, unlocked) {
       ['/api/auth/session', 'fixture=session', undefined, undefined, undefined],
       ['/backend-api/conversation/' + demo.id, 'fixture=session', 'Bearer fixture-only', undefined, 'demo-team'],
     ];
-    assert.deepEqual(requests, [...pair, ...pair, ...pair, ...pair,
+    assert.deepEqual(requests, [...pair, ...pair, ...pair, ...pair, ...(unlocked ? pair : []),
       ['/backend-api/conversation/original', 'fixture=session', 'Bearer fixture-only', undefined, 'demo-team']]);
     console.log('PASS MV3 popup: isolated fetch, scoped Bearer, branch selection, upstream HTML, Gemini and share controls');
     // The dock moves keyboard focus to Markdown in its closed shadow tree.
