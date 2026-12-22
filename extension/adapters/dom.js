@@ -28,7 +28,7 @@ globalThis.threadPickDOM = (() => {
     return visible === href || 'https://' + visible === href;
   }
 
-  function link(n, label) {
+  function link(n, label, citation = false) {
     const fallback = label.replace(/[[\]]/g, '\\$&');
     if (!n.hasAttribute('href') || !/^https?:$/.test(n.protocol)) return fallback;
     const url = new URL(n.href);
@@ -37,11 +37,12 @@ globalThis.threadPickDOM = (() => {
     if (url.username || url.password || /^(?:files\.oaiusercontent\.com|.*\.blob\.core\.windows\.net)$/i.test(url.hostname) ||
         [url.searchParams, new URLSearchParams(url.hash.slice(1))].some(params =>
           Array.from(params.keys()).some(key => sensitive.test(key)))) {
+      if (citation) return '';
       return bare || /https?:\/\//i.test(label) ? '〔临时链接〕' : fallback;
     }
     if (n.getAttribute('href').trim().startsWith('#')) return fallback;
-    if (bare) return label;
-    return '[' + (fallback || url.href) + '](' + url.href.replace(/\(/g, '%28').replace(/\)/g, '%29') + ')';
+    if (bare && !citation) return label;
+    return '[' + (bare ? url.hostname : fallback || url.href) + '](' + url.href.replace(/\(/g, '%28').replace(/\)/g, '%29') + ')';
   }
   function ticks(s, min) {
     let size = min;
@@ -242,36 +243,21 @@ globalThis.threadPickDOM = (() => {
   const listLine = /^\s+(?:[-*+]|\d+[.)])\s+/;
 
   function fallbackPrompt(node) {
-    // A detached clone has no computed visibility. Check the live counterparts
-    // before stripping UI and hidden subtrees, without touching the page.
-    // An inert document prevents cloned images from initiating requests.
-    const clone = document.implementation.createHTMLDocument('').importNode(node, true);
-    const links = [];
-    const originals = node.querySelectorAll('*');
-    clone.querySelectorAll('*').forEach((copy, i) => {
-      if (!clone.contains(copy)) return;
-      const el = originals[i];
-      if (el.matches(hidden + ',' + thinking + ',svg,mat-icon,script,style,template,textarea,input,nav,aside,' +
-          '[data-testid="message-actions"],.response-actions') || invisible(el)) {
-        copy.remove();
-      } else if (el.matches(controls) && !el.matches(queryBody) && !el.querySelector(queryBody) &&
-          (action(el.getAttribute('aria-label') || el.title) || action(el.textContent.trim()))) {
-        copy.remove();
-      } else if (el.matches('a[href]')) {
-        links.push([el, copy]);
-      } else if (el.localName === 'br') {
-        copy.replaceWith('\n');
-      } else if (el.matches('p,.query-text-line')) {
-        copy.append('\n');
-      }
-    });
-    // Apply the same signed-link policy after hidden descendants are gone.
-    for (const [el, anchor] of links) {
-      if (clone.contains(anchor) && link(el, anchor.textContent.trim()) === '〔临时链接〕') {
-        anchor.textContent = '〔临时链接〕';
-      }
+    // A light DOM clone would include unassigned children and miss shadow text.
+    // Walk rendered nodes without modifying the page or loading any resources.
+    const skip = hidden + ',' + thinking + ',svg,mat-icon,script,style,template,textarea,input,nav,aside,' +
+      '[data-testid="message-actions"],.response-actions';
+    function text(el) {
+      if (el.nodeType === 3) return el.nodeValue;
+      if (el.nodeType !== 1 || el.matches(skip) || invisible(el)) return '';
+      if (el.localName === 'br') return '\n';
+      const value = Array.from(renderedChildren(el), text).join('');
+      if (el.matches(controls) && !el.matches(queryBody) && !el.querySelector(queryBody) &&
+          (action(el.getAttribute('aria-label') || el.title) || action(value.trim()))) return '';
+      if (el.matches('a[href]') && link(el, value.trim()) === '〔临时链接〕') return '〔临时链接〕';
+      return el.matches('p,.query-text-line') ? value + '\n' : value;
     }
-    return escapeText(clone.textContent.trim());
+    return escapeText(text(node).trim());
   }
 
   function roleOf(n) {
@@ -334,7 +320,7 @@ globalThis.threadPickDOM = (() => {
       const media = [], attachments = [];
       let content = markdown(node, warnings, thoughtNodes, media, attachments);
       if (!content && role === 'user' && !attachments.length && !media.length &&
-          (node.matches(queryBody) || node.querySelector(queryBody)) && node.textContent.trim()) {
+          (node.matches(queryBody) || node.querySelector(queryBody))) {
         content = fallbackPrompt(node);
       }
       const empty = !content && !thought && !attachments.length && !media.length;

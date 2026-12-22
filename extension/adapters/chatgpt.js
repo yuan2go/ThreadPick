@@ -49,7 +49,7 @@ globalThis.threadPickChatGPT = (() => {
         if (!a.hostname) continue;
         const title = typeof item.title === 'string' ? item.title.replace(/[\r\n\uE200-\uE202]/g, ' ').trim() : '';
         // Reuse the DOM export policy for temporary URLs and embedded credentials.
-        const label = globalThis.threadPickDOM.link(a, title || a.hostname);
+        const label = globalThis.threadPickDOM.link(a, title || a.hostname, true);
         if (label.startsWith('[') && label.endsWith(')')) labels.add(label);
       }
       if (!labels.size) continue;
@@ -135,7 +135,7 @@ globalThis.threadPickChatGPT = (() => {
       let group = groups.find(g => ids.some(id => g.ids.has(id)) || (src && g.item.src === src));
       if (!group && !generic(item.name)) {
         group = groups.find(g => g.item.name === item.name && (!ids.length || !g.ids.size) &&
-          (!src || !g.item.src || preview));
+          (!src || !g.item.src) && !(preview && g.preview));
       }
       if (!group && preview && item.kind === 'image') {
         group = groups.find(g => !g.preview && g.item.kind === 'image' && !g.item.src &&

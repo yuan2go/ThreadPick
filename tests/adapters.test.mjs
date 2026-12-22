@@ -134,6 +134,39 @@ test('ChatGPT preserves literal Markdown, math, malformed replies and code parts
   assert.equal(conv.messages[2].content, '```\n' + token + '\n```');
 });
 
+test('Gemini fallback reads only rendered slot text and never unassigned light DOM', async () => {
+  const { window, run } = fixture(gem, '<user-query>unassigned</user-query>' +
+    '<user-query><span slot="prompt">visible</span>unassigned</user-query><model-response>answer</model-response>');
+  for (const node of window.document.querySelectorAll('user-query')) {
+    node.attachShadow({ mode: 'open' }).innerHTML = '<div role="toolbar"><slot name="prompt"></slot>' +
+      '<button>复制</button><span hidden>hidden</span></div>';
+  }
+  window.setTimeout = queueMicrotask;
+  const conv = await run();
+  assert.deepEqual(conv.messages.map(m => m.content), ['visible', 'answer']);
+  assert.equal(conv.partial, true);
+  assert.match(conv.warnings.join(''), /空壳 1 条/);
+});
+
+test('ChatGPT ZIP keeps same-label previews at distinct URLs and reuses an exact URL', async () => {
+  const html = '<div data-message-author-role="assistant" data-message-id="m0">' +
+    ['YQ==', 'Yg==', 'YQ=='].map(value => '<img alt="chart" src="data:image/png;base64,' + value + '">').join('') + '</div>';
+  const conv = await apiRows([['assistant', ['A']]], html);
+  const files = unzipStored(Buffer.from(await (await archive(conv)).arrayBuffer()), 'demo');
+  assert.equal(files.get('assets/01_chart.png').toString(), 'a');
+  assert.equal(files.get('assets/02_chart.png').toString(), 'b');
+  assert.equal(JSON.parse(files.get('manifest.json')).files.length, 4);
+});
+
+test('ChatGPT keeps safe URL-shaped citation titles without exposing signed URLs', async () => {
+  const url = 'https://example.org/a', signed = url + '?token=omit';
+  const refs = [url, signed].map((value, i) => ({ matched_text: control('cite' + i), url: value, title: value }));
+  const conv = await apiRows([['assistant', ['A ' + refs.map(ref => ref.matched_text).join(' ')],
+    { content_references: refs }]]);
+  assert.equal(conv.messages[0].content, 'A [example.org](https://example.org/a)');
+  assert.doesNotMatch(toHTML(conv), /omit/);
+});
+
 test('ChatGPT API exports precisely 220 turns on the selected path and preserves rich content', async () => {
   const { window, run } = fixture(chat);
   const calls = [];
