@@ -2,10 +2,9 @@
 // Keep plain message snapshots, never detached DOM subtrees or position-based IDs.
 // Popup launches can re-inject this script. Keep a single isolated-world instance.
 globalThis.threadPickGemini ??= (() => {
-  const { messageNodes, readNodes, assignIds } = globalThis.threadPickDOM;
-  const selector = 'user-query,user-query-content,model-response,message-content,[data-message-id],[data-message-author-role],' +
-    '.user-query,.model-response,.user-message,.assistant-message,.query-text,.response-content,' +
-    '[data-role="user"],[data-role="model"],[data-role="assistant"]';
+  const { messageNodes, parentOf, queryBody, readNodes, assignIds } = globalThis.threadPickDOM;
+  const selector = queryBody + ',model-response,message-content,[data-message-id],[data-message-author-role],' +
+    '.model-response,.assistant-message,.response-content,[data-turn="assistant"],[data-role="model"],[data-role="assistant"]';
   const loading = '[aria-busy="true"],[role="progressbar"],mat-spinner,mat-progress-spinner,' +
     '.loading,.loading-indicator,[data-loading="true"]';
   const maxRounds = 200, maxDuration = 180000, maxIdleBusy = 40, cacheTTL = 60000;
@@ -52,7 +51,7 @@ globalThis.threadPickGemini ??= (() => {
       }
     });
   }
-  const same = (a, b) => a.role === b.role && a.id === b.id &&
+  const same = (a, b) => a.role === b.role && a.id === b.id && a.pending === b.pending &&
     a.content === b.content && a.thinking === b.thinking &&
     JSON.stringify(a.attachments) === JSON.stringify(b.attachments);
   const equal = (a, b) => a.length === b.length && a.every((m, i) => same(m, b[i]));
@@ -60,56 +59,96 @@ globalThis.threadPickGemini ??= (() => {
   function positions(rows) {
     const result = new Map();
     rows.forEach((m, i) => {
-      const key = m.role + (m.id ? ':id:' + m.id : ':text:' + m.content);
+      if (m.pending && !m.id) return;
+      const key = m.role + (m.id ? ':id:' + m.id : ':text:' + JSON.stringify([m.content, m.attachments]));
       result.set(key, result.has(key) ? -1 : i);
     });
     return result;
   }
 
+  function combine(a, b) {
+    if (a.role !== b.role || (a.id && b.id && a.id !== b.id)) return null;
+    if (a.pending || b.pending) return a.pending ? b : a;
+    // A file chip can hydrate before its accompanying prompt.
+    if (a.role === 'user' && a.content !== b.content && (!a.content || !b.content) &&
+        JSON.stringify(a.attachments) === JSON.stringify(b.attachments)) return a.content ? a : b;
+    if (!same(a, b)) return null;
+    return b.media ? b : a;
+  }
+
   function merge(history, page) {
     if (!history.length) return page;
-    // Only align a window on an unambiguous anchor. Check every overlapping row,
-    // including repeated questions. A gap or a branch change cannot be inferred.
-    const old = positions(history);
-    let start, hasId = false;
+    const old = positions(history), anchors = [];
     for (const [key, index] of positions(page)) {
       const previous = old.get(key);
       if (index < 0 || !(previous >= 0)) continue;
-      if (start !== undefined && start !== previous - index) {
+      if (anchors.length && previous <= anchors.at(-1)[0]) {
         throw Error('Gemini 消息顺序发生变化，请等待回复完成后重新导出。');
       }
-      start = previous - index;
-      if (page[index].id) hasId = true;
+      anchors.push([previous, index]);
     }
-    if (start === undefined) {
-      // A growing non-virtual list may consist entirely of identical prompts.
+    if (!anchors.length) {
+      // Hydration may be the only change in an otherwise anonymous window.
+      if (page.length === history.length && (history.some(m => m.pending) || page.some(m => m.pending)) &&
+          page.every((m, i) => combine(history[i], m))) return page.map((m, i) => combine(history[i], m));
       if (page.length > history.length && equal(page.slice(-history.length), history)) return page;
-      throw Error('Gemini 历史消息缺少可靠的重叠位置，无法确认是否漏导。请重新加载会话后重试。');
+      return null;
     }
-    const overlap = Math.min(page.length, history.length - start) - Math.max(0, -start);
-    if (!hasId && overlap < 2 && page.length > overlap && history.length > overlap) {
+    const [h, p] = anchors[0];
+    if (anchors.length === 1 && !page[p].id && Math.min(h, p) === 0 &&
+        Math.min(history.length - h, page.length - p) === 1 && page.length > 1 && history.length > 1) {
       throw Error('Gemini 仅找到一条无 ID 的重叠消息，无法确认是否漏导。请重新加载会话后重试。');
     }
-    for (let i = Math.max(0, -start); i < page.length && start + i < history.length; i++) {
-      if (!same(history[start + i], page[i])) {
-        throw Error('Gemini 消息内容发生变化，请等待加载完成后重试。');
+    // Align relative to stable neighbours. A user row can be mounted or
+    // unmounted between two answers without changing either answer's identity.
+    const merged = [];
+    function append(left, right, backwards = false) {
+      if (backwards) { left.reverse(); right.reverse(); }
+      const rows = [];
+      let i = 0, j = 0;
+      while (i < left.length && j < right.length) {
+        const row = combine(left[i], right[j]);
+        if (row) { rows.push(row); i++; j++; }
+        else if (left[i].role === 'user' && right[j].role === 'assistant') rows.push(left[i++]);
+        else if (right[j].role === 'user' && left[i].role === 'assistant') rows.push(right[j++]);
+        else throw Error('Gemini 消息内容发生变化，请等待加载完成后重试。');
       }
+      const all = rows.concat(left.slice(i), right.slice(j));
+      merged.push(...(backwards ? all.reverse() : all));
     }
-    return [...history.slice(0, Math.max(0, start)), ...page, ...history.slice(start + page.length)];
+    append(history.slice(0, h), page.slice(0, p), true);
+    let i = h, j = p;
+    for (const [a, b] of anchors) {
+      if (i < a || j < b) append(history.slice(i, a), page.slice(j, b));
+      const row = combine(history[a], page[b]);
+      if (!row) throw Error('Gemini 消息内容发生变化，请等待加载完成后重试。');
+      merged.push(row);
+      i = a + 1;
+      j = b + 1;
+    }
+    append(history.slice(i), page.slice(j));
+    return merged;
+  }
+
+  function ancestors(node) {
+    const result = [];
+    for (let el = parentOf(node); el; el = parentOf(el)) result.push(el);
+    return result;
   }
 
   function container(nodes) {
-    for (let n = nodes[0].parentElement; n; n = n.parentElement) {
-      if (n.scrollHeight > n.clientHeight && n.contains(nodes.at(-1)) &&
+    const end = ancestors(nodes.at(-1));
+    for (const n of ancestors(nodes[0])) {
+      if (n.scrollHeight > n.clientHeight && end.includes(n) &&
           !/^(hidden|clip|visible)$/.test(getComputedStyle(n).overflowY)) return n;
     }
     return document.scrollingElement || document.documentElement;
   }
 
   function busy(nodes) {
-    let region = nodes[0].parentElement;
-    while (!region.contains(nodes.at(-1))) region = region.parentElement;
-    const indicators = Array.from(region.querySelectorAll(loading));
+    const end = ancestors(nodes.at(-1));
+    const region = ancestors(nodes[0]).find(el => end.includes(el));
+    const indicators = Array.from((region.shadowRoot || region).querySelectorAll(loading));
     if (region.matches(loading)) indicators.push(region);
     return indicators.some(n => {
       if (n.closest('[hidden],[inert],[aria-hidden="true"],nav,aside,header,footer,form,textarea,' +
@@ -128,7 +167,7 @@ globalThis.threadPickGemini ??= (() => {
   }
 
   function hasSpacer(edge, scroller, viewport, bottom = false) {
-    for (let node = edge; node && node !== scroller; node = node.parentElement) {
+    for (let node = edge; node && node !== scroller; node = parentOf(node)) {
       const spacer = bottom ? node.nextElementSibling : node.previousElementSibling;
       if (spacer && spacer.getBoundingClientRect().height > viewport &&
           (!spacer.textContent.trim() || spacer.matches('[aria-hidden="true"],[class*="spacer" i]'))) return true;
@@ -172,7 +211,7 @@ globalThis.threadPickGemini ??= (() => {
     if (!current()) throw Error('会话已切换，请重新打开扩展。');
     const deadline = Date.now() + maxDuration;
     const root = document.querySelector('main,[role="main"]') || document;
-    const nodes = () => messageNodes(root, selector);
+    const nodes = () => messageNodes(root, selector, true);
     const initial = nodes();
     if (!initial.length) {
       clearCache();
@@ -180,7 +219,7 @@ globalThis.threadPickGemini ??= (() => {
     }
     const warnings = new Set();
     const read = list => {
-      const rows = readNodes(list, warnings);
+      const rows = readNodes(list, warnings, true);
       if (includeThinking === false) for (const row of rows) delete row.thinking;
       return rows;
     };
@@ -203,35 +242,34 @@ globalThis.threadPickGemini ??= (() => {
     let virtual = false, idleBusy = 0;
     let first = initial[0], last = initial.at(-1);
     // If the viewport has virtual spacers, walk with overlap instead of jumping over unseen rows.
-    const bottomGap = () => height - scroller.scrollTop - (last.getBoundingClientRect().bottom - viewTop());
-    let descending = last.getClientRects().length && bottomGap() > viewport && hasSpacer(last, scroller, viewport, true);
+    const bottomGap = height - scroller.scrollTop - (last.getBoundingClientRect().bottom - viewTop());
+    const unseenTail = viewport && bottomGap > viewport && hasSpacer(last, scroller, viewport, true);
+    let descending = false, retryTop;
     try {
       for (let round = 1; round <= maxRounds && stable < 3 && Date.now() < deadline; round++) {
         signal?.throwIfAborted();
         if (!current()) throw Error('会话已切换，请重新打开扩展。');
-        await progress('正在滚动加载 Gemini 历史消息… 第 ' + round + ' 次，已找到 ' + history.length + ' 条');
+        const phase = descending ? '正在分段核对 Gemini 消息' : '正在滚动加载 Gemini 历史消息';
+        await progress(phase + '… 第 ' + round + ' 次，已找到 ' + history.filter(m => !m.pending).length + ' 条');
         const step = Math.max(1, Math.floor(viewport * 0.75));
         const gap = scroller.scrollTop + first.getBoundingClientRect().top - viewTop();
-        if (descending && (bottomGap() <= viewport || scroller.scrollTop + viewport >= height - 1)) descending = false;
         if (!virtual && viewport && gap > viewport) virtual = hasSpacer(first, scroller, viewport);
         const before = scroller.scrollTop;
+        const jumping = !descending && !virtual && viewport && before > step;
         await waitForPage(root, scroller, deadline, signal, () => {
           if (idleBusy) return;
-          if (descending) scroller.scrollTop += step;
-          else scroller.scrollTop = virtual ? Math.max(0, before - step) : 0;
+          if (descending) scroller.scrollTop = Math.min(height - viewport, before + step);
+          else scroller.scrollTop = virtual ? Math.max(0, (retryTop ?? before) - step) : 0;
+          retryTop = undefined;
         });
         signal?.throwIfAborted();
         if (!current() || !root.isConnected || !scroller.isConnected) {
           throw Error('会话已切换或重新加载，请重新打开扩展。');
         }
         const list = nodes(), h = scroller.scrollHeight;
-        if (!list.length) {
-          stable = 0;
-          continue;
-        }
-        if (!first.isConnected || (list[0] !== first && !list.includes(first))) virtual = true;
+        if (!first.isConnected || (list.length && list[0] !== first && !list.includes(first))) virtual = true;
         const wasLoading = loadingHistory;
-        loadingHistory = busy(list);
+        loadingHistory = !list.length || busy(list);
         // An unchanged spinner can represent a slow request. Never certify or
         // cache an incomplete window, even if the indicator is replaced each tick.
         if (loadingHistory) {
@@ -246,10 +284,6 @@ globalThis.threadPickGemini ??= (() => {
         }
         idleBusy = 0;
         const next = read(list);
-        if (!next.length) {
-          stable = 0;
-          continue;
-        }
         const unchanged = equal(page, next);
         if (unchanged && list[0] !== first && list.at(-1) !== last && !next.some(m => m.id)) {
           warnings.add('消息节点已替换且缺少 ID，无法确认重复内容的条数。');
@@ -257,8 +291,19 @@ globalThis.threadPickGemini ??= (() => {
         first = list[0];
         last = list.at(-1);
         const previous = history.length;
-        if (!unchanged) history = merge(history, next);
-        else next.forEach((row, i) => {
+        if (!unchanged) {
+          const combined = merge(history, next);
+          if (!combined) {
+            // A spacer-free virtualizer can reveal itself only after the jump.
+            // Retry from the last known window, never concatenate across a gap.
+            if (!jumping) throw Error('Gemini 历史消息缺少可靠的重叠位置，无法确认是否漏导。请重新加载会话后重试。');
+            virtual = true;
+            retryTop = before;
+            stable = 0;
+            continue;
+          }
+          history = combined;
+        } else next.forEach((row, i) => {
           // A lazy preview URL can resolve without changing the message text.
           if (row.media) page[i].media = row.media;
         });
@@ -268,12 +313,28 @@ globalThis.threadPickGemini ??= (() => {
           stable + 1 : 0;
         if (!unchanged) page = next;
         height = h;
+        if (descending) {
+          const atBottom = scroller.scrollTop + viewport >= height - 1;
+          stable = atBottom || (!wasLoading && scroller.scrollTop === before) ? 3 : 0;
+        } else if (stable === 3 && viewport && height > viewport &&
+            (unseenTail || history.some((row, i) => row.pending ||
+              (row.role === 'assistant' && history[i - 1]?.role === 'assistant')))) {
+          // Only revisit the viewport when the jump may have skipped lazy rows.
+          descending = true;
+          stable = 0;
+        }
       }
       if (stable < 3 && idleBusy < maxIdleBusy) warnings.add('已达到 ' + (Date.now() >= deadline ? '180 秒' : '200 次') +
         '加载上限，可能缺少历史消息，请核对会话首尾。');
+      const missing = history.filter(row => row.pending);
+      if (missing.length) {
+        warnings.add('页面中存在未加载的消息（空壳 ' + missing.length + ' 条，其中用户 ' +
+          missing.filter(row => row.role === 'user').length + ' 条），请核对原文。');
+        history = history.filter(row => !row.pending);
+      }
       if (!warnings.size && history.length) {
         // Restoring the viewport may remount the starting virtual window.
-        remember(target.url, includeThinking, history, virtual ? [page, startPage] : [page]);
+        remember(target.url, includeThinking, history, virtual || descending ? [page, startPage] : [page]);
       }
       return result(history, warnings);
     } finally {

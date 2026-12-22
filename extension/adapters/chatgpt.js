@@ -4,12 +4,17 @@ globalThis.threadPickChatGPT = (() => {
   const { valid, relation, parentPath, join, identified } = globalThis.threadPickUpstream;
   const { threadPickMainline, threadPickBranches } = globalThis;
 
+  function isMedia(part) {
+    return part?.asset_pointer || part?.assetPointer || part?.file_id || part?.fileId ||
+      /image|audio|video/.test(part?.content_type || part?.type);
+  }
+
   function partText(part, warnings) {
     if (typeof part === 'string') return part;
     const type = part?.content_type || part?.type;
     const text = part?.text ?? part?.transcript ?? part?.code;
     if (typeof text === 'string') return type === 'code' ? codeBlock(text, part.language) : text;
-    if (part?.asset_pointer || /image|audio|video/.test(type)) {
+    if (isMedia(part)) {
       return '〔媒体引用 · ' + (part.name || part.alt || type || '媒体') + '〕';
     }
     if (/citation|reference/.test(type)) return '〔引用 · ' + (part.title || part.name || type) + '〕';
@@ -17,12 +22,97 @@ globalThis.threadPickChatGPT = (() => {
     return '〔无法识别的内容片段〕';
   }
 
+  function questionReply(value) {
+    const match = value.trim().match(/^<send_user_message_question_reply>([\s\S]*)<\/send_user_message_question_reply>$/);
+    if (!match) return;
+    let items;
+    try { items = JSON.parse(match[1]); } catch { return value; }
+    if (!Array.isArray(items) || !items.length ||
+        !items.every(item => typeof item?.question === 'string' && typeof item.answer === 'string')) return value;
+    return items.map(({ question, answer }) => '- **问题**：' + question + ' / **回答**：' + answer).join('\n');
+  }
+
+  function references(text, refs) {
+    const links = new Map();
+    for (const ref of Array.isArray(refs) ? refs : []) {
+      if (!ref) continue;
+      const { matched_text: token, start_idx: start, end_idx: end } = ref;
+      const indexed = Number.isInteger(start) && Number.isInteger(end) && start >= 0 && end <= text.length && end > start;
+      const key = indexed ? text.slice(start, end) : token;
+      if (typeof key !== 'string' || !/^\uE200[^\uE200\uE201]*\uE201$/.test(key) || (token && key !== token)) continue;
+      const sources = [ref, ...(Array.isArray(ref.items) ? ref.items : [])];
+      const labels = new Set();
+      for (const item of sources) {
+        if (typeof item?.url !== 'string' || !/^https?:\/\//i.test(item.url)) continue;
+        const a = document.createElement('a');
+        a.href = item.url;
+        if (!a.hostname) continue;
+        const title = typeof item.title === 'string' ? item.title.replace(/[\r\n\uE200-\uE202]/g, ' ').trim() : '';
+        // Reuse the DOM export policy for temporary URLs and embedded credentials.
+        const label = globalThis.threadPickDOM.link(a, title || a.hostname);
+        if (label.startsWith('[') && label.endsWith(')')) labels.add(label);
+      }
+      if (!labels.size) continue;
+      const id = indexed ? start : key;
+      const label = [...labels].join(' ');
+      links.set(id, links.has(id) && links.get(id) !== label ? '' : label);
+    }
+    return links;
+  }
+
+  // Consume literal Markdown spans before looking for control tokens. Only
+  // normalize horizontal whitespace touching a removed block, never newlines.
+  const literalOrControl = new RegExp([
+    /^[ \t]*(?<fence>`{3,}|~{3,})[^\n]*(?:\n|$)/,
+    /(?<!`)(?<ticks>`+)(?!`)[\s\S]*?(?<!`)\k<ticks>(?!`)/,
+    /\$\$[\s\S]*?\$\$|\$[^\n$]+\$|\\\([\s\S]*?\\\)|\\\[[\s\S]*?\\\]/,
+    /!?\[[^\]\n]*\]\([^\n)]*\)/,
+    /(?<token>\uE200[^\uE200\uE201]*\uE201|[\uE200-\uE202])/,
+  ].map(pattern => pattern.source).join('|'), 'gm');
+
+  function cleanText(value, role, refs) {
+    const reply = role === 'user' ? questionReply(value) : undefined;
+    if (reply === value) return value;
+    const text = reply ?? value;
+    if (!/[\uE200-\uE202]/.test(text)) return text;
+    const links = references(text, refs);
+    let result = '', cursor = 0, pendingSpace = false;
+    literalOrControl.lastIndex = 0;
+    for (let match; (match = literalOrControl.exec(text)); ) {
+      const { fence, token } = match.groups;
+      if (fence) {
+        const close = new RegExp('^[ \\t]*' + fence[0] + '{' + fence.length + ',}[ \\t]*$', 'gm');
+        close.lastIndex = literalOrControl.lastIndex;
+        if (!close.test(text)) break;
+        literalOrControl.lastIndex = close.lastIndex;
+        continue;
+      }
+      if (!token) continue;
+      const label = links.get(match.index) ?? links.get(token);
+      let left = match.index, right = literalOrControl.lastIndex;
+      if (!label) {
+        while (left > cursor && /[ \t]/.test(text[left - 1])) left--;
+        while (right < text.length && /[ \t]/.test(text[right])) right++;
+        pendingSpace ||= right - left > token.length;
+      }
+      result += text.slice(cursor, left);
+      literalOrControl.lastIndex = cursor = right;
+      if (!label && /[\uE200-\uE202]/.test(text[right])) continue;
+      if (pendingSpace && result && !/\s$/.test(result) &&
+          (label || (right < text.length && !/[\s，。！？：；、,.!?:;）)]/.test(text[right])))) result += ' ';
+      pendingSpace = false;
+      if (label) result += label;
+    }
+    return result + text.slice(cursor);
+  }
+
   function reasoning(c) {
     const value = c.thoughts ?? c.parts ?? c;
     const items = Array.isArray(value) ? value : [value];
-    return items.map(t => typeof t === 'string' ? t :
+    const text = items.map(t => typeof t === 'string' ? t :
       [t?.summary, t?.content, t?.text, t?.recap].filter(v => typeof v === 'string').join('\n'))
       .filter(Boolean).join('\n\n');
+    return cleanText(text, 'assistant');
   }
 
   function visibleMedia() {
@@ -33,27 +123,65 @@ globalThis.threadPickChatGPT = (() => {
   }
 
   function collectMedia(row, parts, files, visible) {
-    const media = visible?.role === row.role ? [...visible.media] : [];
-    for (const [i, name] of (row.attachments || []).entries()) {
-      const src = files[i]?.download_url || files[i]?.url;
-      const item = media.find(m => m.name === name);
-      if (item) item.src ||= src;
-      else media.push({ kind: 'file', name, src });
+    // Identity is scoped to this message. Opaque API identifiers never become
+    // fetch targets or leave the adapter in serialized rows.
+    const groups = [];
+    const imageName = /\.(?:png|jpe?g|webp|gif|avif|bmp|heic)$/i;
+    const generic = name => !name || ['媒体', '未命名文件', '图片'].includes(name);
+    function add(item, source, preview = false, attachment = false) {
+      const ids = [source?.file_id, source?.fileId, source?.id, source?.asset_pointer, source?.assetPointer]
+        .filter(v => typeof v === 'string' && v.trim()).map(v => v.trim().replace(/^file-service:\/\//, ''));
+      const src = item.src;
+      let group = groups.find(g => ids.some(id => g.ids.has(id)) || (src && g.item.src === src));
+      if (!group && !generic(item.name)) {
+        group = groups.find(g => g.item.name === item.name && (!ids.length || !g.ids.size) &&
+          (!src || !g.item.src || preview));
+      }
+      if (!group && preview && item.kind === 'image') {
+        group = groups.find(g => !g.preview && g.item.kind === 'image' && !g.item.src &&
+          (generic(g.item.name) || generic(item.name)));
+      }
+      if (!group) {
+        group = { ids: new Set(), item: { ...item } };
+        groups.push(group);
+      }
+      for (const id of ids) group.ids.add(id);
+      group.preview ||= preview;
+      group.attachment ||= attachment;
+      if ((generic(group.item.name) || (imageName.test(item.name) && !imageName.test(group.item.name))) &&
+          !generic(item.name)) group.item.name = item.name;
+      group.item.src ||= src;
+      if (item.kind === 'image') group.item.kind = 'image';
     }
-    // API asset pointers are opaque identifiers, never relative fetch URLs.
-    let i = 0;
-    const images = media.filter(m => m.kind === 'image');
+    for (const [i, name] of (row.attachments || []).entries()) {
+      const file = files[i];
+      const image = /^image\//.test(file?.mime_type) || imageName.test(name);
+      add({ kind: image ? 'image' : 'file', name, src: file?.download_url || file?.url }, file, false, true);
+    }
     for (const part of parts) {
       const type = part?.content_type || part?.type;
-      if (!part?.asset_pointer && !/image|audio|video/.test(type)) continue;
+      if (!isMedia(part)) continue;
       const src = part.download_url || part.url || part.image_url?.url;
-      const image = /image/.test(type) && images[i++];
-      if (image) image.src ||= src;
-      else media.push({ name: part.name || part.alt || '媒体', kind: /image/.test(type) ? 'image' : 'file', src });
+      add({ name: part.name || part.filename || part.alt || '媒体', kind: /image/.test(type) ? 'image' : 'file', src }, part);
+    }
+    if (visible?.role === row.role) {
+      for (const item of visible.media) add(item, null, true);
+    }
+    const named = groups.some(({ item }) => !generic(item.name) &&
+      (item.kind === 'image' || /\.(?:mp[34]|wav|mov|webm|ogg)$/i.test(item.name)));
+    let anonymous = false;
+    const media = [], names = new Set();
+    for (const { item, ids, attachment } of groups) {
+      if (item.name === '媒体' && !ids.size && !item.src) {
+        if (named || anonymous) continue;
+        anonymous = true;
+      }
+      media.push(item);
+      if (attachment || item.kind !== 'image') names.add(item.name);
     }
     if (media.length) row.media = media;
-    const names = media.filter(m => m.kind !== 'image').map(m => m.name);
-    if (names.length) row.attachments = [...new Set([...(row.attachments || []), ...names])];
+    if (names.size) row.attachments = [...names];
+    else delete row.attachments;
   }
 
   function fromPath(path, warnings, media) {
@@ -96,6 +224,7 @@ globalThis.threadPickChatGPT = (() => {
       }
       let content = body.join('\n').replace(/\r\n?/g, '\n');
       if (c.content_type === 'code' && c.parts?.length) content = codeBlock(content, c.language);
+      content = cleanText(content, role, meta.content_references);
       const files = (Array.isArray(meta.attachments) ? meta.attachments : []).map(f => {
         const name = typeof f === 'string' ? f : f?.name || f?.filename;
         return typeof name === 'string' && name ? name : '未命名文件';
