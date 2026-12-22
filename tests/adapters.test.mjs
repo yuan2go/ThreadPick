@@ -566,6 +566,25 @@ test('ChatGPT navigation during auth cancels before sending the bearer header', 
   assert.equal(calls[0].Authorization, undefined);
 });
 
+test('ChatGPT keeps explicitly streaming reasoning blocking even before the final response exists', async () => {
+  for (const empty of [true, false]) {
+    const { window, run } = fixture(chat);
+    const mapping = {
+      u: { parent: null, message: { author: { role: 'user' }, content: { parts: ['Q'] } } },
+      a: { parent: 'u', message: { author: { role: 'assistant' },
+        ...(empty ? { is_streaming: true } : { metadata: { is_streaming: true } }),
+        content: { content_type: 'thoughts', thoughts: empty ? [] : ['summary'] } } },
+    };
+    window.fetch = async url => json(200, url.endsWith('/session') ? { accessToken: 'fixture' } :
+      { id: 'demo', mapping, current_node: 'a' });
+    const conv = await run();
+    assert.equal(conv.partial, true);
+    assert.match(conv.issues.join(), /仍在流式生成/);
+    assert.match(filename(conv, 'zip'), /待核对/);
+    assert.equal(readExport(toMarkdown(conv, { indexed: true })).partial, true);
+  }
+});
+
 test('ChatGPT keeps analysis and tool-directed text private even when thinking is selected', async () => {
   const { window, run } = fixture(chat);
   const doc = conversation();
@@ -644,6 +663,25 @@ test('Gemini centers eleven remaining user shells, waits, hydrates open and coll
   assert.deepEqual(conv.emptyShells, []);
   assert.deepEqual(conv.issues, []);
   assert.equal(conv.partial, false);
+});
+
+test('Gemini never certifies a stale response if a turn changes during a centered retry', async () => {
+  for (const append of [true, false]) {
+    const { window, run } = fixture(gem, '<user-query></user-query><model-response>A</model-response>');
+    const doc = window.document;
+    window.setTimeout = queueMicrotask;
+    doc.querySelector('user-query').scrollIntoView = function() {
+      this.textContent = 'Q';
+      if (append) doc.querySelector('main').insertAdjacentHTML('beforeend', '<user-query>Q2</user-query>');
+      else doc.querySelector('model-response').textContent = 'B';
+    };
+    const conv = await run();
+    assert.equal(conv.partial, true);
+    assert.match(conv.issues.join(), /变化/);
+    const next = await run();
+    assert.equal(next.partial, false);
+    assert.deepEqual(next.messages.map(row => row.content), append ? ['Q', 'A', 'Q2'] : ['Q', 'B']);
+  }
 });
 
 test('Gemini accepts toolbar file cards and reports only sanitized persistent shells', async () => {

@@ -193,6 +193,7 @@ globalThis.threadPickChatGPT = (() => {
     const unreadable = '有思考过程缺少可读取的文字。';
     const noReply = '有思考过程缺少对应的最终回复。';
     const interrupted = '有消息尚未生成完毕或已中断。';
+    const streaming = '消息仍在流式生成，请等待完成后重新导出。';
     let missingThought = false;
     function flush() {
       if (!pending.length) return;
@@ -209,7 +210,10 @@ globalThis.threadPickChatGPT = (() => {
     for (const { key, message: m } of path) {
       const role = m.author?.role, meta = m.metadata || {}, c = m.content || {};
       if (!visible(m)) continue;
+      const live = meta.is_streaming === true || m.is_streaming === true;
       if (role === 'assistant' && thoughts.has(c.content_type)) {
+        // A live recap may have no final message to carry its issue yet.
+        if (live) warnings.add(streaming);
         const value = reasoning(c);
         if (value) pending.push(value);
         else { notes.add(unreadable); missingThought = true; }
@@ -219,7 +223,7 @@ globalThis.threadPickChatGPT = (() => {
       if (role === 'assistant' && missingThought) rowNotes.add(unreadable);
       missingThought = false;
       // A saved in_progress status alone does not prove a stream is active.
-      if (meta.is_streaming === true || m.is_streaming === true) rowIssues.add('消息仍在流式生成，请等待完成后重新导出。');
+      if (live) rowIssues.add(streaming);
       else if (m.status && !['finished_successfully', 'completed'].includes(m.status)) rowNotes.add(interrupted);
       if (role === 'user') flush();
       const parts = Array.isArray(c.parts) && c.parts.length ? c.parts : [c];

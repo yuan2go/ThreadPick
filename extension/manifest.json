@@ -3,7 +3,7 @@
   "minimum_chrome_version": "106",
   "name": "ThreadPick · 拾谈",
   "description": "导出 ChatGPT 和 Gemini 会话为 Markdown 或离线网页，支持 ChatGPT 上游追溯、断点验收、附件归档和会话接力。",
-  "version": "0.7.1.1",
+  "version": "0.7.1.2",
   "icons": {
     "16": "icons/icon-16.png",
     "48": "icons/icon-48.png",

@@ -393,6 +393,19 @@ globalThis.threadPickGemini ??= (() => {
       if (targets.length && !loadingHistory) {
         const finalNodes = nodes();
         if (!finalNodes.length || busy(finalNodes)) warnings.add('Gemini 仍在加载，请等待生成完成后重新导出。');
+        else {
+          // Centering may remount a subset of the history. Every visible row
+          // must still match the captured sequence before we certify or cache it.
+          let cursor = 0;
+          for (const row of read(finalNodes)) {
+            while (cursor < history.length && !combine(history[cursor], row)) cursor++;
+            if (cursor === history.length) {
+              warnings.add('核对期间 Gemini 消息发生变化，请等待回复完成后重新导出。');
+              break;
+            }
+            cursor++;
+          }
+        }
       }
       if (targets.length && Date.now() >= deadline && stable >= 3) warnings.add('已达到 180 秒加载上限，请核对会话首尾。');
       const missing = history.filter(row => row.pending);
