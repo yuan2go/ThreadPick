@@ -28,11 +28,16 @@ function toast(message) {
   timer = setTimeout(() => { element.hidden = true; }, 2200);
 }
 
-function feedback(text, state = 'busy') {
-  el('feedback').hidden = !text;
+function feedback(text, state = 'busy', notes = []) {
+  el('feedback').hidden = !text && !notes.length;
   el('feedback').className = state;
   el('feedback').querySelector('progress').hidden = state !== 'busy';
   el('status').textContent = text;
+  if (notes.length) {
+    const info = document.createElement('small');
+    info.textContent = '说明 · ' + notes.join('\n');
+    el('status').append(info);
+  }
   if (text && el('feedback').getBoundingClientRect().bottom > document.defaultView.innerHeight - 52) {
     el('feedback').scrollIntoView({ block: 'center' });
   }
@@ -382,7 +387,7 @@ async function start() {
           busy(true);
           await assertActive(tab);
           const result = await launch('range', choices());
-          feedback(result.text, 'warn');
+          feedback(result.text, result.warn ? 'warn' : 'done', result.notes);
         }
         el('start').value = '1';
         el('end').value = String(rounds);
@@ -426,7 +431,7 @@ async function start() {
         await send(tab.id, target, 'threadpick-export-copied', result.requestId);
         toast(kind === 'copy' ? '已复制 Markdown' : '已复制 Notion 块');
       }
-      feedback(result.text, result.warn ? 'warn' : 'done');
+      feedback(result.text, result.warn ? 'warn' : 'done', result.notes);
     } catch (error) {
       feedback(pendingCopy ? '复制受限，请再次点击复制，或下载 Markdown。' : error.message, 'warn');
     } finally {
@@ -441,7 +446,7 @@ async function start() {
     const task = await send(tab.id, target, 'threadpick-export-status');
     if (task?.running || task?.ready) {
       const result = await watch(task);
-      feedback(result.ready ? '请点击会话页右下角的「一键复制」。' : result.text, result.warn ? 'warn' : 'done');
+      feedback(result.ready ? '请点击会话页右下角的「一键复制」。' : result.text, result.warn ? 'warn' : 'done', result.notes);
     } else feedback('');
   } catch (error) {
     feedback(error.message, 'warn');
@@ -486,7 +491,7 @@ async function batch(includeThinking) {
         format: 'md', options: { batch: true, includeThinking },
       });
       const result = await follow(id, target, job, update => { status.textContent = update.text; });
-      return result.stats.title + ' · ' + result.text;
+      return result.stats.title + ' · ' + result.text + (result.notes?.length ? '\n说明 · ' + result.notes.join('\n') : '');
     } catch (error) { return box.parentElement.textContent + ' · ' + error.message; }
   }));
   status.textContent = results.join('\n');

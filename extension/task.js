@@ -1,6 +1,7 @@
 // One module instance per top-frame isolated world. No ports or popup heartbeat.
 import { identify, validate, capture, toHTML, toMarkdown, download, openOutput,
   report, selectMessages, roundCount, writeClipboard } from './export.js';
+import { diagnostics } from './adapters/schema.js';
 import { toNotionHTML } from './popup-html.js';
 import { canUse, EXPORT_FEATURES, PRESET_FEATURES, readEntitlements } from './entitlements.js';
 
@@ -16,6 +17,7 @@ function progressPill(stop, dismiss, copy) {
       padding:10px 14px;border-radius:20px;box-shadow:0 3px 20px #0003;font:13px/1.5 system-ui}
     span {max-width:min(320px,55vw);max-height:min(96px,22vh);overflow:auto;overscroll-behavior:contain;
       white-space:pre-line;overflow-wrap:anywhere;line-height:1.4}
+    small {display:block;color:#c5e5df;font-size:12px;margin-top:3px}
     button {background:#ffffff1c;border:0;color:white;padding:5px 9px;border-radius:12px;cursor:pointer;white-space:nowrap}
     button:hover {background:#ffffff38}
     .busy::before {content:"";width:12px;height:12px;border-radius:50%;border:2px solid #9ce6cf;
@@ -31,9 +33,14 @@ function progressPill(stop, dismiss, copy) {
   document.documentElement.append(host);
   return {
     remove: () => host.remove(),
-    show(value, running = false, ready = false) {
+    show(value, running = false, ready = false, notes = []) {
       bar.className = running ? 'busy' : '';
       text.textContent = value;
+      if (notes.length) {
+        const info = document.createElement('small');
+        info.textContent = '说明 · ' + notes.join('\n');
+        text.append(info);
+      }
       clipboard.hidden = !ready;
       action.textContent = running ? '停止' : '关闭';
       action.onclick = running ? stop : dismiss;
@@ -72,7 +79,10 @@ export async function runExport({ target, format, options }, signal, progress) {
   const users = conv.messages.filter(m => m.role === 'user').length;
   const stats = { users, assistants: conv.messages.length - users, rounds: roundCount(conv.messages),
     title: conv.title, source: conv.source };
-  if (format === 'range') return { stats, text: conv.warnings.join('\n'), warn: !!conv.warnings.length };
+  if (format === 'range') {
+    const { issues, notes, partial } = diagnostics(conv);
+    return { stats, issues, notes, text: issues.join('\n'), warn: partial };
+  }
 
   const selected = selectMessages(conv, options);
   const count = selected.messages.length;
@@ -104,13 +114,13 @@ export async function runExport({ target, format, options }, signal, progress) {
   const exportedUsers = selected.messages.filter(m => m.role === 'user').length;
   stats.users = exportedUsers;
   stats.assistants = count - exportedUsers;
-  const warn = !!(selected.partial || selected.warnings.length);
-  const text = warn ? report({ ...conv, warnings: selected.warnings }, count) :
-    '✓ 导出完成 · ' + count + ' 条（用户 ' + exportedUsers + ' / 助手 ' + stats.assistants + '）· 来源：' +
+  const { issues, notes, partial: warn } = diagnostics(selected);
+  const text = warn ? report({ ...conv, issues, notes: [] }, count) :
+    '✓ 导出完成（完整）· ' + count + ' 条（用户 ' + exportedUsers + ' / 助手 ' + stats.assistants + '）· 来源：' +
     selected.source.toUpperCase() + (selected.filtered ? ' · 已筛选' : '') +
     (selected.branches ? ' · 共 ' + selected.branches.length + ' 条分支，统计当前分支' : '') +
     (selected.lineage ? ' · 上游 ' + (selected.lineage.length - 1) + ' 层' : '');
-  return { stats, count, payload, text, warn };
+  return { stats, count, payload, text, warn, issues, notes };
 }
 
 export function start({ target, format, options, requestId }) {
@@ -140,7 +150,7 @@ export function start({ target, format, options, requestId }) {
   }
   function copied() {
     forget();
-    pill.show('已复制' + (state.warn ? '\n' + state.text : ''));
+    pill.show('已复制' + (state.warn ? '\n' + state.text : ''), false, false, state.notes);
     if (!state.warn) setTimeout(pill.remove, 4000);
   }
   async function copy() {
@@ -165,9 +175,9 @@ export function start({ target, format, options, requestId }) {
     Object.assign(state, result, { running: false, ready: !!payload });
     if (payload) cache();
     const label = result.count && !state.warn ?
-      (payload ? '可复制' : '导出完成') + ' · 共 ' + result.count + ' 条' : state.text;
-    pill.show(label, false, !!payload);
-    if (!payload && !state.warn) setTimeout(pill.remove, 4000);
+      (payload ? '导出完成（完整）· 可复制' : '导出完成（完整）') + ' · 共 ' + result.count + ' 条' : state.text;
+    pill.show(label, false, !!payload, state.notes);
+    if (!payload && !state.warn) setTimeout(pill.remove, state.notes?.length ? 9000 : 4000);
   }).catch(error => {
     const stopped = controller.signal.aborted;
     Object.assign(state, { running: false, error: stopped ? '已停止导出' : error.message });

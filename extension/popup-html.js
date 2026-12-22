@@ -1,4 +1,4 @@
-import { validate, branchHeading, scopeLabel } from './adapters/schema.js';
+import { validate, branchHeading, scopeLabel, diagnostics, formatBody } from './adapters/schema.js';
 
 const escape = text => text.replaceAll('&', '&amp;').replaceAll('<', '&lt;')
   .replaceAll('>', '&gt;').replaceAll('"', '&quot;');
@@ -9,13 +9,26 @@ export function safeSource(url) {
 
 // Only emit the small subset of HTML shared by the offline, print and clipboard views.
 // Escaping input first keeps raw HTML, embedded remote images and scripts inert.
+function sandboxLabel(path, description) {
+  let name = path.split(/[?#]/)[0].split(/[\\/]/).pop();
+  try { name = decodeURIComponent(name); } catch { /* Keep malformed names readable. */ }
+  const label = description && !/^sandbox:/i.test(description) && description !== name ? description + ' · ' : '';
+  return '附件 · ' + label + (name || '未命名文件');
+}
+
 function inline(text) {
-  return escape(text).replace(/`([^`]+)`|\*\*([^*]+)\*\*|(?<!!)\[([^[\]]+)\]\((https?:\/\/[^\s)]+)\)/g,
-    (_, code, strong, label, url) => {
-      if (code) return '<code>' + code + '</code>';
-      if (strong) return '<strong>' + strong + '</strong>';
-      return '<a rel="noreferrer" href="' + url + '">' + label + '</a>';
-    });
+  const pattern = /(`+)(.+?)\1|!?\[([^\]\n]*)\]\((sandbox:[^)\n]+)\)|!?\[(sandbox:[^\]\n]+)\]|\*\*([^*]+)\*\*|(?<!!)\[([^[\]]+)\]\((https?:\/\/(?:[^\s()]|\([^\s()]*\))+)\)/gi;
+  let html = '', start = 0;
+  for (const match of text.matchAll(pattern)) {
+    const [span, ticks, code, description, path, bare, strong, label, url] = match;
+    html += escape(text.slice(start, match.index));
+    if (ticks) html += '<code>' + escape(code) + '</code>';
+    else if (path || bare) html += '<span class="sandbox">' + escape(sandboxLabel(path || bare, description)) + '</span>';
+    else if (strong) html += '<strong>' + inline(strong) + '</strong>';
+    else html += '<a rel="noreferrer" href="' + escape(url) + '">' + escape(label) + '</a>';
+    start = match.index + span.length;
+  }
+  return html + escape(text.slice(start));
 }
 
 const listItem = /^(\s*)([-*+]|\d+[.)])\s+(.+)/;
@@ -42,16 +55,25 @@ function listBlock(lines, index, match) {
 }
 
 function body(text) {
-  const lines = text.split(/\r?\n/), blocks = [];
+  const lines = formatBody(text).split('\n'), blocks = [];
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i], fence = line.match(/^\s*(`{3,}|~{3,})(.*)$/);
     const item = line.match(listItem);
     if (fence) {
       const code = [], language = fence[2].trim().match(/^[\w.+#-]+/)?.[0] || '';
-      while (++i < lines.length && lines[i].trim() !== fence[1]) code.push(lines[i]);
+      const closing = new RegExp('^' + fence[1][0] + '{' + fence[1].length + ',}$');
+      while (++i < lines.length && !closing.test(lines[i].trim())) code.push(lines[i]);
       blocks.push('<div class="code-block"><small>' + (language || 'Code') + '</small><pre><code' +
         (language ? ' class="language-' + language + '" data-language="' + language + '"' : '') +
         '>' + escape(code.join('\n')) + '</code></pre></div>');
+    } else if (line.trimStart().startsWith('$$')) {
+      let end = i;
+      while (end < lines.length && (end === i && line.trim() === '$$' || !lines[end].trimEnd().endsWith('$$'))) end++;
+      if (end === lines.length) blocks.push('<p>' + inline(line) + '</p>');
+      else {
+        blocks.push('<div class="formula-block">' + escape(lines.slice(i, end + 1).join('\n')) + '</div>');
+        i = end;
+      }
     } else if (line.includes('|') && /^\s*\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?\s*$/.test(lines[i + 1]) &&
         lines[i + 1].includes('|')) {
       const row = (s, tag) => '<tr>' + s.trim().replace(/^\||\|$/g, '').split(/(?<!\\)\|/)
@@ -77,6 +99,15 @@ function body(text) {
   return blocks.join('\n');
 }
 
+const marked = m => m.gapBefore || m.gapAfter || m.hasIssue || m.hasNote || m.issues?.length || m.notes?.length;
+
+function rowStatus(m) {
+  if (m.gapBefore || m.gapAfter) return '<p class="issue">相邻位置有未加载的消息，请核对原文。</p>';
+  if (m.hasIssue || m.issues?.length) return '<p class="issue">需核对 · ' + escape(m.issues?.[0] || '有附件未取回') + '</p>';
+  if (m.hasNote || m.notes?.length) return '<p class="note">说明 · ' + escape(m.notes?.[0] || '附件无页面直链，已保留占位') + '</p>';
+  return '';
+}
+
 function articles(messages, includeThinking, prefix = '', notion = false) {
   function thought(m) {
     if (!includeThinking || !m.thinking) return '';
@@ -84,8 +115,8 @@ function articles(messages, includeThinking, prefix = '', notion = false) {
     return notion ? '<blockquote><strong>思考过程</strong>' + content + '</blockquote>' :
       '<details><summary>思考过程</summary>' + content + '</details>';
   }
-  return messages.map((m, i) => `${m.layerStart ? '<h2>会话分段 · ' + escape(m.layerStart) + '</h2>' : ''}<article id="${prefix}m${i}" class="${m.role}"><h2>${i+1} · ${m.role === 'user' ? '用户' : '助手'}</h2>
-${thought(m)}
+  return messages.map((m, i) => `${m.layerStart ? '<h2>会话分段 · ' + escape(m.layerStart) + '</h2>' : ''}<article id="${prefix}m${i}" class="${m.role}"${marked(m) ? ' data-review="true"' : ''}><h2>${i+1} · ${m.role === 'user' ? '用户' : '助手'}</h2>
+${rowStatus(m)}${thought(m)}
 <div class="message">${body(m.content)}</div>
 ${(m.assets || []).map(a => a.image ? '<p><img style="max-width:100%" src="' + a.path + '" alt="' + escape(a.name) + '"></p>' :
   '<p><a href="' + a.path + '">' + escape(a.name) + '</a></p>').join('')}
@@ -100,26 +131,40 @@ export function toHTML(conv, { includeThinking = false, notion = false } = {}) {
   validate(conv);
   function preview(m) {
     const name = m.attachments?.[0] || m.assets?.[0]?.name;
-    return escape((m.content.trim() || (name ? '附件：' + name : '')).slice(0, 80));
+    const plain = m.content.replace(/!?\[([^\]\n]*)\]\((sandbox:[^)\n]+)\)/gi,
+      (_, label, path) => sandboxLabel(path, label)).replace(/\[(sandbox:[^\]\n]+)\]/gi, (_, path) => sandboxLabel(path))
+      .replace(/!?\[([^\]\n]*)\]\([^)]+\)/g, '$1').replace(/&gt;|[*`#>~]+/g, '').replace(/_{2}([^_]+)_{2}/g, '$1')
+      .replace(/\s+/g, ' ').trim();
+    return escape((plain || (name ? '附件：' + name : '')).slice(0, 80));
   }
   const title = escape(conv.title), source = safeSource(conv.url);
   const nav = conv.branches ? '<nav class="branches"><strong>分支目录</strong>' + conv.branches.map(b =>
     `<a href="#branch-${b.index}">${branchHeading(b)} · ${b.messages.length} 条</a>`).join('') + '</nav>' :
     '<nav><strong>会话目录 · 按 Ctrl / ⌘ + F 搜索全文</strong>' + conv.messages.map((m, i) =>
-      `<a href="#m${i}">${i+1} · ${m.role === 'user' ? '用户' : '助手'} · ${preview(m)}</a>`
+      `<a href="#m${i}" data-role="${m.role}"${marked(m) ? ' data-review="true"' : ''}>${i+1} · ${m.role === 'user' ? '用户' : '助手'} · ${preview(m)}</a>`
     ).join('') + '</nav>';
   const lineage = conv.lineage?.length > 1 ? '<h2>上游追溯路径</h2>' + conv.lineage.map(layer =>
     escape(layer.title) + '（' + layer.messageCount + ' 条）').join(' → ') : '';
   const content = conv.branches ? conv.branches.map(b =>
     `<section id="branch-${b.index}"><h2>${branchHeading(b)}</h2>${articles(b.messages, includeThinking, 'b' + b.index + '-', notion)}</section>`
   ).join('\n') : articles(conv.messages, includeThinking, '', notion);
-  const status = conv.partial || conv.warnings.length ? '需核对' : conv.filtered ? '已筛选' : '完整性校验通过';
-  const header = `<header><h1>${title}</h1>
+  const { issues, notes, partial } = diagnostics(conv);
+  const status = partial ? '导出完成（需核对）' : notes.length ? '导出完成（完整）' :
+    conv.filtered ? '已筛选' : '完整性校验通过';
+  const filters = [['all', '全部'], ['user', '仅用户'], ['assistant', '仅助手']];
+  const hasReview = conv.branches ? conv.branches.some(b => b.messages.some(marked)) : conv.messages.some(marked);
+  if (hasReview) filters.push(['review', '核对与说明']);
+  const toolbar = '<fieldset class="filters" aria-label="筛选消息">' +
+    filters.map(([key, label]) => '<label><input type="radio" name="role" id="show-' + key + '"' +
+      (key === 'all' ? ' checked' : '') + '><span>' + label + '</span></label>').join('') +
+    (partial || notes.length ? '<a href="#export-status">查看导出说明</a>' : '') + '</fieldset>';
+  const header = `<header id="export-status"><h1>${title}</h1>
 <p>${conv.platform === 'chatgpt' ? 'ChatGPT' : 'Gemini'} · ${conv.source.toUpperCase()} · ${conv.branches ? '当前分支' : ''}共 ${conv.messages.length} 条 · ${escape(scopeLabel(conv))} · ${status}</p>
 <p>原会话 ${source ? '<a rel="noreferrer" href="' + escape(source) + '">' + escape(source) + '</a>' : ''}<br>导出时间 ${escape(conv.exportedAt)}</p>
 ${conv.branchLabel ? '<p>所选分支 · ' + escape(conv.branchLabel) + '</p>' : ''}
 ${lineage}
-${conv.warnings.map(s => '<p>' + escape(s) + '</p>').join('')}</header>`;
+${issues.map(s => '<p class="issue">需核对 · ' + escape(s) + '</p>').join('')}
+${notes.map(s => '<p class="note">说明 · ' + escape(s) + '</p>').join('')}</header>`;
   if (notion) return header + content;
   return `<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8">
@@ -133,6 +178,19 @@ article{padding:1rem 0;border-top:1px solid #8885}header{margin-bottom:2rem}smal
 article.user{border-left:3px solid light-dark(#31856d,#74c9a6);padding-left:1rem}
 p{margin:.35rem 0;white-space:pre-wrap}blockquote{margin:1rem 0;padding-left:1rem;border-left:3px solid #94a3b8}
 .code-block{margin:1rem 0}.code-block small{font:600 11px/2 system-ui;letter-spacing:.06em}
+.formula-block{margin:1rem 0;padding:.8rem 1rem;background:#8881;border-radius:.5rem;white-space:pre-wrap;overflow-wrap:anywhere;break-inside:avoid;font:1em/1.6 ui-monospace,monospace}
+.sandbox{padding:.1em .45em;background:#94a3b826;border:1px solid #94a3b84d;border-radius:.4em;color:light-dark(#475569,#cbd5e1)}
+.note{font-size:.9em;color:light-dark(#475569,#cbd5e1)}.issue{font-weight:600;color:light-dark(#92400e,#fcd34d)}
+.filters{display:flex;gap:.4rem;align-items:center;flex-wrap:wrap;border:0;position:sticky;top:0;z-index:1;background:Canvas;padding:.6rem 0;margin:0 0 1rem;font-size:.9rem}
+.filters label{position:relative;cursor:pointer}.filters input{position:absolute;opacity:0}
+.filters span{display:inline-block;border-radius:1rem;padding:.25rem .8rem;background:#94a3b826}
+.filters input:checked+span{background:#116452;color:white}.filters input:focus-visible+span{outline:2px solid currentColor;outline-offset:2px}
+.filters a{margin-left:auto;color:inherit}article,header{scroll-margin-top:5rem}
+@media screen {
+  body:has(#show-user:checked) :is(article.assistant,nav a[data-role="assistant"]),
+  body:has(#show-assistant:checked) :is(article.user,nav a[data-role="user"]),
+  body:has(#show-review:checked) :is(article,nav:not(.branches) a):not([data-review]){display:none}
+}
 .print-bar{position:sticky;top:0;display:flex;justify-content:space-between;align-items:center;gap:1rem;padding:.75rem 1rem;background:#0f172a;color:#fff;border-radius:12px;z-index:2;grid-column:1/-1}
 .print-bar button{cursor:pointer;padding:.65rem 1rem;border:0;border-radius:8px;background:#0f766e;color:#fff;font-weight:600}
 details{margin-bottom:1rem}summary{cursor:pointer}
@@ -150,7 +208,7 @@ nav.branches{position:sticky;top:2rem;max-height:calc(100vh - 4rem);overflow:aut
   }
   :root { color-scheme: light; font-size: 10.5pt }
   body { margin: 0; padding: 0; max-width: none; background: white; color: black }
-  nav, .print-bar { display: none !important }
+  nav, .filters, .print-bar { display: none !important }
   header { margin-bottom: 6mm; border-bottom: 1pt solid black; padding-bottom: 4mm; break-inside: avoid }
   h1 { font-size: 20pt }
   h1, h2, h3, article > h2, summary, .code-block small { break-after: avoid }
@@ -169,7 +227,7 @@ nav.branches{position:sticky;top:2rem;max-height:calc(100vh - 4rem);overflow:aut
   img { max-height: 230mm; object-fit: contain }
 }
 </style></head><body>
-${(conv.panelAssets || []).map(a => '<p><a href="' + a.path + '">Canvas · ' + escape(a.name) + '</a></p>').join('')}${conv.branches ? nav : ''}<main>${header}
+${(conv.panelAssets || []).map(a => '<p><a href="' + a.path + '">Canvas · ' + escape(a.name) + '</a></p>').join('')}${conv.branches ? nav : ''}<main>${header}${toolbar}
 ${conv.branches ? '' : nav}
 ${content}</main></body></html>`;
 }

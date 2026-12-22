@@ -167,6 +167,104 @@ test('ChatGPT keeps safe URL-shaped citation titles without exposing signed URLs
   assert.doesNotMatch(toHTML(conv), /omit/);
 });
 
+test('ChatGPT original thought and interruption states are notes across filenames, indexes, HTML and ZIP', async () => {
+  const { window, run } = fixture(chat);
+  const msg = (role, content) => ({ author: { role }, content });
+  const doc = { id: 'demo', current_node: 'b', mapping: {
+    u: { parent: null, message: msg('user', { parts: ['Q'] }) },
+    a: { parent: 'u', message: { ...msg('assistant', { parts: ['A', { type: 'thoughts', text: '' }] }), status: 'in_progress' } },
+    v: { parent: 'a', message: msg('user', { parts: ['Q2'] }) },
+    b: { parent: 'v', message: msg('assistant', { content_type: 'thoughts', thoughts: ['T'] }) },
+  } };
+  window.fetch = async url => json(200, url.endsWith('/session') ? { accessToken: 'fixture' } : doc);
+  const conv = await run();
+  assert.equal(conv.notes.length, 3);
+  for (const text of ['缺少可读取的文字','缺少对应的最终回复','尚未生成完毕或已中断']) assert.ok(conv.notes.join('').includes(text));
+  assert.equal(conv.partial, false);
+  assert.deepEqual(conv.issues, []);
+  for (const format of ['md', 'html', 'pdf', 'zip']) assert.doesNotMatch(filename(conv, format), /待核对/);
+  const md = exporter.toMarkdown(conv, { indexed: true });
+  assert.equal(readExport(md).issues, 0);
+  assert.equal(readExport(md).partial, false);
+  for (const text of [md, exporter.report(conv, conv.messages.length), toHTML(conv)]) {
+    assert.match(text, /导出完成（完整）/);
+    assert.doesNotMatch(text, /需核对|待核对/);
+  }
+  const files = unzipStored(Buffer.from(await (await archive(conv)).arrayBuffer()), 'demo');
+  const manifest = JSON.parse(files.get('manifest.json'));
+  assert.deepEqual(manifest.notes, conv.notes);
+  assert.deepEqual(manifest.issues, []);
+  assert.equal(manifest.partial, false);
+  const html = new JSDOM(files.get('conversation.html').toString()).window.document;
+  assert.equal(html.querySelectorAll('header .note').length, 3);
+  assert.ok(html.querySelector('#show-review'));
+  assert.equal(html.querySelectorAll('article[data-review]').length, 2);
+});
+
+test('ZIP notes keep anonymous media auditable per message without marking the export partial', async () => {
+  const conv = await apiRows(['user','assistant'].map(role => [role, [{ type: 'image' }, { type: 'image' }]]));
+  const files = unzipStored(Buffer.from(await (await archive(conv)).arrayBuffer()), 'demo');
+  const manifest = JSON.parse(files.get('manifest.json'));
+  assert.deepEqual(manifest.failed.map(f => [f.messageIndex, f.mediaIndex]), [[1, 1], [2, 1]]);
+  assert.equal(manifest.partial, false);
+  assert.deepEqual(manifest.issues, []);
+  assert.match(manifest.notes[0], /2 个附件无页面直链/);
+  assert.doesNotMatch(filename(conv, 'zip'), /待核对/);
+  assert.match(files.get('conversation.html').toString(), /导出完成（完整）/);
+  assert.equal(readExport(files.get('conversation.md').toString()).issues, 0);
+});
+
+test('ZIP reports download failures separately from missing-address notes', async () => {
+  const conv = await apiRows([['user', ['Q'], { attachments: [{ name: 'a.pdf' },
+    { name: 'b.pdf', url: 'https://example.invalid/file' }] }]]);
+  const files = unzipStored(Buffer.from(await (await archive(conv)).arrayBuffer()), 'demo');
+  const manifest = JSON.parse(files.get('manifest.json'));
+  assert.equal(manifest.partial, true);
+  assert.equal(manifest.issues.length, 1);
+  assert.equal(manifest.notes.length, 1);
+  assert.equal(readExport(files.get('conversation.md').toString()).issues, 1);
+  assert.match(filename(conv, 'zip'), /待核对/);
+});
+
+test('Markdown shifts only prose headings, normalizes TeX and keeps indexed bodies intact', async () => {
+  const code = ['````md', '# literal', '```', '\\[x\\]', '````', '~~~', '## raw', '\\(x\\)', '~~~~'].join('\n');
+  const literal = '`\\(raw\\)` and ``\\[raw\\]``';
+  const text = ['# A','## B','### C','#### D','##### E','###### F',code,literal,'\\(x+y\\)','\\[','a=b','\\]'].join('\n');
+  const conv = await apiRows([['user', [text]]]);
+  for (const preset of ['standard', 'notion', 'obsidian']) {
+    const md = toMarkdown(conv, { preset });
+    assert.ok(md.includes('## 001 · 用户\n\n### A\n#### B\n##### C\n###### D\n###### E\n###### F'));
+    assert.ok(md.includes(code) && md.includes(literal));
+    assert.ok(md.includes('$x+y$\n$$\na=b\n$$'));
+  }
+  const indexed = exporter.toMarkdown(conv, { indexed: true });
+  assert.ok(readExport(indexed).rows[0].text.startsWith('### A'));
+  const doc = new JSDOM(toHTML(conv)).window.document;
+  assert.equal(doc.querySelector('.formula-block').textContent, '$$\na=b\n$$');
+  assert.equal(doc.querySelectorAll('pre').length, 2);
+  assert.ok(doc.querySelector('pre').textContent.includes('\\[x\\]'));
+});
+
+test('HTML filters, readable sandbox labels, long sources and plain navigation stay script-free', async () => {
+  const label = '文'.repeat(121);
+  const link = '[' + label + '](https://example.org/page)';
+  const conv = await apiRows([['user', ['## **摘要**  `名称`\n> *内容*']],
+    ['assistant', ['![图示](sandbox:/mnt/data/sample.png)\n[sandbox:/tmp/note.pdf]\n' + link + '\n`' + link + '`']]]);
+  const md = toMarkdown(conv);
+  assert.ok(md.includes(label + ' [来源](https://example.org/page)'));
+  assert.ok(md.includes('`' + link + '`'));
+  const doc = new JSDOM(toHTML(conv)).window.document;
+  assert.equal(doc.querySelector('nav a').textContent, '1 · 用户 · 摘要 名称 内容');
+  assert.doesNotMatch(doc.querySelector('nav').textContent, /[*`#>]|sandbox:/);
+  assert.deepEqual([...doc.querySelectorAll('.sandbox')].map(n => n.textContent), ['附件 · 图示 · sample.png','附件 · note.pdf']);
+  assert.equal(doc.querySelector('article a').textContent, '来源');
+  assert.equal(doc.querySelector('article.assistant code').textContent, link);
+  assert.equal(doc.querySelector('script,img,[onclick]'), null);
+  assert.deepEqual([...doc.querySelectorAll('.filters label')].map(n => n.textContent), ['全部','仅用户','仅助手']);
+  assert.equal(doc.querySelector('nav a[href="#m1"]').dataset.role, 'assistant');
+  assert.equal(new JSDOM(toNotionHTML(conv)).window.document.querySelector('.filters'), null);
+});
+
 test('ChatGPT API exports precisely 220 turns on the selected path and preserves rich content', async () => {
   const { window, run } = fixture(chat);
   const calls = [];
@@ -406,6 +504,7 @@ test('ChatGPT keeps analysis and tool-directed text private even when thinking i
   doc.mapping.thought.message.recipient = 'python';
   doc.mapping.recap.message.channel = 'analysis';
   doc.mapping.a220.message.status = 'in_progress';
+  doc.mapping.a220.message.is_streaming = true;
   window.fetch = async url => json(200, url.endsWith('session') ? { accessToken: 'fixture' } : doc);
   const conv = await run();
   assert.doesNotMatch(toMarkdown(conv, { includeThinking: true }), /中间思路|思考摘要|private/);
@@ -426,6 +525,96 @@ test('DOM excludes hidden branches, signed URLs, fragments and toolbar noise', a
   assert.equal(conv.messages[0].thinking, '思考示例');
   assert.doesNotMatch(toMarkdown(conv), /secret|思考示例/);
   assert.doesNotMatch(toHTML(conv), /secret|思考示例/);
+});
+
+test('Gemini ignores one-dimensional, hidden and unrelated loaders but reports a visible live response', async () => {
+  const { window, run, progress } = fixture(gem, '<section><div><i aria-busy="true"></i></div>' +
+    '<mat-spinner></mat-spinner><mat-progress-bar></mat-progress-bar><i class="spinner" style="visibility:hidden"></i>' +
+    '<div style="opacity:0"><i class="loading"></i></div><user-query>Q</user-query><model-response>A</model-response></section>');
+  window.setTimeout = queueMicrotask;
+  for (const tag of window.document.querySelectorAll('i,mat-spinner,mat-progress-bar')) {
+    tag.getBoundingClientRect = () => ({ width: tag.matches('mat-spinner') ? 0 : 12, height: tag.matches('mat-progress-bar') ? 0 : 12 });
+  }
+  const full = await run();
+  assert.equal(full.partial, false);
+  assert.equal(progress.length, 3);
+  const answer = window.document.querySelector('model-response');
+  answer.dataset.streaming = 'true';
+  answer.getBoundingClientRect = () => ({ width: 100, height: 30 });
+  const live = await run();
+  assert.equal(live.partial, true);
+  assert.match(live.issues.join(), /仍在加载|生成/);
+  assert.match(filename(live, 'md'), /待核对/);
+});
+
+test('Gemini centers eleven remaining user shells, waits, hydrates open and collapsed prompts and restores position', async () => {
+  const { window, run } = fixture(gem, Array.from({ length: 11 }, (_, i) =>
+    '<user-query data-message-id="u' + i + '"></user-query><model-response>A' + i + '</model-response>').join(''));
+  const root = window.document.documentElement;
+  root.scrollTop = 140;
+  let hydrate, calls = 0;
+  for (const [i, node] of window.document.querySelectorAll('user-query').entries()) {
+    node.scrollIntoView = opts => {
+      assert.equal(opts.block, 'center');
+      calls++;
+      root.scrollTop = 20 + i;
+      hydrate = () => {
+        const wrapper = i % 2 ? node.attachShadow({ mode: 'open' }) : node;
+        wrapper.innerHTML = '<user-query-content><div class="collapsed-text"><span class="query-text-line">Q' + i +
+          '</span></div><button aria-label="展开">展开</button><mat-icon>edit</mat-icon></user-query-content>';
+      };
+    };
+  }
+  window.setTimeout = (cb, ms) => {
+    if (hydrate) { assert.ok(ms >= 150 && ms <= 300); hydrate(); hydrate = null; }
+    queueMicrotask(cb);
+  };
+  const conv = await run();
+  assert.equal(calls, 11);
+  assert.equal(root.scrollTop, 140);
+  assert.deepEqual(conv.messages.map(m => m.content), Array.from({ length: 11 }, (_, i) => ['Q' + i, 'A' + i]).flat());
+  assert.deepEqual(conv.emptyShells, []);
+  assert.deepEqual(conv.issues, []);
+  assert.equal(conv.partial, false);
+});
+
+test('Gemini accepts toolbar file cards and reports only sanitized persistent shells', async () => {
+  const { window, run } = fixture(gem, '<user-query><div role="toolbar">操作<file-card data-file-name="图表.pdf"></file-card>' +
+    '<button>复制</button></div></user-query><user-query data-message-id="omit"><button>编辑</button></user-query><model-response>A</model-response>');
+  window.setTimeout = queueMicrotask;
+  const calls = [];
+  window.HTMLElement.prototype.scrollIntoView = function() { calls.push(this.localName); };
+  const conv = await run();
+  assert.deepEqual(calls, ['user-query']);
+  assert.deepEqual(conv.messages[0].attachments, ['图表.pdf']);
+  assert.equal(conv.messages[0].content, '');
+  assert.deepEqual(conv.emptyShells, [{ role: 'user', tagName: 'user-query', childCount: 1 }]);
+  assert.equal(conv.partial, true);
+  assert.equal(conv.issues.length, 1);
+  assert.doesNotMatch(JSON.stringify(conv.emptyShells), /omit|编辑|pdf/);
+});
+
+test('Gemini reacquires a remounted anonymous shell by its unchanged neighbour', async () => {
+  const { window, run } = fixture(gem, '<user-query></user-query><model-response>A</model-response>');
+  window.setTimeout = queueMicrotask;
+  window.document.querySelector('user-query').scrollIntoView = function() {
+    const fresh = window.document.createElement('user-query');
+    fresh.textContent = 'Q';
+    this.replaceWith(fresh);
+  };
+  const conv = await run();
+  assert.equal(conv.partial, false);
+  assert.deepEqual(conv.messages.map(m => m.content), ['Q', 'A']);
+});
+
+test('Gemini cancellation during a centered shell retry preserves the reading position', async () => {
+  const { window, run } = fixture(gem, '<user-query></user-query><model-response>A</model-response>');
+  const ctrl = new AbortController(), root = window.document.documentElement;
+  window.setTimeout = queueMicrotask;
+  root.scrollTop = 32;
+  window.document.querySelector('user-query').scrollIntoView = () => { root.scrollTop = 99; ctrl.abort(); };
+  await assert.rejects(run({ signal: ctrl.signal }), { name: 'AbortError' });
+  assert.equal(root.scrollTop, 32);
 });
 
 test('Gemini walks open roots, slots and turn wrappers once and keeps chip-only turns', async () => {

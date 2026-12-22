@@ -10,9 +10,10 @@ globalThis.threadPickDOM = (() => {
   const action = text =>
     /^(?:复制|编辑|朗读|点赞|点踩|重试|更多|分享|展开|收起|折叠|显示更多|显示更少)(?:代码|消息|提示词|问题|全文|内容|选项)?$/.test(text) ||
     /^(?:copy|edit|read aloud|like|dislike|retry|more|share|expand|collapse|show more|show less)(?: (?:prompt|message|text|options|code))?$/i.test(text);
-  const fileCard = '[data-testid*="file"]:not([data-testid*="profile"]),[data-testid*="attachment"],.file-preview,.attachment-chip,.file-chip,.image-chip,file-chip,uploaded-file,[data-file-name],a[download]';
+  const fileCard = '[data-testid*="file"]:not([data-testid*="profile"]),[data-testid*="attachment"],.file-preview,.attachment-chip,.file-chip,.image-chip,.file-card,.attachment-card,' +
+    'file-chip,attachment-chip,file-card,uploaded-file,[data-file-name],a[download]';
   const canvasSelector = 'canvas-editor,[data-canvas],.canvas-content,[data-testid="canvas"],immersive-editor';
-  const noise = '[role="toolbar"],nav,form,textarea,script,style,svg,mat-icon,' +
+  const noise = '[role="toolbar"],nav,form,textarea,script,style,svg,mat-icon,.material-icons,.material-symbols-outlined,' +
     '[data-testid="message-actions"],.response-actions,.code-block-decoration,.code-block-header';
   const thinking = 'model-thoughts,thinking-panel,thoughts-panel,[data-thinking],.thinking,.thoughts,' +
     'code-execution,.code-execution,tool-execution,tool-result,.tool-execution,.tool-result,' +
@@ -242,15 +243,22 @@ globalThis.threadPickDOM = (() => {
   const escapeText = text => text.replace(/</g, '&lt;').replace(/>/g, '&gt;');
   const listLine = /^\s+(?:[-*+]|\d+[.)])\s+/;
 
-  function fallbackPrompt(node) {
+  function fallbackPrompt(node, media, attachments) {
     // A light DOM clone would include unassigned children and miss shadow text.
     // Walk rendered nodes without modifying the page or loading any resources.
-    const skip = hidden + ',' + thinking + ',svg,mat-icon,script,style,template,textarea,input,nav,aside,' +
+    const skip = hidden + ',' + thinking + ',svg,mat-icon,.material-icons,.material-symbols-outlined,script,style,template,textarea,input,nav,aside,' +
       '[data-testid="message-actions"],.response-actions';
     function text(el) {
       if (el.nodeType === 3) return el.nodeValue;
       if (el.nodeType !== 1 || el.matches(skip) || invisible(el)) return '';
       if (el.localName === 'br') return '\n';
+      // File cards can live inside a toolbar excluded by the normal Markdown pass.
+      if (el.matches(fileCard + ',img')) return markdown(el, new Set(), new Set(), media, attachments);
+      if (el.matches('[role="toolbar"]')) {
+        return Array.from(renderedChildren(el)).filter(child => child.nodeType === 1 &&
+          (child.shadowRoot || child.localName.includes('-') || child.matches(queryBody + ',' + fileCard +
+            ',slot,img,a[href],.collapsed-text,.expandable-text') || child.querySelector(queryBody + ',' + fileCard))).map(text).join('');
+      }
       const value = Array.from(renderedChildren(el), text).join('');
       if (el.matches(controls) && !el.matches(queryBody) && !el.querySelector(queryBody) &&
           (action(el.getAttribute('aria-label') || el.title) || action(value.trim()))) return '';
@@ -321,7 +329,7 @@ globalThis.threadPickDOM = (() => {
       let content = markdown(node, warnings, thoughtNodes, media, attachments);
       if (!content && role === 'user' && !attachments.length && !media.length &&
           (node.matches(queryBody) || node.querySelector(queryBody))) {
-        content = fallbackPrompt(node);
+        content = fallbackPrompt(node, media, attachments);
       }
       const empty = !content && !thought && !attachments.length && !media.length;
       if (empty && !keepShells) {
