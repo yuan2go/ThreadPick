@@ -195,6 +195,7 @@ export async function traceBrowser(source, launch) {
       [1, 2, 3, 4, 5, 6, 7, 8].map((i) => 'm' + i),
     );
     await controller.goto(origin + '/inspect.html');
+    await controller.click('[data-page="verify"]');
     await controller.fill('#trace-rounds', '8,9');
     await controller.setInputFiles('#trace-file', {
       name: 'trace.html',

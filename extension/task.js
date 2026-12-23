@@ -61,7 +61,7 @@ function permitted(format, options, state) {
     options.traceUpstream && 'upstream_trace'].every(key => !key || canUse(key, state));
 }
 
-export async function runExport({ target, format, options }, signal, progress) {
+export async function runExport({ target, format, options }, signal, progress, snapshot) {
   const { includeThinking } = options;
   const check = () => {
     signal.throwIfAborted();
@@ -69,7 +69,7 @@ export async function runExport({ target, format, options }, signal, progress) {
   };
   if (!permitted(format, options, await readEntitlements())) throw Error('请激活 Pro 后重试。');
   check();
-  const data = await capture(target, includeThinking, null, progress, {
+  const data = snapshot ?? await capture(target, includeThinking, null, progress, {
     ...options, includeThinking: !!includeThinking, signal, archive: format === 'zip', inspectOnly: format === 'inspect',
   });
   check();

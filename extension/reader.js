@@ -26,6 +26,9 @@ export function readExport(input, id) {
     invalid();
   if (typeof data.id !== 'string' || !/^[a-zA-Z0-9_-]{1,150}$/.test(data.id)) invalid();
   if (id !== undefined && data.id !== id) throw Error('网页文件与备份的会话 ID 不同，已停止核对。');
+  if (data.numbers !== undefined && (!data.partial || !Array.isArray(data.numbers) ||
+      data.numbers.length !== data.rows.length || data.numbers.some((n, i) =>
+        !Number.isSafeInteger(n) || n <= (data.numbers[i - 1] ?? 0)))) invalid();
   let previous = 0;
   const rows = data.rows.map((entry, i) => {
     if (!Array.isArray(entry) || entry.length !== 4) invalid();
@@ -44,12 +47,12 @@ export function readExport(input, id) {
       invalid();
     const title =
       '## ' +
-      String(i + 1).padStart(3, '0') +
+      String(data.numbers?.[i] ?? i + 1).padStart(3, '0') +
       ' · ' +
       (role === 'user' ? '用户' : role === 'assistant' ? '助手' : '待核对');
     if (!md.slice(previous, pos).includes('\n' + title)) invalid();
     previous = pos + len;
-    return { mid, role, text: md.slice(pos, previous) };
+    return { mid, role, ...(data.numbers && { originalNumber: data.numbers[i] }), text: md.slice(pos, previous) };
   });
   return { ...(['backup','trace'].includes(data.source)?{source:data.source}:{}), id: data.id, rows, partial: data.partial, issues: data.issues };
 }

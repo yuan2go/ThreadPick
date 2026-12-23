@@ -64,6 +64,9 @@ export function download(conv, format, text) {
 // Accept legacy callers with start/end/assistant and the schema's public option names.
 export function selectMessages(conv, options = {}) {
   return filterConversation(conv, {
+    selectedIndices: options.selectedIndices,
+    selectedMessageIds: options.selectedMessageIds,
+    preserveOriginalNumbers: options.preserveOriginalNumbers,
     startRound: options.startRound ?? options.start,
     endRound: options.endRound ?? options.end,
     assistantOnly: options.assistantOnly ?? options.assistant,

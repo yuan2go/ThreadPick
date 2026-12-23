@@ -186,7 +186,7 @@ export function makeHandoff(
 
     let firstInRow = true;
     for (const part of fragments(row.text, stats)) {
-      const entry = { text: clip(part.text, 180), role: user ? '用户' : '助手', n: index + 1 };
+      const entry = { text: clip(part.text, 180), role: user ? '用户' : '助手', n: row.originalNumber ?? index + 1 };
       if (entry.text !== part.text) shortened = true;
       const kind = classify(part, user);
       if (firstInRow) {

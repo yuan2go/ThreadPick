@@ -26,6 +26,7 @@ const validAssets = assets => assets === undefined || (Array.isArray(assets) && 
   nonempty(a?.name) && nonempty(a.path) && /^assets\/\d+_[\p{L}\p{N}._-]+$/u.test(a.path)));
 const validMessages = rows => Array.isArray(rows) && rows.every(m =>
   ['user', 'assistant'].includes(m?.role) && nonempty(m.id) && string(m.content) &&
+  (m.originalNumber === undefined || (Number.isSafeInteger(m.originalNumber) && m.originalNumber > 0)) &&
   (m.layerStart === undefined || nonempty(m.layerStart)) &&
   (m.thinking === undefined || string(m.thinking)) &&
   validAssets(m.assets) &&
@@ -81,8 +82,24 @@ export function roundCount(messages) {
   return Number(messages[0]?.role === 'assistant') + messages.filter(m => m.role === 'user').length;
 }
 
-export function filterConversation(conv, { startRound, endRound, assistantOnly = false } = {}) {
+// Zero-based indices apply to the current branch before round and role filters.
+export function filterConversation(conv, { startRound, endRound, assistantOnly = false,
+  selectedIndices, selectedMessageIds, preserveOriginalNumbers = false } = {}) {
   validate(conv);
+  const precise = selectedIndices !== undefined || selectedMessageIds !== undefined;
+  function selection(values, valid) {
+    if (values === undefined) return;
+    if (!Array.isArray(values) || !values.every(valid)) throw Error('勾选的消息无效，请重新选择。');
+    return new Set(values);
+  }
+  const indices = selection(selectedIndices, i => Number.isInteger(i) && i >= 0 && i < conv.messages.length);
+  const ids = selection(selectedMessageIds, nonempty);
+  if (ids) {
+    const found = conv.messages.filter(m => ids.has(m.id));
+    if (found.length !== ids.size || new Set(found.map(m => m.id)).size !== ids.size) {
+      throw Error('勾选的消息已变化或 ID 重复，请重新选择。');
+    }
+  }
   const totalRounds = roundCount(conv.messages);
   const start = startRound === undefined ? 1 : startRound;
   const end = endRound === undefined ? totalRounds : endRound;
@@ -93,23 +110,34 @@ export function filterConversation(conv, { startRound, endRound, assistantOnly =
   const rangeRequested = startRound !== undefined || endRound !== undefined;
   function select(rows) {
     let round = 0;
-    return rows.filter(m => {
+    const selected = [];
+    rows.forEach((m, i) => {
       if (!round || m.role === 'user') round++;
       // An unbounded export must retain longer alternate branches.
-      return round >= start && (endRound === undefined || round <= end) && (!assistantOnly || m.role === 'assistant');
-    }).map(m => ({ ...m }));
+      if (round < start || (endRound !== undefined && round > end) || (assistantOnly && m.role !== 'assistant') ||
+          (indices && !indices.has(i)) || (ids && !ids.has(m.id))) return;
+      const row = { ...m };
+      if (precise && preserveOriginalNumbers) row.originalNumber = m.originalNumber ?? i + 1;
+      else if (precise) delete row.originalNumber;
+      selected.push(row);
+    });
+    return selected;
   }
   const messages = select(conv.messages);
   if (!messages.length) throw Error('所选范围内没有可导出的消息。');
   const result = { ...conv, messages, warnings: [...conv.warnings], assistantOnly, rangeRequested,
     roundRange: { start, end, totalRounds } };
-  if (conv.branches) result.branches = conv.branches.map(branch => {
+  if (precise) {
+    result.selection = { count: messages.length, preserveOriginalNumbers };
+    // A page selection does not identify turns in alternate branches.
+    delete result.branches;
+  } else if (conv.branches) result.branches = conv.branches.map(branch => {
     const rows = branch.isCurrent ? messages : select(branch.messages);
     if (!rows.length) throw Error('分支 ' + branch.index + ' 在当前筛选范围内没有消息，请调整筛选条件。');
     return { ...branch, messages: rows, messageCount: rows.length };
   });
-  if (assistantOnly || rangeRequested) {
-    result.filtered = !!conv.filtered || assistantOnly || messages.length !== conv.messages.length ||
+  if (precise || assistantOnly || rangeRequested) {
+    result.filtered = precise || !!conv.filtered || assistantOnly || messages.length !== conv.messages.length ||
       !!result.branches?.some((b, i) => b.messages.length !== conv.branches[i].messages.length);
     // Labels can contain text from a prompt outside the requested range.
     const shorten = label => label.split('「')[0].split(' · 共')[0];
@@ -122,6 +150,8 @@ export function filterConversation(conv, { startRound, endRound, assistantOnly =
 }
 
 export function scopeLabel(conv) {
+  if (conv.selection) return '已筛选 ' + conv.messages.length + ' 条 · ' +
+    (conv.selection.preserveOriginalNumbers ? '保留原序号' : '重新编号');
   const range = conv.roundRange;
   return [range && conv.rangeRequested ? '第 ' + range.start + ' 至 ' + range.end + ' 轮' :
     '共 ' + (range?.totalRounds ?? roundCount(conv.messages)) + ' 轮', conv.assistantOnly && '仅助手'].filter(Boolean).join(' · ');
@@ -192,9 +222,10 @@ export function filename(conv, format, opts = {}) {
   const requested = opts.startRound !== undefined || opts.endRound !== undefined || opts.roundRange || conv.rangeRequested;
   const start = opts.startRound ?? range?.start ?? 1;
   const end = opts.endRound ?? range?.end ?? roundCount(conv.messages);
-  return [conv.platform, title, conv.id.slice(0, 24), conv.filtered && '已筛选', diagnostics(conv).partial && '待核对',
+  return [conv.platform, title, conv.id.slice(0, 24), conv.filtered && !conv.selection && '已筛选', diagnostics(conv).partial && '待核对',
     conv.branches && '全分支', conv.lineage?.length > 1 && '含上游' + (conv.lineage.length-1) + '层',
-    requested && 'R' + start + '-' + end, (opts.assistantOnly ?? conv.assistantOnly) && '仅助手'].filter(Boolean).join('-') + '.' + format;
+    requested && 'R' + start + '-' + end, (opts.assistantOnly ?? conv.assistantOnly) && '仅助手',
+    conv.selection && '精选' + conv.messages.length + '条'].filter(Boolean).join('-') + '.' + format;
 }
 
 export function branchHeading(b) {
@@ -220,7 +251,7 @@ export function toMarkdown(conv, { includeThinking = false, indexed = false, pre
     '# ' + label(conv.title) + '\n\n[原会话](' + conv.url + ') · ' + conv.platform +
     ' · 导出时间 ' + conv.exportedAt + ' · 来源 ' + conv.source +
     (conv.branches ? ' · 当前分支共 ' : ' · 共 ') + conv.messages.length + ' 条\n';
-  if (conv.rangeRequested || conv.assistantOnly) md += '\n' + scopeLabel(conv) + '\n';
+  if (conv.selection || conv.rangeRequested || conv.assistantOnly) md += '\n' + scopeLabel(conv) + '\n';
   const { issues, notes, partial } = diagnostics(conv);
   if (partial || notes.length) md += '\n> ' + (partial ? '导出完成（需核对）' : '导出完成（完整）') + '\n';
   for (const issue of issues) md += '> 需核对 · ' + label(issue) + '\n';
@@ -238,7 +269,7 @@ export function toMarkdown(conv, { includeThinking = false, indexed = false, pre
   function append(messages, primary) {
     for (const [i, m] of messages.entries()) {
       if (m.layerStart) md += '\n## 会话分段 · ' + label(m.layerStart) + '\n';
-      md += '\n---\n\n## ' + String(i + 1).padStart(3, '0') + ' · ' +
+      md += '\n---\n\n## ' + String(m.originalNumber ?? i + 1).padStart(3, '0') + ' · ' +
         (m.role === 'user' ? '用户' : '助手') + '\n\n';
       const parts = [];
       if (includeThinking && m.thinking) {
@@ -266,6 +297,7 @@ export function toMarkdown(conv, { includeThinking = false, indexed = false, pre
   } else append(conv.messages, true);
   if (indexed) {
     const index = { v: 2, id: conv.id, size: md.length, partial: partial || !!conv.filtered, issues: issues.length, rows };
+    if (conv.selection?.preserveOriginalNumbers) index.numbers = conv.messages.map(m => m.originalNumber);
     if (conv.lineage?.length > 1) index.source = 'trace';
     md += '<!-- ThreadPick ' + JSON.stringify(index) + ' -->\n';
   }

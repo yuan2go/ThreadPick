@@ -141,6 +141,19 @@ async function checkPopup(source, launch, unlocked) {
         await pill.waitFor();
       }
       console.log('PASS MV3 dock hide, popup sync and Trusted Types');
+      await page.click('#back');
+      await page.click('#zip');
+      await page.click('#md');
+      await page.hover('#zip');
+      await page.focus('#zip');
+      const frames = await page.locator('#formats button').evaluateAll(buttons => buttons.map(b => {
+        const style = getComputedStyle(b);
+        return [b.id, style.borderColor, style.outlineStyle === 'none' ? '' : style.outlineColor];
+      }));
+      const green = frames.find(([id]) => id === 'md')[1];
+      assert.equal(green, 'rgb(13, 148, 136)');
+      assert.deepEqual(frames.filter(([, border, outline]) => border === green || outline === green)
+        .map(([id]) => id), ['md']);
     }
     await open('/c/' + demo.id + '?private=omit');
     const dock = tab.locator('html > div').first();
@@ -386,6 +399,47 @@ async function checkPopup(source, launch, unlocked) {
       assert.equal(await proof.locator('thead').evaluate(n => getComputedStyle(n).display), 'table-header-group');
       assert.ok((await proof.pdf({ preferCSSPageSize: true })).length > 1000);
       console.log('PASS MV3 filtered exports: Obsidian, Notion blocks, HTML, ZIP and A4 print with wrapped code');
+      // Exercise both entry points in the real isolated world, including a
+      // ChatGPT route whose mock API has different rows from the loaded DOM.
+      for (const chat of [false, true]) {
+        await tab.goto(origin + (chat ? '/c/select' : '/app/select'));
+        await tab.evaluate(chat => {
+          const main = document.querySelector('main');
+          main.replaceChildren();
+          for (let i = 0; i < 4; i++) {
+            const row = document.createElement(chat ? 'article' : i % 2 ? 'model-response' : 'user-query');
+            row.style.cssText = 'display:block;margin:12px 100px;padding:8px';
+            if (chat) row.dataset.messageAuthorRole = i % 2 ? 'assistant' : 'user';
+            row.textContent = (i % 2 ? 'selectedBody' : 'omitBody') + i;
+            main.append(row);
+          }
+        }, chat);
+        const picked = tab.locator('[data-threadpick-selection]');
+        if (chat) {
+          const chooser = await ctx.newPage();
+          await chooser.goto(popup);
+          await Promise.all([chooser.waitForEvent('close'), chooser.click('#pick')]);
+        } else {
+          await tab.locator('[data-threadpick-dock]').click();
+          await tab.keyboard.press('Shift+Tab');
+          await tab.keyboard.press('Enter');
+        }
+        await picked.waitFor();
+        assert.equal(await picked.evaluate(n => n.shadowRoot), null);
+        await tab.keyboard.press('Enter'); // Only assistants
+        for (let i = 0; i < 7; i++) await tab.keyboard.press('Tab');
+        const [file] = await Promise.all([tab.waitForEvent('download'), tab.keyboard.press('Enter')]);
+        assert.ok(file.suggestedFilename().endsWith('-精选2条.md'));
+        const body = readFileSync(await file.path(), 'utf8');
+        assert.match(body, /已筛选 2 条 · 保留原序号/);
+        assert.doesNotMatch(body, /omitBody/);
+        assert.deepEqual(readExport(body).rows.map(row => [row.originalNumber, row.text]),
+          [[2, 'selectedBody1'], [4, 'selectedBody3']]);
+        if (chat) await tab.keyboard.press('Escape');
+        else await tab.evaluate(() => history.pushState(null, '', '/app/new'));
+        await picked.waitFor({ state: 'detached' });
+      }
+      console.log('PASS MV3 selective downloads from popup and dock, Esc and pushState');
     }
 
     await tab.evaluate(() => history.pushState(null, '', '/'));
