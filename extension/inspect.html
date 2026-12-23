@@ -93,6 +93,7 @@
               <div class="actions"><button class="primary" id="copy">复制交接稿</button><button id="save">下载交接文档</button></div>
               <output id="notice" aria-live="polite"></output>
             </section>
+            <div class="relay-empty">导入带索引的 Markdown 后，交接稿将在这里显示。</div>
           </article>
         </div>
       </section>
@@ -104,7 +105,7 @@
         <article id="recover" data-view>
           <h2>从官方备份恢复</h2>
           <p>按 ID 读取备份当时的当前分支。请选择自己的官方 ZIP 或同批次的对话 JSON 分卷，并核对首尾和备份日期。</p>
-          <label>会话链接或 ID<input id="target" autocomplete="off"></label>
+          <label>会话链接或 ID<input id="target" placeholder="https://chatgpt.com/c/... 或会话 ID" autocomplete="off"></label>
           <label class="drop">选择备份 ZIP / JSON / JSONL<input type="file" id="archive" accept=".json,.jsonl,.zip" multiple></label>
           <output id="backup-status" aria-live="polite"></output>
           <p id="preview"></p>

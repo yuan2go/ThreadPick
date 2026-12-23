@@ -614,6 +614,36 @@ test('DOM excludes hidden branches, signed URLs, fragments and toolbar noise', a
   assert.doesNotMatch(toHTML(conv), /secret|思考示例/);
 });
 
+test('Gemini keeps eleven skipped-paint prompts and ignores a resident zero-size mat-progress-spinner', async () => {
+  const questions = Array.from({ length: 11 }, (_, i) => '合成问题' + i + '甲'.repeat(150));
+  const { window, run, progress } = fixture(gem, '<section>' +
+    '<mat-progress-spinner style="display:block;visibility:hidden;width:0;height:0"></mat-progress-spinner>' +
+    '<mat-progress-spinner style="opacity:0.00"></mat-progress-spinner>' +
+    questions.map((q, i) => '<user-query style="content-visibility:auto;visibility:' + (i ? 'hidden' : 'visible') + '">' +
+      '<span class="user-query-container" style="visibility:hidden"' + (i === 2 ? ' role="toolbar"' : '') + '>' + q +
+      '<button aria-label="复制">操作</button><svg>图标</svg><button aria-label="编辑">操作</button>' +
+      '<button aria-label="更多操作">菜单</button><button aria-label="点赞">反馈</button><i hidden>忽略</i>' +
+      '</span></user-query><model-response>答' + i + '</model-response>').join('') + '</section>');
+  window.setTimeout = queueMicrotask;
+  for (const node of window.document.querySelectorAll('user-query,span.user-query-container')) {
+    Object.defineProperty(node, 'innerText', { value: '' });
+    node.getBoundingClientRect = () => ({ width: 400, height: 280 });
+    node.scrollIntoView = () => assert.fail('loaded prompt should never require centering');
+  }
+  window.document.querySelectorAll('mat-progress-spinner')[1].getBoundingClientRect = () => ({ width: 12, height: 12 });
+  const conv = await run({ archive: true });
+  assert.deepEqual(conv.messages.filter(row => row.role === 'user').map(row => row.content), questions);
+  assert.equal(conv.messages.length, 22);
+  assert.equal(conv.messages.some(row => row.gapBefore || row.gapAfter || row.pending), false);
+  assert.deepEqual(conv.emptyShells, []);
+  assert.deepEqual(conv.issues, []);
+  assert.equal(conv.partial, false);
+  assert.equal(progress.length, 3);
+  const files = unzipStored(Buffer.from(await (await archive(conv)).arrayBuffer()), 'test');
+  assert.equal(JSON.parse(files.get('manifest.json')).status, '导出完成（完整）');
+  for (const text of questions) assert.ok(files.get('conversation.md').includes(text));
+});
+
 test('Gemini ignores one-dimensional, hidden and unrelated loaders but reports a visible live response', async () => {
   const { window, run, progress } = fixture(gem, '<section><div><i aria-busy="true"></i></div>' +
     '<mat-spinner></mat-spinner><mat-progress-bar></mat-progress-bar><i class="spinner" style="visibility:hidden"></i>' +
@@ -945,8 +975,8 @@ test('Gemini jumps over a large real header, debounces prepends and restores the
   };
   const conv = await run();
   assert.deepEqual(conv.messages.map(m => m.content), ['前问', '前答', '后问', '后答']);
-  assert.deepEqual(waits, [180, 350, 350, 350]);
-  assert.equal(writes[0], 0);
+  assert.deepEqual(waits, [180, 350, 120, 120]);
+  assert.deepEqual(writes, [0, 0, 4430]);
   assert.equal(progress.length, 4);
   assert.equal(top, 4430);
   assert.equal(anchor.getBoundingClientRect().top, 10);
@@ -1091,7 +1121,7 @@ test('Gemini stops after three stable snapshots despite off-topic or persistent 
     };
     box.querySelector('mat-progress-spinner').getBoundingClientRect = rect;
     const conv = await run();
-    assert.deepEqual([progress.length, elapsed, top, conv.messages.length], [3, 1050, minimum, 2]);
+    assert.deepEqual([progress.length, elapsed, top, conv.messages.length], [3, 590, minimum, 2]);
     assert.deepEqual(conv.warnings, []);
   }
 });
@@ -1588,7 +1618,8 @@ test('Gemini pasted lines preserve indentation, blank code lines, tables and att
     const doc = new JSDOM(toHTML(conv)).window.document;
     assert.equal(doc.querySelectorAll('article.user').length, 3);
     assert.equal(doc.querySelector('pre code').textContent, 'if (ok) {\n  run()\n}');
-    assert.equal(doc.querySelector('table tbody td').textContent, '1');
+    assert.equal(doc.querySelector('.file-overview table tbody td').textContent, '示例.pdf');
+    assert.equal(doc.querySelector('article.user table tbody td').textContent, '1');
     assert.equal(doc.querySelector('nav a[href="#m1"]').textContent, '2 · 用户 · 附件：附件.zip');
     assert.equal(doc.querySelector('nav a[href="#m2"]').textContent, '3 · 用户 · 附件：示例.pdf');
   }
@@ -1756,6 +1787,396 @@ test('ZIP preserves local assets, Canvas, hashes and failed placeholders without
     const bytes = files.get(path);
     assert.equal(bytes.length, size);
     assert.equal(Buffer.from(await crypto.subtle.digest('SHA-256', bytes)).toString('hex'), sha256);
+  }
+});
+
+const library = id => 'https://chatgpt.com/library?file_id=' + id;
+async function libraryFixture(rows, respond, zip = true) {
+  const { window, run } = fixture(chat);
+  const mapping = { root: { parent: null } }, calls = [];
+  let parent = 'root', fileFetch;
+  for (const [i, [role, parts, metadata, extra]] of rows.entries()) {
+    const id = 'm' + i;
+    mapping[id] = { parent, message: { id, author: { role }, content: { parts }, metadata, ...extra } };
+    parent = id;
+  }
+  window.fetch = async (raw, init) => {
+    const url = new URL(raw);
+    if (url.pathname === '/api/auth/session') return json(200, { accessToken: 'fixture', account: { id: 'team-demo' } });
+    if (url.pathname === '/backend-api/conversation/demo') {
+      return json(200, { id: 'demo', title: '  Sample\n  Title\r\n ', mapping, current_node: parent });
+    }
+    calls.push({ url, init });
+    return respond(url, init);
+  };
+  const conv = await run({ archive: zip, bindFileFetch: fn => { fileFetch = fn; } });
+  const pack = async (selected = conv, options = {}) => {
+    const bytes = Buffer.from(await (await archive(selected, { fileFetch, ...options })).arrayBuffer());
+    const files = unzipStored(bytes, 'demo');
+    return { bytes, files, manifest: JSON.parse(files.get('manifest.json')),
+      md: files.get('conversation.md').toString(), html: files.get('conversation.html').toString() };
+  };
+  return { conv, calls, pack };
+}
+
+test('Library deduplicates string references and literal image pointers after precise selection', async () => {
+  const url = library('libfile_sample');
+  const { conv, calls, pack } = await libraryFixture([
+    ['user', [library('libfile_omitted')]],
+    ['assistant', ['下载 ' + url + '.'], { content_references: [url] }],
+    ['user', ['skip-this-row']],
+    ['assistant', [{ image_asset_pointer: 'file-service://libfile_sample', name: 'sample.png' }]],
+  ], () => new Response(new Uint8Array([1, 2, 3]), { headers: { 'Content-Type': 'image/png' } }));
+  assert.equal(conv.messages[1].fileRefs.length, 1);
+  assert.ok(conv.messages[1].content.endsWith(').'));
+  const { manifest, md, html, bytes } = await pack(filterConversation(conv,
+    { selectedIndices: [1, 3], preserveOriginalNumbers: true }));
+  assert.deepEqual(calls.map(c => c.url.pathname), ['/backend-api/files/libfile_sample/download']);
+  assert.deepEqual(manifest.files[2].messageIndices, [2, 4]);
+  assert.match(md, /#002、#004/);
+  assert.match(html, /#002、#004/);
+  assert.doesNotMatch(bytes.toString(), /libfile_omitted|skip-this-row/);
+});
+
+test('Library selection resolves a DOM file chip without fetching or scrolling through the conversation', async () => {
+  const url = library('libfile_selected');
+  const { window, run } = fixture(chat, '<div data-turn="assistant">&lt;card&gt;{#each data}raw{/each}&lt;/card&gt;' +
+    '<a href="' + url + '">demo.txt</a></div>');
+  const snapshot = () => ({ source: 'dom', title: 'DOM\nSample', warnings: [], issues: [], notes: [],
+    messages: window.threadPickDOM.readMessages(window.document, '[data-turn]', new Set()) });
+  let fileFetch;
+  const calls = [];
+  window.fetch = async (raw, init) => {
+    const path = new URL(raw).pathname;
+    calls.push(path);
+    if (path === '/api/auth/session') return json(200, { accessToken: 'synthetic' });
+    assert.equal(init.headers.Authorization, 'Bearer synthetic');
+    return new Response('offline text');
+  };
+  const plain = await run({ snapshot: snapshot() });
+  assert.match(plain.messages[0].content, /交互卡片/);
+  assert.ok(toMarkdown(plain).includes('[demo.txt](' + url + ')'));
+  assert.deepEqual(calls, []);
+  const conv = await run({ archive: true, snapshot: snapshot(), bindFileFetch: fn => { fileFetch = fn; } });
+  const files = unzipStored(Buffer.from(await (await archive(conv, { fileFetch })).arrayBuffer()), 'demo');
+  assert.deepEqual(calls, ['/api/auth/session', '/backend-api/files/libfile_selected/download']);
+  assert.equal(files.get('assets/01_demo.txt').toString(), 'offline text');
+  assert.equal(conv.title, 'DOM Sample');
+});
+
+test('Library ZIP recovers 71 distinct HTTP 200 envelopes using the conversation route and signed content', async () => {
+  const links = Array.from({ length: 71 }, (_, i) => '[sample' + i + '.zip](' + library('libfile_demo_' + i) + ')');
+  const { calls, pack } = await libraryFixture([
+    ['assistant', [links.join('\n')]], ['assistant', [links[0]]],
+  ], (u, init) => {
+    if (u.pathname === '/backend-api/estuary/content') {
+      assert.equal(init.headers, undefined);
+      assert.equal(init.credentials, 'same-origin');
+      return new Response(new Uint8Array([80, 75, 3, Number(u.searchParams.get('id'))]),
+        { headers: { 'Content-Type': 'application/zip' } });
+    }
+    if (u.pathname.endsWith('/download')) return json(200, { download_url: null, debug: 'omit' });
+    assert.equal(u.searchParams.get('conversation_id'), 'demo');
+    assert.equal(u.searchParams.get('inline'), 'false');
+    assert.equal(init.headers.Authorization, 'Bearer fixture');
+    const i = u.pathname.split('_').at(-1);
+    return json(200, { data: { file: { downloadUrl: '/backend-api/estuary/content?id=' + i + '&sig=omit' } } });
+  });
+  const { manifest, files, md, html } = await pack();
+  assert.equal(calls.length, 1 + 71 * 2);
+  const counts = { total: 71, downloaded: 71, failed: 0, successRate: 100 };
+  assert.deepEqual(manifest.downloadStats, { ...counts, noAddress: 0, library: counts });
+  assert.equal(manifest.failed.length, 0);
+  assert.deepEqual(manifest.files[2].messageIndices, [1, 2]);
+  assert.equal(manifest.files.length, 73);
+  manifest.files.slice(2).forEach((f, i) => assert.equal(files.get(f.path)[3], i));
+  for (const doc of [md, html]) assert.ok(doc.includes('附件已打包 71 / 71（100%）') && doc.includes('Library 71 / 71'));
+  const raw = files.get(manifest.downloadDiagnostics.path);
+  assert.equal(manifest.downloadDiagnostics.sha256, Buffer.from(await crypto.subtle.digest('SHA-256', raw)).toString('hex'));
+  assert.doesNotMatch(raw.toString(), /libfile_|sample|fixture|demo|omit|https?:|sig=|debug|Bearer|chatgpt/i);
+  const trace = JSON.parse(raw);
+  assert.deepEqual(trace.stats, manifest.downloadStats);
+  assert.equal(trace.files.length, 71);
+  assert.deepEqual(trace.files[0].attempts.map(a => [a.endpoint, a.status, a.outcome]),
+    [['file', 200, '文件下载地址为空'], ['conversation-file', 200, 'url'], ['content', 200, 'bytes']]);
+});
+
+test('Library diagnostics separate application errors, malformed JSON and blocked addresses without response data', async () => {
+  for (const [response, reason] of [
+    [() => json(200, { success: false, error: 'private-value', download_url: '/files/omit' }), '下载接口返回错误状态'],
+    [() => json(200, { 'private-key': 'private-value', data: { message: 'private-message' } }), '未返回文件下载地址'],
+    [() => new Response('{"private-key":', { headers: { 'Content-Type': 'application/private-type' } }), '文件元数据 JSON 不完整'],
+    [() => json(200, { result: { url: '/private-path?sig=private-value' } }), '非资源地址'],
+    [() => json(200, { download_url: 'https://files.oaiusercontent.com.evil.invalid/private-value' }), '跨域或不支持的地址'],
+  ]) {
+    const { calls, pack } = await libraryFixture([['assistant', ['[sample.sh](' + library('libfile_demo') + ')']]], response);
+    const { manifest, files, bytes } = await pack();
+    assert.equal(manifest.failed[0].reason, reason);
+    assert.equal(manifest.downloadStats.library.failed, 1);
+    assert.equal(manifest.downloadStats.successRate, 0);
+    assert.equal(manifest.files.length, 2);
+    assert.equal(calls.length, 3);
+    assert.ok(calls.every(c => c.url.pathname.startsWith('/backend-api/files/')));
+    const raw = files.get('download-diagnostics.json').toString();
+    assert.doesNotMatch(raw, /sample|demo|libfile|chatgpt|fixture|https?:|sig=/i);
+    assert.doesNotMatch(bytes.toString(), /private-|evil\.invalid/);
+    const attempts = JSON.parse(raw).files[0].attempts;
+    assert.equal(attempts.filter(a => a.status === 200).length, 3);
+    assert.ok(attempts.some(a => a.outcome === reason));
+  }
+});
+
+test('Library ZIP uses only explicit backing IDs and de-duplicates a referenced upload across turns', async () => {
+  const { calls, pack } = await libraryFixture([
+    ['assistant', ['[sheet.xlsx](' + library('libfile_sheet') + ')']],
+    ['user', ['Q'], { attachments: [{ id: 'file_backing', name: 'sheet.xlsx' }] }],
+    ['assistant', ['A'], { content_references: [{ name: 'sheet.xlsx', library_file_id: 'libfile_sheet', file_id: 'file_backing' }] }],
+    ['user', ['Q'], { attachments: [{ name: 'sheet.xlsx' }] }],
+  ], u => u.pathname === '/backend-api/files/file_backing/download' ?
+    json(200, { result: { links: { download: { href: '/files/demo' } } } }) : new Response('sheet', {
+      headers: { 'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' },
+    }));
+  const { manifest, html } = await pack();
+  assert.deepEqual(calls.map(c => c.url.pathname), ['/backend-api/files/file_backing/download', '/files/demo']);
+  assert.equal(manifest.files.length, 3);
+  assert.equal(manifest.files[2].fileId, 'libfile_sheet');
+  assert.deepEqual(manifest.files[2].messageIndices, [1, 2, 3]);
+  assert.equal(manifest.failed.length, 1);
+  assert.equal(manifest.failed[0].name, 'sheet.xlsx');
+  assert.equal(manifest.failed[0].possibleDuplicateOfMessage, 3);
+  assert.equal(manifest.downloadStats.noAddress, 1);
+  assert.equal(manifest.downloadStats.successRate, 50);
+  assert.equal(manifest.partial, false);
+  assert.equal(new JSDOM(html).window.document.querySelectorAll('.file-overview tbody tr').length, 1);
+});
+
+test('Library ZIP follows a returned file_id once and preserves content failures over later metadata errors', async () => {
+  const { pack, calls } = await libraryFixture([['assistant', [library('libfile_demo')]]], u => {
+    if (u.pathname.includes('libfile_')) return json(200, { data: { file_id: 'file_generated' } });
+    if (u.pathname.endsWith('/download')) return json(200, { signed_url: '/files/demo' });
+    if (u.pathname === '/files/demo') return json(404, { detail: 'omit' });
+    return json(200, { file_id: 'file_unrelated' });
+  });
+  const { manifest, files } = await pack();
+  assert.equal(manifest.failed[0].status, 404);
+  assert.equal(manifest.failed[0].reason, 'HTTP 404');
+  assert.ok(!calls.some(c => c.url.pathname.includes('unrelated')));
+  assert.ok(JSON.parse(files.get('download-diagnostics.json')).files[0].attempts.some(a => a.outcome === 'file-id'));
+});
+
+test('Library ZIP stops metadata requests after rate limiting while accounting for every unique file', async () => {
+  const { calls, pack } = await libraryFixture([['assistant', [[library('libfile_one'), library('libfile_two')].join('\n')]]],
+    () => json(429, { detail: 'omit' }));
+  const { manifest, files } = await pack();
+  assert.equal(calls.length, 1);
+  assert.equal(manifest.failed.length, 2);
+  assert.equal(manifest.downloadStats.library.failed, 2);
+  assert.equal(JSON.parse(files.get('download-diagnostics.json')).files[1].attempts[0].outcome, 'skipped');
+});
+
+test('ChatGPT ZIP pairs sediment pointers with named PNG files and suppresses unresolved generic previews', async () => {
+  const image = asset_pointer => ({ content_type: 'image_asset_pointer', asset_pointer });
+  const { pack, calls } = await libraryFixture([
+    ['user', [image('sediment://file_image')], { attachments: [{ id: 'file_image', name: 'sample.png' }] }],
+    ['user', [image('opaque-preview')], { attachments: [{ name: 'preview.png', id: 'opaque-upload' }] }],
+  ], () => new Response('image', { headers: { 'content-type': 'image/png' } }));
+  const { manifest } = await pack();
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url.pathname, '/backend-api/files/file_image/download');
+  assert.equal(manifest.files[2].name, 'sample.png');
+  assert.deepEqual(manifest.failed.map(f => f.name), ['preview.png']);
+  assert.equal(manifest.downloadStats.total, 2);
+  assert.equal(manifest.downloadStats.failed, manifest.failed.length);
+  assert.match(manifest.notes[0], /另有 1 个附件/);
+});
+
+test('Library ZIP accepts wrapped file URLs but rejects disguised JSON at the content step', async () => {
+  for (const data of ['/files/demo', { download_url: { url: '/files/demo' } }]) {
+    const { pack } = await libraryFixture([['assistant', ['[sample.zip](' + library('libfile_demo') + ')']]],
+      u => u.pathname === '/files/demo' ? new Response('{"status":"error","message":"omit"}',
+        { headers: { 'content-type': 'application/octet-stream' } }) : json(200, { data }));
+    const { files, bytes, manifest } = await pack();
+    assert.equal(manifest.failed[0].reason, '响应不是可用文件');
+    assert.equal(manifest.downloadStats.downloaded, 0);
+    assert.equal(JSON.parse(files.get('download-diagnostics.json')).files[0].attempts[1].endpoint, 'content');
+    assert.doesNotMatch(bytes.toString(), /omit/);
+  }
+});
+
+test('Library merges absolute, relative, citation and structured links, preserving filtered message numbers', async () => {
+  const url = library('libfile_demo');
+  const { conv, calls } = await libraryFixture([
+    ['user', ['Q']],
+    ['assistant', ['[report.zip](/library?file_id=libfile_demo)'], { content_references: [{ items: [{ url }] }] }],
+    ['user', [url]],
+    ['assistant', ['A'], { citations: [{ file_id: 'libfile_demo', filename: 'report.zip' }] }],
+  ], undefined, false);
+  assert.equal(conv.title, 'Sample Title');
+  assert.equal(calls.length, 0);
+  assert.equal(conv.messages[1].fileRefs.length, 1);
+  const md = exporter.toMarkdown(conv, { indexed: true });
+  assert.ok(md.indexOf('## 会话文件与附件总览') < md.indexOf('## 001'));
+  assert.match(md, /#002、#003、#004/);
+  assert.ok(md.includes('[report.zip](' + url + ')'));
+  assert.ok(readExport(md).rows[1].text.includes(url));
+  const doc = new JSDOM(toHTML(conv)).window.document;
+  assert.equal(doc.querySelectorAll('.file-overview tbody tr').length, 1);
+  assert.equal(doc.querySelector('.file-overview a').href, url);
+  assert.equal(doc.querySelectorAll('article a').length, 3);
+  const subset = exporter.toMarkdown(filterConversation(conv, { startRound: 2, assistantOnly: true }));
+  assert.match(subset, /#001/);
+  assert.doesNotMatch(subset, /#002|#003|#004/);
+});
+
+test('Library ZIP resolves one authenticated metadata response, writes original bytes and dual links and hashes', async () => {
+  const url = library('libfile_demo');
+  const { calls, conv, pack } = await libraryFixture([
+    ['assistant', ['[report.zip](' + url + ')']],
+    ['user', ['Q']],
+    ['assistant', ['A'], { content_references: [{ file_id: 'libfile_demo', name: 'report.zip' }] }],
+  ], u => u.pathname.startsWith('/backend-api/') ?
+    json(200, { download_url: 'https://files.oaiusercontent.com/test?sig=temporary-only' }) :
+    new Response(new Uint8Array([80, 75, 3, 4]), { headers: { 'Content-Type': 'application/zip' } }));
+  assert.doesNotMatch(JSON.stringify(conv), /Bearer|team-demo|fixture/);
+  const { manifest, files, bytes, md, html } = await pack();
+  assert.deepEqual(calls.map(c => c.url.pathname), ['/backend-api/files/libfile_demo/download', '/test']);
+  assert.equal(calls[0].init.headers.Authorization, 'Bearer fixture');
+  assert.equal(calls[0].init.headers['ChatGPT-Account-Id'], 'team-demo');
+  assert.equal(calls[0].init.credentials, 'same-origin');
+  assert.equal(calls[1].init.credentials, 'omit');
+  assert.equal(calls[1].init.mode, 'cors');
+  assert.equal(calls[1].init.headers, undefined);
+  for (const { init } of calls) assert.deepEqual([init.redirect, init.cache, init.referrerPolicy], ['error', 'no-store', 'no-referrer']);
+  assert.ok(bytes.includes('Sample_Title-demo/conversation.md'));
+  assert.doesNotMatch(bytes.toString(), /Bearer|team-demo|fixture|temporary-only|oaiusercontent/);
+  assert.equal(manifest.failed.length, 0);
+  assert.equal(manifest.files.length, 3);
+  const file = manifest.files[2];
+  assert.deepEqual(file.messageIndices, [1, 3]);
+  assert.equal(file.fileId, 'libfile_demo');
+  assert.equal(file.sourceUrl, url);
+  assert.equal(file.size, 4);
+  assert.deepEqual([...files.get(file.path)], [80, 75, 3, 4]);
+  assert.equal(file.sha256, Buffer.from(await crypto.subtle.digest('SHA-256', files.get(file.path))).toString('hex'));
+  assert.ok(md.includes('[report.zip](' + file.path + ')（[在线原链](' + url + ')）'));
+  assert.ok(readExport(md).rows[0].text.includes(file.path));
+  const doc = new JSDOM(html).window.document;
+  for (const selector of ['.file-overview', 'article.assistant']) {
+    const links = [...doc.querySelector(selector).querySelectorAll('a')].map(a => a.getAttribute('href'));
+    assert.deepEqual(links, [file.path, url]);
+  }
+});
+
+test('Library prefers later direct metadata, resolves image pointers via fallback and separates duplicate names', async () => {
+  const { calls, pack } = await libraryFixture([
+    ['assistant', ['[a.png](' + library('libfile_img') + ')']],
+    ['assistant', ['A'], { attachments: [{ name: 'a.png', id: 'libfile_img', download_url: '/files/a?token=direct-only' }] }],
+    ['user', [{ content_type: 'image_asset_pointer', asset_pointer: 'file-service://file-image' }],
+      { attachments: [{ name: 'a.png', file_id: 'file-image' }] }],
+  ], u => u.pathname.endsWith('/download') ? json(404, {}) :
+    u.pathname.endsWith('/file-image') ? json(200, { download_url: '/files/b' }) :
+      new Response('img', { headers: { 'content-type': 'image/png' } }));
+  const { manifest, bytes } = await pack();
+  assert.deepEqual(calls.map(c => c.url.pathname), ['/files/a', '/backend-api/files/file-image/download',
+    '/backend-api/files/download/file-image', '/files/b']);
+  assert.doesNotMatch(bytes.toString(), /direct-only|file-service/);
+  assert.deepEqual(manifest.files.slice(2).map(f => f.path), ['assets/01_a.png', 'assets/02_a.png']);
+  assert.deepEqual(manifest.files.slice(2).map(f => f.messageIndices), [[1, 2], [3]]);
+});
+
+test('Library failures reject HTML, HTTP errors, empty streams and untrusted destinations with original links intact', async () => {
+  for (const mode of ['html','disguised','empty','404','foreign','session']) {
+    const url = library('libfile_demo');
+    const { calls, pack } = await libraryFixture([['assistant', ['[sample.sh](' + url + ')']]], () => {
+      if (mode === '404') return json(404, { detail: 'omit' });
+      if (mode === 'foreign' || mode === 'session') return json(200, {
+        download_url: mode === 'foreign' ? 'https://example.invalid/omit' : '/api/auth/session',
+      });
+      return new Response(mode === 'empty' ? '' : '  <!doctype html><html>omit</html>',
+        { headers: { 'Content-Type': mode === 'html' ? 'text/html' : 'application/octet-stream' } });
+    });
+    const { manifest, md, html, bytes } = await pack();
+    assert.equal(manifest.files.length, 2);
+    assert.equal(manifest.failed.length, 1);
+    const failed = manifest.failed[0];
+    assert.equal(failed.fileId, 'libfile_demo');
+    assert.equal(failed.name, 'sample.sh');
+    assert.equal(failed.url, url);
+    assert.ok(failed.reason);
+    if (mode === '404') assert.equal(failed.status, 404);
+    assert.equal(manifest.partial, true);
+    assert.ok(calls.every(c => c.url.pathname.startsWith('/backend-api/files/')));
+    for (const text of [md, html]) {
+      assert.ok(text.includes(url));
+      assert.match(text, /〔未离线打包〕/);
+    }
+    assert.doesNotMatch(bytes.toString(), /omit|example\.invalid/);
+  }
+});
+
+test('Library tool descriptors resolve interpreter files without disclosing tool content or hidden nodes', async () => {
+  const { pack, calls } = await libraryFixture([
+    ['user', ['Q']],
+    ['tool', ['omit execution'], { files: [{ sandbox_path: '/mnt/data/demo.sh', name: 'demo.sh' }] }],
+    ['tool', ['omit'], { is_hidden: true, files: [{ file_id: 'libfile_hidden' }] }],
+    ['assistant', ['[demo.sh](sandbox:/mnt/data/demo.sh)']],
+  ], u => u.pathname.endsWith('/interpreter/download') ? json(200, { download_url: '/files/demo' }) : new Response('sample'));
+  const { files, bytes, manifest } = await pack();
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].url.searchParams.get('sandbox_path'), 'sandbox:/mnt/data/demo.sh');
+  assert.equal(calls[0].url.searchParams.get('conversation_id'), 'demo');
+  assert.equal(calls[0].url.searchParams.get('message_id'), 'm1');
+  assert.equal(files.get('assets/01_demo.sh').toString(), 'sample');
+  assert.deepEqual(manifest.files[2].messageIndices, [2]);
+  assert.doesNotMatch(bytes.toString(), /omit|libfile_hidden/);
+});
+
+test('Library refuses stale credentials, propagates cancellation and never fetches filtered files', async () => {
+  const rows = [
+    ['user', ['Q']], ['assistant', [library('libfile_first')]],
+    ['user', ['Q2']], ['assistant', [library('libfile_second')]],
+  ];
+  const { conv, calls, pack } = await libraryFixture(rows, () => json(403, { detail: 'omit' }));
+  const { manifest, bytes } = await pack(filterConversation(conv, { startRound: 2 }));
+  assert.equal(calls.length, 1);
+  assert.deepEqual(manifest.failed[0].messageIndices, [2]);
+  assert.equal(manifest.failed[0].status, 403);
+  assert.doesNotMatch(bytes.toString(), /libfile_first|omit/);
+  const controller = new AbortController();
+  const task = await libraryFixture(rows, (_, init) => {
+    controller.abort();
+    assert.ok(init.signal.aborted);
+    throw new DOMException('stopped', 'AbortError');
+  });
+  await assert.rejects(task.pack(task.conv, { signal: controller.signal }), { name: 'AbortError' });
+  assert.equal(task.calls.length, 1);
+});
+
+test('Library bare links use the returned filename and exclude signed query parameters from every entry', async () => {
+  const { pack, conv } = await libraryFixture([['assistant', [library('libfile_demo') + '&token=omit']]], u =>
+    u.pathname.startsWith('/backend-api/') ? json(200, { file_name: 'sample_1.sh', download_url: '/files/demo?sig=omit' }) :
+      new Response('local'));
+  assert.doesNotMatch(toMarkdown(conv), /omit/);
+  const { manifest, bytes, md } = await pack();
+  assert.equal(manifest.files[2].name, 'sample_1.sh');
+  assert.ok(md.includes('[sample_1.sh](assets/01_sample_1.sh)'));
+  assert.doesNotMatch(bytes.toString(), /omit|sig=/);
+});
+
+test('Library and card scanning leaves code and foreign lookalikes inert', async () => {
+  const sample = '<card type="demo">{#each items as i}literal{/each}</card>';
+  const literal = '`' + sample + '`\n~~~md\n' + library('libfile_inert') + '\n' + sample + '\n~~~';
+  const { conv, calls } = await libraryFixture([['assistant', [
+    '<card type="demo">\n{#each items as i}template-only{/each}\n</card>\n' + literal +
+    '\nhttps://example.invalid/library?file_id=libfile_other',
+  ]]], undefined, false);
+  assert.equal(calls.length, 0);
+  assert.equal(conv.messages[0].fileRefs, undefined);
+  const md = toMarkdown(conv);
+  assert.ok(md.includes(literal));
+  for (const output of [md, toHTML(conv)]) {
+    assert.match(output, /交互卡片/);
+    assert.doesNotMatch(output, /template-only|会话文件与附件总览/);
   }
 });
 

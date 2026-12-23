@@ -169,7 +169,7 @@ globalThis.threadPickGemini ??= (() => {
       for (const el of path) {
         const style = getComputedStyle(el);
         if (style.display === 'none' || /hidden|collapse/.test(style.visibility) ||
-            style.opacity === '0' || style.position === 'fixed') return false;
+            !(Number.parseFloat(style.opacity || '1') > 0) || style.position === 'fixed') return false;
       }
       return true;
     });
@@ -274,11 +274,13 @@ globalThis.threadPickGemini ??= (() => {
         const before = scroller.scrollTop;
         const jumping = !descending && !virtual && viewport && before > step;
         await waitForPage(root, scroller, deadline, signal, () => {
-          if (idleBusy) return;
+          // Keep three observations, but do not re-issue a top jump when
+          // nothing changed. Some lists treat every write as pagination.
+          if (idleBusy || (stable && !descending && !virtual)) return;
           if (descending) scroller.scrollTop = Math.min(height - viewport, before + step);
           else scroller.scrollTop = virtual ? Math.max(0, (retryTop ?? before) - step) : 0;
           retryTop = undefined;
-        });
+        }, stable && !virtual && !descending ? 120 : 350);
         signal?.throwIfAborted();
         if (!current() || !root.isConnected || !scroller.isConnected) {
           throw Error('会话已切换或重新加载，请重新打开扩展。');
@@ -436,8 +438,9 @@ globalThis.threadPickGemini ??= (() => {
     } finally {
       // Never change the viewport of a different conversation.
       if (current() && scroller.isConnected) {
-        scroller.scrollTop = anchor.isConnected && anchor.getClientRects().length ?
+        const restore = anchor.isConnected && anchor.getClientRects().length ?
           scroller.scrollTop + anchor.getBoundingClientRect().top - y : top;
+        if (scroller.scrollTop !== restore) scroller.scrollTop = restore;
       }
     }
   }
