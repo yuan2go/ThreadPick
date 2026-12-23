@@ -82,6 +82,7 @@
       "resources": [
         "export.js",
         "task.js",
+        "content/selection.js",
         "archive.js",
         "audit.js",
         "entitlements.js",

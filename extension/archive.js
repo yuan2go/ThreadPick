@@ -104,7 +104,7 @@ export async function archive(conv, { includeThinking = false, signal, progress 
   const locations = new Map();
   for (const branch of conv.branches || [{ messages: conv.messages }]) {
     branch.messages.forEach((row, index) => locations.set(row, {
-      messageIndex: index + 1, ...(conv.branches && { branchIndex: branch.index }),
+      messageIndex: row.originalNumber ?? index + 1, ...(conv.branches && { branchIndex: branch.index }),
     }));
   }
   for (const row of new Set(rows)) {
@@ -175,7 +175,7 @@ export async function archive(conv, { includeThinking = false, signal, progress 
       ({ path, size: bytes.length, sha256: await sha256(bytes) })));
     files.push(...entries.map(e => e.meta));
     const manifest = { platform, id, title, url, source, exportedAt, lineage,
-      messageCount: conv.messages.length, roundRange: conv.roundRange, assistantOnly: conv.assistantOnly,
+      messageCount: conv.messages.length, selection: conv.selection, roundRange: conv.roundRange, assistantOnly: conv.assistantOnly,
       rangeRequested: conv.rangeRequested, files, failed, warnings, issues, notes, partial: conv.partial,
       status: conv.partial ? '导出完成（需核对）' : '导出完成（完整）', emptyShells: conv.emptyShells };
     docs.push(['manifest.json', encoder.encode(JSON.stringify(manifest, null, 2))]);

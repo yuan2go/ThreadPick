@@ -115,7 +115,7 @@ function articles(messages, includeThinking, prefix = '', notion = false) {
     return notion ? '<blockquote><strong>思考过程</strong>' + content + '</blockquote>' :
       '<details><summary>思考过程</summary>' + content + '</details>';
   }
-  return messages.map((m, i) => `${m.layerStart ? '<h2>会话分段 · ' + escape(m.layerStart) + '</h2>' : ''}<article id="${prefix}m${i}" class="${m.role}"${marked(m) ? ' data-review="true"' : ''}><h2>${i+1} · ${m.role === 'user' ? '用户' : '助手'}</h2>
+  return messages.map((m, i) => `${m.layerStart ? '<h2>会话分段 · ' + escape(m.layerStart) + '</h2>' : ''}<article id="${prefix}m${i}" class="${m.role}"${marked(m) ? ' data-review="true"' : ''}><h2>${m.originalNumber ?? i+1} · ${m.role === 'user' ? '用户' : '助手'}</h2>
 ${rowStatus(m)}${thought(m)}
 <div class="message">${body(m.content)}</div>
 ${(m.assets || []).map(a => a.image ? '<p><img style="max-width:100%" src="' + a.path + '" alt="' + escape(a.name) + '"></p>' :
@@ -141,7 +141,7 @@ export function toHTML(conv, { includeThinking = false, notion = false } = {}) {
   const nav = conv.branches ? '<nav class="branches"><strong>分支目录</strong>' + conv.branches.map(b =>
     `<a href="#branch-${b.index}">${branchHeading(b)} · ${b.messages.length} 条</a>`).join('') + '</nav>' :
     '<nav><strong>会话目录 · 按 Ctrl / ⌘ + F 搜索全文</strong>' + conv.messages.map((m, i) =>
-      `<a href="#m${i}" data-role="${m.role}"${marked(m) ? ' data-review="true"' : ''}>${i+1} · ${m.role === 'user' ? '用户' : '助手'} · ${preview(m)}</a>`
+      `<a href="#m${i}" data-role="${m.role}"${marked(m) ? ' data-review="true"' : ''}>${m.originalNumber ?? i+1} · ${m.role === 'user' ? '用户' : '助手'} · ${preview(m)}</a>`
     ).join('') + '</nav>';
   const lineage = conv.lineage?.length > 1 ? '<h2>上游追溯路径</h2>' + conv.lineage.map(layer =>
     escape(layer.title) + '（' + layer.messageCount + ' 条）').join(' → ') : '';

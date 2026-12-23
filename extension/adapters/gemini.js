@@ -3,8 +3,7 @@
 // Popup launches can re-inject this script. Keep a single isolated-world instance.
 globalThis.threadPickGemini ??= (() => {
   const { messageNodes, parentOf, queryBody, readNodes, assignIds } = globalThis.threadPickDOM;
-  const selector = queryBody + ',model-response,message-content,[data-message-id],[data-message-author-role],' +
-    '.model-response,.assistant-message,.response-content,[data-turn="assistant"],[data-role="model"],[data-role="assistant"]';
+  const selector = globalThis.threadPickDOM.geminiSelector;
   const loading = '[aria-busy="true"],[role="progressbar"],mat-spinner,mat-progress-spinner,' +
     '.loading,.loading-indicator,mat-progress-bar,.spinner,[data-loading="true"],[data-streaming="true"],[data-is-streaming="true"]';
   const maxRounds = 200, maxDuration = 180000, maxIdleBusy = 40, cacheTTL = 60000;

@@ -269,6 +269,22 @@ async function start() {
   el('engine').textContent = !chat ? '智能滚顶 · 完整加载' : target.api ? 'API 直取 · 防漏导' : 'DOM 降级';
   el('title').textContent = tab.title || target.id;
   el('legacy').hidden = !chat;
+  on('pick', async () => {
+    try {
+      await assertActive(tab);
+      // activeTab also covers pages opened before installation or without the dock.
+      const [frame] = await chrome.scripting.executeScript({
+        target: { tabId: tab.id }, files: ['adapters/dom.js'],
+      });
+      const [reply] = await chrome.scripting.executeScript({
+        target: { tabId: tab.id, documentIds: [frame.documentId] },
+        func: async url => (await import(chrome.runtime.getURL('content/selection.js'))).openSelection(url),
+        args: [target.url],
+      });
+      if (reply?.result) window.close();
+      else toast('会话已切换，请重新打开扩展。');
+    } catch { toast('无法开启勾选，请刷新会话页后重试。'); }
+  });
   on('legacy', async () => {
     const ok = await chrome.runtime.sendMessage({ type: 'threadpick-panel', tabId: tab.id, url: target.url }).catch(() => false);
     if (ok) window.close();

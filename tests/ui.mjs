@@ -162,6 +162,7 @@ if (!executablePath || process.env.TEST_MV3) {
       ctx.serviceWorkers()[0] || (await ctx.waitForEvent('serviceworker', { timeout: 15000 }));
     const page = await ctx.newPage();
     await page.goto('chrome-extension://' + new URL(worker.url()).host + '/inspect.html');
+    await page.click('[data-page="handoff"]');
     await page.setInputFiles('#input', file(md));
     await page.getByText('已读取网页索引').waitFor();
     const editor = page.locator('#draft');
@@ -177,6 +178,7 @@ if (!executablePath || process.env.TEST_MV3) {
     await page.setInputFiles('#input', 'tests/fixtures/checkpoint-v02.json');
     await page.locator('#resume').waitFor();
     assert(!(await editor.isVisible()));
+    await page.click('[data-page="backup"]');
     await page.fill('#target',doc.id);
     await page.setInputFiles('#archive','frontend/sample.json');
     await page.locator('#backup-save').waitFor();

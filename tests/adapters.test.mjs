@@ -1991,6 +1991,40 @@ test('A4 printing styles preserve code, repeat table headers and identify select
   assert.deepEqual(readExport(files.get('conversation.md').toString()).rows.map(m => m.role), ['assistant']);
 });
 
+test('precise indices and IDs retain page order, numbering and scope across all output formats', async () => {
+  const conv = { ...identify(gem), source: 'dom', exportedAt, title: '合成夹具', warnings: [],
+    panels: [{ name: 'omit-canvas', text: 'omit-body' }],
+    messages: ['user','assistant','user','assistant'].map((role, i) => ({
+      id: 'item' + i, role, content: (i % 2 ? 'include' : 'omit') + i,
+      ...(i === 0 && { media: [{ name: 'omit-file', src: 'data:text/plain,secret' }] }),
+    })) };
+  for (const preserveOriginalNumbers of [false, true]) {
+    const convByIndex = filterConversation(conv, { selectedIndices: [3,1,1], preserveOriginalNumbers });
+    const selected = exporter.selectMessages(conv, { selectedMessageIds: ['item3','item1'], preserveOriginalNumbers });
+    assert.deepEqual(selected, convByIndex);
+    assert.deepEqual(selected.messages.map(m => m.id), ['item1','item3']);
+    const numbers = preserveOriginalNumbers ? [2,4] : [1,2];
+    for (const format of ['md','html','pdf','zip']) assert.ok(filename(selected, format).endsWith('-精选2条.' + format));
+    const md = exporter.toMarkdown(selected, { indexed: true });
+    assert.deepEqual(readExport(md).rows.map(r => r.text), ['include1','include3']);
+    const files = unzipStored(Buffer.from(await (await archive(selected)).arrayBuffer()));
+    assert.deepEqual(JSON.parse(files.get('manifest.json')).selection, { count: 2, preserveOriginalNumbers });
+    assert.doesNotMatch(Buffer.concat([...files.values()]).toString(), /omit|secret/);
+    for (const output of [md, toMarkdown(selected, { preset: 'obsidian' }), toMarkdown(selected, { preset: 'notion' }),
+        toHTML(selected), toNotionHTML(selected), files.get('conversation.md').toString(), files.get('conversation.html').toString()]) {
+      assert.ok(output.includes('已筛选 2 条 · ' + (preserveOriginalNumbers ? '保留原序号' : '重新编号')));
+      assert.doesNotMatch(output, /omit/);
+      assert.deepEqual([...output.matchAll(/(?:## |<h2>)(\d+) · 助手/g)].map(match => +match[1]), numbers);
+    }
+  }
+  assert.deepEqual(filterConversation(conv, { selectedIndices: [0,1,3], assistantOnly: true, startRound: 2 })
+    .messages.map(m => m.id), ['item3']);
+  for (const options of [{ selectedIndices: [] }, { selectedIndices: [4] }, { selectedMessageIds: ['missing'] }]) {
+    assert.throws(() => filterConversation(conv, options));
+  }
+  assert.equal(conv.messages[1].originalNumber, undefined);
+});
+
 test('MV3 references, PNG sizes, disk tree and Vite downloads list agree', () => {
   const manifest = JSON.parse(source('manifest.json'));
   assert.equal(manifest.manifest_version, 3);

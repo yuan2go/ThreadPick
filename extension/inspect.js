@@ -1,4 +1,6 @@
 import { readExport } from './reader.js';
+import { mountWorkbench } from './workbench.js';
+mountWorkbench();
 const viewPage = document.querySelector('#view-page');
 const relay = document.querySelector('#relay');
 const editor = document.querySelector('#draft');
@@ -153,7 +155,7 @@ const download = document.querySelector('#backup-save');
 const match = location.hash.match(/^#recover=([a-zA-Z0-9_-]{1,150})$/);
 if (match) {
   target.value = match[1];
-  document.querySelector('#recover').scrollIntoView();
+  target.focus();
 }
 let scan,
   serial = 0;
@@ -167,6 +169,7 @@ function clearBackup() {
 target.oninput = () => {
   clearBackup();
   archive.value = '';
+  archive.dispatchEvent(new Event('reset-hint'));
 };
 archive.onchange = () => {
   clearBackup();
@@ -372,10 +375,15 @@ const field = name => document.getElementById('trace-' + name);
 async function listTraces(clear) {
   try {
     const jobs = await traceJobs(clear);
+    document.getElementById('available').textContent = jobs.filter(job => !job.busy).length;
+    document.getElementById('running').textContent = jobs.filter(job => job.busy).length;
     field('jobs').textContent = jobs.map(job =>
       (job.busy ? '运行中' : '可恢复') + ' · ' + job.count + ' 层 · ' +
       new Date(job.expires).toLocaleString() + ' 过期').join('\n') || '没有跨层断点。';
-  } catch { field('jobs').textContent = '无法访问本机断点。'; }
+  } catch {
+    document.getElementById('available').textContent = document.getElementById('running').textContent = '—';
+    field('jobs').textContent = '无法访问本机断点。';
+  }
 }
 field('list').onclick = () => listTraces(false);
 field('clear').onclick = () => listTraces(true);
@@ -386,6 +394,7 @@ function resetMatch() {
   matchResult.textContent = '';
   field('expected').value = '';
   field('supplement').value = '';
+  field('supplement').dispatchEvent(new Event('reset-hint'));
 }
 field('inventory').onchange = async () => {
   resetMatch();

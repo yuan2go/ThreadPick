@@ -1,110 +1,161 @@
 <!doctype html>
 <html lang="zh-CN">
-  <head>
-    <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width,initial-scale=1" />
-    <title>ThreadPick · 会话接力与文件检查</title>
-    <link rel="stylesheet" href="inspect.css" />
-    <script src="page.js"></script>
-    <script src="audit.js"></script>
-    <script type="module" src="inspect.js"></script>
-  </head>
-  <body>
-    <main>
-      <header><b>ThreadPick</b>　浏览器扩展</header>
-      <h1>导出当前会话</h1>
-      <p>
-        打开 ChatGPT 或 Gemini 会话，点击工具栏中的拾谈图标，或使用 <kbd>Alt + Shift + Y</kbd>（Mac
-        使用 Option）。可直接下载 Markdown、离线网页或复制 Markdown。
-        在 ChatGPT 上选择「打开 ChatGPT 扫描面板」可暂停扫描、保存或导入断点。
-      </p>
-      <p>
-        验收长会话可按 <kbd>Alt + Shift + U</kbd> 或点面板中的「一键验收」。扩展自动完成两次扫描、断点写入与恢复、差异补扫，下载包含离线网页、Markdown 和 JSON 报告的 ZIP。
-        临时断点含明文。完成后自动删除，写入后中断可在原会话继续或清除。两次一致仍可能共同漏读。
-      </p>
-      <a href="https://chatgpt.com/" target="_blank" rel="noreferrer">打开 ChatGPT ↗</a>
-      <a href="https://gemini.google.com/" target="_blank" rel="noreferrer">打开 Gemini ↗</a>
-      <section id="live">
-        <h2>一键追溯上游</h2>
-        <p>在 chatgpt.com 的当前会话按 <kbd>Alt + Shift + L</kbd>（Mac 使用 Option），首次使用按提示授权。扩展自动在前台逐层核对来源，下载含合并稿、分层网页、文件和清单的 ZIP。解压打开 index.html。无法确认分叉点会标记待核对。</p>
-        <p>可选。每行一个会话网址或 ID，从当前分支到原会话。保存后从首条会话启动会直接扫描这些页面，默认跳过结构化请求。留空保存可清除本机设置。</p>
-        <textarea id="live-plan" aria-label="指定追溯顺序" placeholder="当前分支&#10;父分支&#10;原会话"></textarea>
-        <label>重点轮次 <input id="live-focus" placeholder="可选，逗号分隔" /></label>
-        <label><input id="live-page" type="checkbox" checked /> 仅用页面，不请求会话接口</label>
-        <button id="live-save">保存追溯顺序</button><output id="live-state"></output>
-        <h3>跨层断点</h3>
-        <p>中断后在同一账号的起始会话再次按 Alt + Shift + L。断点含本机明文和文件，24 小时过期。成功导出后自动清除。正在写入的任务请先停止。</p>
-        <button id="trace-list">查看断点</button>
-        <button id="trace-clear">清除闲置断点</button>
-        <output id="trace-jobs" aria-live="polite"></output>
-        <h3>手工核对缺失文件</h3>
-        <p>解压后按 files.json 中的层、视图、消息和序号选择缺口。仅用独立取得的原件 SHA-256 核验，本机补件不会自动写回归档。</p>
-        <label>清单 <input id="trace-inventory" type="file" accept=".json" /></label>
-        <select id="trace-gap" aria-label="待补文件"></select>
-        <label>本机补件 <input id="trace-supplement" type="file" /></label>
-        <label>原件 SHA-256 <input id="trace-expected" maxlength="64" /></label>
-        <button id="trace-match">核验补件</button>
-        <output id="trace-match-result" aria-live="polite"></output>
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>ThreadPick · 高级工作台</title>
+  <link rel="stylesheet" href="inspect.css">
+  <script src="page.js"></script>
+  <script src="audit.js"></script>
+  <script type="module" src="inspect.js"></script>
+</head>
+<body>
+  <aside>
+    <div class="brand"><img src="icons/icon-48.png" alt="" width="34" height="34">ThreadPick</div>
+    <nav aria-label="工作台">
+      <small>会话工具</small>
+      <button data-page="live"><svg viewBox="0 0 24 24"><circle cx="6" cy="5" r="3"/><circle cx="18" cy="5" r="3"/><circle cx="6" cy="19" r="3"/><path d="M6 8v8m12-8c0 6-12 1-12 8"/></svg>上游追溯与断点</button>
+      <button data-page="handoff"><svg viewBox="0 0 24 24"><path d="M3 7h17l-4-4m5 14H4l4 4"/></svg>上下文交接</button>
+      <button data-page="backup"><svg viewBox="0 0 24 24"><path d="M3 4h18v5H3zM5 9v11h14V9m-9 4h4"/></svg>备份恢复与多分支</button>
+      <small>高级 / 取证</small>
+      <button data-page="verify"><svg viewBox="0 0 24 24"><path d="m12 2 8 3v7q0 6-8 10-8-4-8-10V5zM8 12l3 3 5-6"/></svg>校验与补件</button>
+    </nav>
+    <div class="sites">
+      <small>打开会话</small>
+      <a href="https://chatgpt.com/" target="_blank" rel="noreferrer">ChatGPT <span>↗</span></a>
+      <a href="https://gemini.google.com/" target="_blank" rel="noreferrer">Gemini <span>↗</span></a>
+    </div>
+  </aside>
+  <main>
+    <header>
+      <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M9 4v16"/></svg>
+      <b>高级工作台</b><span class="local">文件仅在本机处理</span>
+      <button id="theme" aria-label="切换深浅色" title="切换深浅色">
+        <svg viewBox="0 0 24 24"><path id="moon" d="M21 14A9 9 0 0 1 10 3a8 8 0 0 0 11 11Z"/>
+          <g id="sun"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></g></svg>
+      </button>
+    </header>
+    <div class="workspace">
+      <section id="live" data-panel>
+        <div class="intro">
+          <h1>上游追溯与断点</h1>
+          <p>在当前 ChatGPT 分支按 <kbd>Alt</kbd> + <kbd>Shift</kbd> + <kbd>L</kbd>，逐层追溯到原会话。</p>
+          <svg class="graph" viewBox="0 0 240 80" aria-hidden="true">
+            <path d="M10 40h214M64 40c24 0 23-25 48-25h66M106 40c24 0 23 25 48 25h48"/>
+            <circle cx="36" cy="40" r="6"/><circle cx="105" cy="40" r="6"/><circle cx="145" cy="15" r="6"/>
+            <circle cx="178" cy="65" r="6"/><circle cx="210" cy="40" r="10"/><circle cx="210" cy="40" r="4"/>
+          </svg>
+        </div>
+        <div class="columns">
+          <article>
+            <h2><svg viewBox="0 0 24 24"><path d="M8 5h8a3.5 3.5 0 0 1 0 7H8a3.5 3.5 0 0 0 0 7h8"/><circle cx="5" cy="5" r="2.5"/><circle cx="19" cy="19" r="2.5"/></svg>自定义追溯顺序<span class="tag">可选</span></h2>
+            <p>从当前分支开始，每行填写一个会话链接或 ID。</p>
+            <textarea id="live-plan" aria-label="指定追溯顺序" rows="4" placeholder="当前分支&#10;父分支&#10;原会话"></textarea>
+            <label>重点轮次<input id="live-focus" placeholder="可选，用逗号分隔，例如 8, 9"></label>
+            <label class="check"><input id="live-page" type="checkbox" checked>仅用页面，不请求会话接口</label>
+            <div class="actions"><button id="live-save" class="primary">保存追溯顺序</button><span>留空保存可清除设置</span></div>
+            <output id="live-state"></output>
+          </article>
+          <article>
+            <h2><svg viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 1 3 6.7M3 5v7h7m2-5v5l3 2"/></svg>跨层断点</h2>
+            <p>中断后，用同一账号在起始会话再次按快捷键即可恢复。</p>
+            <div class="metrics">
+              <div>可恢复<b id="available">—</b></div><div>运行中<b id="running">—</b></div><div>有效期<b>24<em> h</em></b></div>
+            </div>
+            <output id="trace-jobs" aria-live="polite">正在读取本机断点…</output>
+            <p>断点含明文和文件，成功导出后自动清除。清理前请先停止正在写入的任务。</p>
+            <div class="actions"><button id="trace-list">查看断点</button><button id="trace-clear">清除闲置断点</button></div>
+          </article>
+        </div>
+        <details>
+          <summary>追溯原理与导出快捷键</summary>
+          <p>首次在 chatgpt.com 使用追溯时按提示授权。拾谈在前台逐层核对来源，下载含合并稿、分层网页、文件和清单的 ZIP。解压后打开 index.html。无法确认分叉点时会标记待核对。指定顺序后请从首条会话启动。</p>
+          <p><kbd>Alt + Shift + Y</kbd> 在 ChatGPT 或 Gemini 打开导出弹窗，可勾选消息、复制或下载。ChatGPT 扫描面板还支持暂停、保存和导入断点。</p>
+          <p><kbd>Alt + Shift + U</kbd> 在 ChatGPT 一键验收。自动执行两次扫描、断点写入与恢复、差异补扫，下载含网页、Markdown 和 JSON 报告的 ZIP。临时断点含明文，完成后自动删除。中断后可在原会话继续或清除。两次一致仍可能共同漏读。Mac 请用 Option 代替 Alt。</p>
+        </details>
       </section>
-      <section>
-        <h2>复查追溯 HTML</h2>
-        <p>选择一键追溯下载的原文件。离线比对显示正文、复制文本、Markdown 和分层报告，不运行文件中的脚本。</p>
-        <label>重点轮次（可选） <input id="trace-rounds" placeholder="例如 8,9" /></label>
-        <label>追溯文件 <input id="trace-file" type="file" accept=".html,.htm" /></label>
-        <button id="trace-check" type="button">复查文件</button>
-        <output id="trace-result" aria-live="polite"></output>
+      <section id="handoff" data-panel hidden>
+        <h1>上下文交接 <span class="tag">Relay</span></h1>
+        <p>用带索引的 Markdown 生成交接稿，或查看普通扫描断点。</p>
+        <div class="columns">
+          <article>
+            <h2>导入会话</h2>
+            <label class="drop">选择 Markdown 或断点 JSON<input type="file" id="input" accept=".json,.md,.markdown"></label>
+            <output id="result" aria-live="polite"></output>
+            <button id="view-page" hidden>另存为离线网页</button>
+            <a id="resume" target="_blank" rel="noreferrer" hidden>打开原会话 ↗</a>
+          </article>
+          <article>
+            <h2>交接稿</h2>
+            <p>按消息序号核对摘录，删去隐私和过时决定后再复制。重新选文件或关闭页面会清除编辑。</p>
+            <section id="relay" hidden>
+              <textarea id="draft" aria-label="编辑 Markdown" spellcheck="false" rows="14"></textarea>
+              <div class="actions"><button class="primary" id="copy">复制交接稿</button><button id="save">下载交接文档</button></div>
+              <output id="notice" aria-live="polite"></output>
+            </section>
+          </article>
+        </div>
       </section>
-      <section id="bundle">
-        <h2>从备份导出多层会话和原文件</h2>
-        <p>从当前分支往上，每行填写一个会话链接或 ID。按此顺序核对，分别保存每层的可见路径。只在本机读取所选备份。没有可靠重叠时保留分层文件和中断说明。</p>
-        <label>当前分支、父分支、原会话<textarea id="bundle-ids" rows="4" placeholder="每行一个会话链接或 ID"></textarea></label>
-        <label>同批备份 ZIP 或 conversations.json 分卷<input type="file" id="bundle-source" multiple accept=".zip,.json,.jsonl" /></label>
-        <label>可选 · 这些会话的原文件（按名称匹配）<input type="file" id="bundle-assets" multiple /></label>
-        <p>仅按文件 ID 或所属会话目录从备份匹配。单独选择的原文件按唯一同名匹配，无法证明版本。请只选择属于这些会话的文件。未取回的引用列入清单。</p>
-        <button id="bundle-start" type="button">生成本地 ZIP</button>
-        <button id="bundle-save" type="button" hidden>保存 ZIP</button>
-        <output id="bundle-result" aria-live="polite"></output>
+      <section id="backup" data-panel hidden>
+        <h1>备份恢复与多分支</h1>
+        <div class="tabs" role="group" aria-label="备份任务">
+          <button data-tab="recover">官方备份恢复</button><button data-tab="bundle">多层会话归档</button><button data-tab="branches">多分支核对</button>
+        </div>
+        <article id="recover" data-view>
+          <h2>从官方备份恢复</h2>
+          <p>按 ID 读取备份当时的当前分支。请选择自己的官方 ZIP 或同批次的对话 JSON 分卷，并核对首尾和备份日期。</p>
+          <label>会话链接或 ID<input id="target" autocomplete="off"></label>
+          <label class="drop">选择备份 ZIP / JSON / JSONL<input type="file" id="archive" accept=".json,.jsonl,.zip" multiple></label>
+          <output id="backup-status" aria-live="polite"></output>
+          <p id="preview"></p>
+          <button class="primary" id="backup-save" hidden>下载离线网页、Markdown 和报告</button>
+        </article>
+        <article id="bundle" data-view hidden>
+          <h2>从备份导出多层会话和原文件</h2>
+          <p>从当前分支到原会话，按顺序分别保存每层的可见路径。没有可靠重叠时保留分层文件和中断说明。</p>
+          <textarea id="bundle-ids" aria-label="会话顺序" rows="4" placeholder="每行一个会话链接或 ID"></textarea>
+          <div class="columns">
+            <label class="drop">同批备份 ZIP 或 conversations.json 分卷<input type="file" id="bundle-source" multiple accept=".zip,.json,.jsonl"></label>
+            <label class="drop">可选 · 这些会话的原文件<input type="file" id="bundle-assets" multiple></label>
+          </div>
+          <p>备份按文件 ID 或所属会话目录匹配。单独选择的原文件按唯一同名匹配，无法证明版本。请只选择属于这些会话的文件。未取回的引用列入清单。</p>
+          <div class="actions"><button class="primary" id="bundle-start">生成本地 ZIP</button><button id="bundle-save" hidden>保存 ZIP</button></div>
+          <output id="bundle-result" aria-live="polite"></output>
+        </article>
+        <article id="branches" data-view hidden>
+          <h2>多分支核对</h2>
+          <p>在每个会话按 <kbd>Alt + Shift + U</kbd>，再一次选入所有验收 ZIP 或带索引的 Markdown。各层分支分别保留，不按标题合并。</p>
+          <label>重点轮次（可选）<input id="focus" placeholder="用逗号分隔" maxlength="600"></label>
+          <label class="drop">选择分支文件<input id="branch-files" type="file" accept=".md,.markdown,.zip" multiple></label>
+          <p>按接续标记推断来源，轮次和公式仅供定位。下载后完整解压并打开 index.html。归档含会话 ID 和明文。</p>
+          <output id="branch-result" aria-live="polite"></output>
+          <button class="primary" id="branch-save" hidden>下载多分支归档</button>
+        </article>
       </section>
-      <section id="branches">
-        <h2>多分支核对</h2>
-        <p>在每个需要的会话按 Alt + Shift + U，再一次选入所有验收 ZIP 或带索引的 Markdown。原对话、各层分支和同级分支分别保留，不按标题合并。</p>
-        <label>重点轮次（可选）<input id="focus" placeholder="用逗号分隔" maxlength="600" /></label>
-        <label>选择分支文件<input id="branch-files" type="file" accept=".md,.markdown,.zip" multiple /></label>
-        <p>仅在本机处理。按接续标记推断来源，轮次和公式仅供定位。下载后完整解压，打开 index.html。归档含会话 ID 和明文。</p>
-        <output id="branch-result" aria-live="polite"></output>
-        <button id="branch-save" hidden>下载多分支归档</button>
+      <section id="verify" data-panel hidden>
+        <h1>校验与补件</h1>
+        <div class="columns">
+          <article>
+            <h2>复查追溯 HTML</h2>
+            <p>离线比对显示正文、复制文本、Markdown 和分层报告，不运行文件中的脚本。</p>
+            <label>重点轮次（可选）<input id="trace-rounds" placeholder="例如 8,9"></label>
+            <label class="drop">选择一键追溯的 HTML 原文件<input id="trace-file" type="file" accept=".html,.htm"></label>
+            <button id="trace-check" class="primary">复查文件</button>
+            <output id="trace-result" aria-live="polite"></output>
+          </article>
+          <article>
+            <h2>手工核对缺失文件 SHA-256</h2>
+            <p>按层、视图、消息和序号选择缺口。请独立取得原件哈希值，补件不会自动写回归档。</p>
+            <label class="drop">选择 files.json 清单<input id="trace-inventory" type="file" accept=".json"></label>
+            <label>待补文件<select id="trace-gap"></select></label>
+            <label class="drop">选择本机补件<input id="trace-supplement" type="file"></label>
+            <label>原件 SHA-256<input id="trace-expected" maxlength="64"></label>
+            <button class="primary" id="trace-match">核验补件</button>
+            <output id="trace-match-result" aria-live="polite"></output>
+          </article>
+        </div>
       </section>
-      <section id="recover">
-        <h2>从官方备份恢复</h2>
-        <p>网页缺少早期记录或出现重复段落时，选择自己的官方 ZIP 或同一批次的对话 JSON 分卷。仅在本机处理，按 ID 读取备份当时的当前分支。请核对首尾和备份日期。</p>
-        <label>会话链接或 ID <input id="target" autocomplete="off" /></label>
-        <label>选择备份<input type="file" id="archive" accept=".json,.jsonl,.zip" multiple /></label>
-        <output id="backup-status" aria-live="polite"></output>
-        <p id="preview"></p>
-        <button id="backup-save" hidden>下载离线网页、Markdown 和报告</button>
-      </section>
-      <section>
-        <h2>会话接力与文件检查</h2>
-        <p>
-          选择拾谈导出的网页 Markdown，自动在本地生成交接稿。也可以检查扫描断点。逐条核对备份请使用
-          Web 应用。
-        </p>
-        <label>选择文件<input type="file" id="input" accept=".json,.md,.markdown" /></label>
-        <button id="view-page" hidden>另存为离线网页</button>
-        <output id="result" aria-live="polite"></output>
-        <a id="resume" target="_blank" rel="noreferrer" hidden>打开原会话 ↗</a>
-      </section>
-      <section id="relay" hidden>
-        <h2>上下文交接文档</h2>
-        <p>
-          按原消息序号核对摘录，删去隐私和过时决定，再粘贴到新聊天。重新选文件或关页会清除编辑。
-        </p>
-        <label for="draft">编辑 Markdown</label>
-        <textarea id="draft" spellcheck="false"></textarea>
-        <button id="copy">复制交接稿</button>
-        <button id="save">下载交接文档</button>
-        <output id="notice" aria-live="polite"></output>
-      </section>
-    </main>
-  </body>
+    </div>
+  </main>
+</body>
 </html>

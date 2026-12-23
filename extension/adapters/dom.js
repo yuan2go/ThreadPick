@@ -312,6 +312,22 @@ globalThis.threadPickDOM = (() => {
     return result;
   }
 
+  const geminiSelector = queryBody + ',model-response,message-content,[data-message-id],[data-message-author-role],' +
+    '.model-response,.assistant-message,.response-content,[data-turn="assistant"],[data-role="model"],[data-role="assistant"]';
+  function messageId(node, role, keepShells) {
+    let id = node.dataset.messageId || node.querySelector('[data-message-id]')?.dataset.messageId ||
+      node.closest('[data-message-id]')?.dataset.messageId || node.id;
+    if (keepShells && !id) {
+      for (let el = node; el; el = parentOf(el)) {
+        const key = el.dataset.turnId || el.dataset.queryId || el.dataset.responseId || el.dataset.messageUuid ||
+          (el.matches('.conversation-container') && (el.id || el.dataset.id));
+        if (key) { id = role + '-' + key; break; }
+        if (el.matches('.conversation-container,main,[role="main"]')) break;
+      }
+    }
+    return id;
+  }
+
   function readNodes(nodes, warnings, keepShells = false) {
     const messages = [];
     for (const node of nodes) {
@@ -336,16 +352,7 @@ globalThis.threadPickDOM = (() => {
         warnings.add('页面中存在未加载的消息，请核对原文。');
         continue;
       }
-      let id = node.dataset.messageId || node.querySelector('[data-message-id]')?.dataset.messageId ||
-        node.closest('[data-message-id]')?.dataset.messageId || node.id;
-      if (keepShells && !id) {
-        for (let el = node; el; el = parentOf(el)) {
-          const key = el.dataset.turnId || el.dataset.queryId || el.dataset.responseId || el.dataset.messageUuid ||
-            (el.matches('.conversation-container') && (el.id || el.dataset.id));
-          if (key) { id = role + '-' + key; break; }
-          if (el.matches('.conversation-container,main,[role="main"]')) break;
-        }
-      }
+      const id = messageId(node, role, keepShells);
       messages.push({ id, role, content, ...(empty && { pending: true }), ...(attachments.length && { attachments }),
         ...(media.length && { media }), ...(thought && { thinking: thought }) });
     }
@@ -358,5 +365,5 @@ globalThis.threadPickDOM = (() => {
   function readMessages(root, selector, warnings) {
     return assignIds(readNodes(messageNodes(root, selector), warnings));
   }
-  return { codeBlock, link, roleOf, parentOf, queryBody, fileCard, messageNodes, readNodes, assignIds, readMessages, canvasPanels };
+  return { codeBlock, link, roleOf, parentOf, queryBody, fileCard, geminiSelector, messageId, messageNodes, readNodes, assignIds, readMessages, canvasPanels };
 })();

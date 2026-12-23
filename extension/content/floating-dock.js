@@ -70,6 +70,7 @@
     menu.hidden = true;
     node(node(menu, 'strong', {}, 'ThreadPick'), 'button', { id: 'close', 'aria-label': '收起' }, '×');
     const actions = [
+      ['pick', '页内勾选消息导出', '', 'M10 4H4v16h16V10M9 10l4 4 8-10'],
       ['md', '导出 Markdown', '.md', 'M5 2h9l5 5v15H5zM14 2v6h5M9 12h6m-6 4h4'],
       ['html', '导出离线网页', '.html', 'M2 12a10 10 0 1 0 20 0a10 10 0 1 0-20 0h20M12 2q-8 10 0 20q8-10 0-20'],
       ['pdf', '导出出版级 PDF', '', 'M6 8V3h12v5m0 9h4V8H2v9h4m0-4h12v8H6zM18 11h1'],
@@ -144,6 +145,14 @@
       const buttons = menu.querySelectorAll('button:not(#close)');
       buttons.forEach(button => { button.disabled = true; });
       try {
+        if (kind === 'pick') {
+          const { openSelection } = await import(chrome.runtime.getURL('content/selection.js'));
+          if (current()) {
+            expand(false);
+            openSelection(target.url);
+          }
+          return;
+        }
         const prefs = await storage.get(['license','licenseTestMode','thinking']);
         if (!current()) return;
         const state = getEntitlementState({ license: prefs.license, licenseTestMode: prefs.licenseTestMode });
