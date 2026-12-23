@@ -4,6 +4,7 @@
 globalThis.threadPickGemini ??= (() => {
   const { messageNodes, parentOf, queryBody, readNodes, assignIds } = globalThis.threadPickDOM;
   const selector = globalThis.threadPickDOM.geminiSelector;
+  const chatHistory = 'infinite-scroller.chat-history';
   const loading = '[aria-busy="true"],[role="progressbar"],mat-spinner,mat-progress-spinner,' +
     '.loading,.loading-indicator,mat-progress-bar,.spinner,[data-loading="true"],[data-streaming="true"],[data-is-streaming="true"]';
   const maxRounds = 200, maxDuration = 180000, maxIdleBusy = 40, cacheTTL = 60000;
@@ -137,21 +138,28 @@ globalThis.threadPickGemini ??= (() => {
 
   function container(nodes) {
     const end = ancestors(nodes.at(-1));
-    for (const n of ancestors(nodes[0])) {
-      if (n.scrollHeight > n.clientHeight && end.includes(n) &&
-          !/^(hidden|clip|visible)$/.test(getComputedStyle(n).overflowY)) return n;
-    }
-    return document.scrollingElement || document.documentElement;
+    const shared = ancestors(nodes[0]).filter(el => end.includes(el));
+    // The custom element owns pagination even when an inner panel overflows,
+    // or its first page is too short to have a scrollbar yet.
+    const history = shared.find(el => el.matches(chatHistory));
+    if (history) return { scroller: history, region: history };
+    const scroller = shared.find(el => el.scrollHeight > el.clientHeight &&
+      !/^(hidden|clip|visible)$/.test(getComputedStyle(el).overflowY));
+    return { scroller: scroller || document.scrollingElement || document.documentElement, region: shared[0] };
   }
 
-  function busy(nodes) {
-    const end = ancestors(nodes.at(-1));
-    const region = ancestors(nodes[0]).find(el => end.includes(el));
-    const indicators = new Set((region.shadowRoot || region).querySelectorAll(loading));
+  function busy(region, nodes) {
+    // A document-level scroll fallback must never turn into a page-wide
+    // loading query. With no chat wrapper, inspect just the message subtrees.
+    const scopes = region === document.body || region === document.documentElement ? nodes : [region];
+    const indicators = new Set();
+    for (const scope of scopes) {
+      if (scope.matches(loading)) indicators.add(scope);
+      for (const el of (scope.shadowRoot || scope).querySelectorAll(loading)) indicators.add(el);
+    }
     for (const node of nodes) {
       if (node.shadowRoot) for (const el of node.shadowRoot.querySelectorAll(loading)) indicators.add(el);
     }
-    if (region.matches(loading)) indicators.add(region);
     return Array.from(indicators).some(n => {
       if (n.closest('[hidden],[inert],[aria-hidden="true"],nav,aside,header,footer,form,textarea,' +
           '[role="navigation"],[role="complementary"],[role="toolbar"],[role="textbox"],[contenteditable="true"]')) return false;
@@ -162,14 +170,16 @@ globalThis.threadPickGemini ??= (() => {
       const inMessage = nodes.some(node => path.includes(node));
       // Only the message stream and its own pagination indicator can block capture.
       if (!inMessage && n !== region && !n.contains(nodes[0])) {
-        if (parentOf(n) !== region || n.matches('[aria-busy="true"]:not([role="progressbar"]):not([data-loading="true"])')) return false;
+        if ((!region.matches(chatHistory) && parentOf(n) !== region) ||
+            n.matches('[aria-busy="true"]:not([role="progressbar"]):not([data-loading="true"])')) return false;
       }
       // A footer spinner after the final message is unrelated to loading older turns.
       if (!inMessage && !nodes.at(-1).contains(n) && (nodes.at(-1).compareDocumentPosition(n) & Node.DOCUMENT_POSITION_FOLLOWING)) return false;
       for (const el of path) {
         const style = getComputedStyle(el);
-        if (style.display === 'none' || /hidden|collapse/.test(style.visibility) ||
-            !(Number.parseFloat(style.opacity || '1') > 0) || style.position === 'fixed') return false;
+        const opacity = Number.parseFloat(style.opacity || '1');
+        if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse' ||
+            !(opacity > 0) || style.position === 'fixed') return false;
       }
       return true;
     });
@@ -219,15 +229,19 @@ globalThis.threadPickGemini ??= (() => {
     signal?.throwIfAborted();
     if (!current()) throw Error('会话已切换，请重新打开扩展。');
     const deadline = Date.now() + maxDuration;
-    const root = document.querySelector('main,[role="main"]') || document;
-    const nodes = () => messageNodes(root, selector, true);
-    const initial = nodes();
+    const pageRoot = document.querySelector('main,[role="main"]') || document;
+    const chat = Array.from(document.querySelectorAll(chatHistory)).find(el =>
+      !el.closest('[hidden],[inert],[aria-hidden="true"],nav,aside,header,footer,form') && getComputedStyle(el).display !== 'none');
+    const initial = messageNodes(chat || pageRoot, selector, true);
     if (!initial.length) {
       clearCache();
       throw Error('未找到 Gemini 消息，请等待会话加载完毕。');
     }
     const warnings = new Set();
-    const scroller = container(initial);
+    const { scroller, region } = container(initial);
+    const paginated = scroller.matches(chatHistory);
+    const root = paginated ? scroller : pageRoot;
+    const nodes = () => messageNodes(root, selector, true);
     // Only the current capture keeps handles for unresolved rows. Never cache DOM nodes.
     const shells = new WeakMap();
     const read = list => {
@@ -243,7 +257,7 @@ globalThis.threadPickGemini ??= (() => {
     };
     const startPage = read(initial);
     let page = startPage, history = page;
-    let loadingHistory = busy(initial);
+    let loadingHistory = busy(region, initial);
     // Compare every mounted row (including same-length edits and changed URLs).
     if (snapshot && snapshot.url === target.url && snapshot.thinking === includeThinking &&
         Date.now() < snapshot.expires && !warnings.size && !loadingHistory &&
@@ -256,7 +270,7 @@ globalThis.threadPickGemini ??= (() => {
     const anchor = initial.find(n => n.getBoundingClientRect().bottom > viewTop()) || initial[0];
     const y = anchor.getBoundingClientRect().top;
     let height = scroller.scrollHeight, stable = 0;
-    let virtual = false, idleBusy = 0;
+    let virtual = false, idleBusy = 0, stalled = 0;
     let first = initial[0], last = initial.at(-1);
     // If the viewport has virtual spacers, walk with overlap instead of jumping over unseen rows.
     const bottomGap = height - scroller.scrollTop - (last.getBoundingClientRect().bottom - viewTop());
@@ -272,15 +286,25 @@ globalThis.threadPickGemini ??= (() => {
         const gap = scroller.scrollTop + first.getBoundingClientRect().top - viewTop();
         if (!virtual && viewport && gap > viewport) virtual = hasSpacer(first, scroller, viewport);
         const before = scroller.scrollTop;
-        const jumping = !descending && !virtual && viewport && before > step;
+        const direct = !descending && !virtual;
+        const jumping = direct && viewport && before > step;
+        // Allow a network-backed history page to start. A prepend shortens
+        // the wait via the observer; quiet top checks never trigger a jump.
+        const delay = paginated && direct ? (stable ? 350 : 800) : (stable && direct ? 120 : 350);
         await waitForPage(root, scroller, deadline, signal, () => {
           // Keep three observations, but do not re-issue a top jump when
           // nothing changed. Some lists treat every write as pagination.
-          if (idleBusy || (stable && !descending && !virtual)) return;
+          if (idleBusy || (stable && direct)) return;
           if (descending) scroller.scrollTop = Math.min(height - viewport, before + step);
-          else scroller.scrollTop = virtual ? Math.max(0, (retryTop ?? before) - step) : 0;
+          else if (virtual) scroller.scrollTop = Math.max(0, (retryTop ?? before) - step);
+          else {
+            // A prepend can leave scrollTop at zero. A second write of zero
+            // alone would then produce no scroll event for the next page.
+            if (paginated && !before && height > viewport) scroller.scrollTop = 1;
+            scroller.scrollTop = 0;
+          }
           retryTop = undefined;
-        }, stable && !virtual && !descending ? 120 : 350);
+        }, delay);
         signal?.throwIfAborted();
         if (!current() || !root.isConnected || !scroller.isConnected) {
           throw Error('会话已切换或重新加载，请重新打开扩展。');
@@ -288,11 +312,11 @@ globalThis.threadPickGemini ??= (() => {
         const list = nodes(), h = scroller.scrollHeight;
         if (!first.isConnected || (list.length && list[0] !== first && !list.includes(first))) virtual = true;
         const wasLoading = loadingHistory;
-        loadingHistory = !list.length || busy(list);
+        loadingHistory = !list.length || busy(region, list);
         // An unchanged spinner can represent a slow request. Never certify or
         // cache an incomplete window, even if the indicator is replaced each tick.
         if (loadingHistory) {
-          stable = 0;
+          stable = stalled = 0;
           idleBusy = h === height ? idleBusy + 1 : 1;
           height = h;
           if (idleBusy >= maxIdleBusy) {
@@ -326,10 +350,16 @@ globalThis.threadPickGemini ??= (() => {
           // A lazy preview URL can resolve without changing the message text.
           if (row.media) page[i].media = row.media;
         });
-        // Scroll snapping can clamp the first reachable position above zero.
-        const atTop = !descending && (scroller.scrollTop <= 1 || scroller.scrollTop === before);
-        stable = atTop && unchanged && previous === history.length && h === height && !wasLoading ?
-          stable + 1 : 0;
+        // A snapped fallback pane may have a small minimum offset. On the
+        // history element an unchanged offset far from zero is not the top.
+        const atTop = scroller.scrollTop <= 1 || (!paginated && scroller.scrollTop === before);
+        const settled = !descending && unchanged && previous === history.length && h === height && !wasLoading;
+        stable = settled && atTop ? stable + 1 : 0;
+        stalled = settled && !atTop && scroller.scrollTop === before ? stalled + 1 : 0;
+        if (stalled === 3) {
+          warnings.add('未能滚动到 Gemini 历史顶部，可能缺少较早的消息。');
+          break;
+        }
         if (!unchanged) page = next;
         height = h;
         if (descending) {
@@ -343,7 +373,7 @@ globalThis.threadPickGemini ??= (() => {
           stable = 0;
         }
       }
-      if (stable < 3 && idleBusy < maxIdleBusy) warnings.add('已达到 ' + (Date.now() >= deadline ? '180 秒' : '200 次') +
+      if (stable < 3 && idleBusy < maxIdleBusy && stalled < 3) warnings.add('已达到 ' + (Date.now() >= deadline ? '180 秒' : '200 次') +
         '加载上限，可能缺少历史消息，请核对会话首尾。');
       // Intersection-driven queries may only hydrate near the viewport center.
       const checkPage = () => {
@@ -393,7 +423,7 @@ globalThis.threadPickGemini ??= (() => {
       checkPage();
       if (targets.length && !loadingHistory) {
         const finalNodes = nodes();
-        if (!finalNodes.length || busy(finalNodes)) warnings.add('Gemini 仍在加载，请等待生成完成后重新导出。');
+        if (!finalNodes.length || busy(region, finalNodes)) warnings.add('Gemini 仍在加载，请等待生成完成后重新导出。');
         else {
           // Centering may remount a subset of the history. Every visible row
           // must still match the captured sequence before we certify or cache it.

@@ -614,6 +614,140 @@ test('DOM excludes hidden branches, signed URLs, fragments and toolbar noise', a
   assert.doesNotMatch(toHTML(conv), /secret|思考示例/);
 });
 
+test('Gemini scopes pagination to infinite-scroller.chat-history and reads past the latest 20 messages', async () => {
+  const { window, run, progress } = fixture(gem,
+    '<div class="sidebar"><mat-progress-spinner aria-label="正在加载 Gem 和近期对话" ' +
+    'style="display:block;visibility:hidden;width:0;height:0"></mat-progress-spinner></div>' +
+    '<mat-spinner id="outside"></mat-spinner><header><message-content>其他区域</message-content></header>' +
+    '<infinite-scroller class="chat-history extra" style="overflow-y:visible"><section style="overflow-y:auto"></section></infinite-scroller>' +
+    '<form><i class="loading"></i></form>');
+  const doc = window.document, box = doc.querySelector('infinite-scroller'), list = box.querySelector('section');
+  const outside = doc.querySelector('#outside');
+  let inspected = 0, top = 1400, first = 31, reads = 0;
+  outside.getBoundingClientRect = () => { inspected++; return { width: 18, height: 18 }; };
+  const query = window.Element.prototype.querySelectorAll;
+  window.Element.prototype.querySelectorAll = function(selector) {
+    if (selector.includes('mat-progress-spinner')) assert.ok(box === this || box.contains(this));
+    return query.call(this, selector);
+  };
+  function prepend() {
+    const rows = [];
+    for (let i = first - 10; i < first; i++) {
+      rows.push('<user-query>合成问' + i + '</user-query><model-response>合成答' + i + '</model-response>');
+    }
+    first -= 10;
+    list.insertAdjacentHTML('afterbegin', rows.join(''));
+  }
+  prepend();
+  assert.equal(list.children.length, 20);
+  Object.defineProperties(list, {
+    clientHeight: { value: 200 }, scrollHeight: { value: 4000 },
+    scrollTop: { get: () => 70, set: () => assert.fail('nested pane must not be scrolled') },
+  });
+  Object.defineProperties(box, {
+    clientHeight: { value: 500 }, scrollHeight: { get: () => list.children.length * 100 },
+    scrollTop: { get: () => top, set(value) {
+      top = value;
+      if (value === 0 && first > 1) {
+        reads++;
+        queueMicrotask(() => { prepend(); top = 2000; });
+      }
+    } },
+  });
+  window.setTimeout = queueMicrotask;
+  const conv = await run({ archive: true });
+  assert.equal(inspected, 0);
+  assert.equal(reads, 2);
+  assert.equal(top, 1400);
+  assert.equal(progress.length, 5);
+  assert.deepEqual(conv.issues, []);
+  assert.deepEqual(conv.messages.map(row => row.content),
+    Array.from({ length: 30 }, (_, i) => ['合成问' + (i + 1), '合成答' + (i + 1)]).flat());
+});
+
+test('Gemini document scroll fallback checks only messages and still detects streaming', async () => {
+  const { window, run } = fixture(gem, '<mat-progress-spinner></mat-progress-spinner>' +
+    '<user-query>合成问题</user-query><model-response>合成回复</model-response>');
+  const doc = window.document;
+  doc.querySelector('main').replaceWith(...doc.querySelector('main').childNodes);
+  doc.querySelector('mat-progress-spinner').getBoundingClientRect = () => assert.fail('outside the messages');
+  window.setTimeout = queueMicrotask;
+  assert.deepEqual((await run()).issues, []);
+  const response = doc.querySelector('model-response');
+  response.dataset.streaming = 'true';
+  response.getBoundingClientRect = () => ({ width: 40, height: 24 });
+  assert.match((await run()).issues.join(), /仍在加载/);
+});
+
+test('Gemini waits for chat pagination above a nested message list and rejects an unreachable top', async () => {
+  for (const pinned of [false, true]) {
+    const { window, run } = fixture(gem, '<infinite-scroller class="chat-history">' +
+      '<mat-progress-spinner></mat-progress-spinner><div><user-query>后问</user-query><model-response>后答</model-response></div>' +
+      '</infinite-scroller>');
+    const box = window.document.querySelector('infinite-scroller'), spinner = box.firstElementChild;
+    let top = 600, elapsed = 0;
+    Object.defineProperties(box, {
+      clientHeight: { value: 250 }, scrollHeight: { value: 1200 },
+      scrollTop: { get: () => top, set(value) { if (!pinned) top = value; } },
+    });
+    spinner.getBoundingClientRect = () => ({ width: 16, height: 16 });
+    window.setTimeout = (cb, ms) => {
+      elapsed += ms;
+      if (elapsed > 1800 && spinner.isConnected) {
+        spinner.remove();
+        box.firstElementChild.insertAdjacentHTML('afterbegin', '<user-query>前问</user-query><model-response>前答</model-response>');
+      }
+      queueMicrotask(cb);
+    };
+    const conv = await run();
+    assert.equal(top, 600);
+    assert.equal(conv.partial, pinned);
+    if (pinned) assert.match(conv.issues.join(), /顶部/);
+    else assert.deepEqual(conv.messages.map(row => row.content), ['前问', '前答', '后问', '后答']);
+  }
+});
+
+test('Gemini preserves skipped pure and attached prompts through hidden ancestors without duplicate file chips', async () => {
+  const prompts = ['合成纯文本问题', '合成带附件问题'];
+  const { window, run } = fixture(gem, prompts.map((text, i) =>
+    '<div style="visibility:hidden;content-visibility:auto"><user-query>' +
+    '<span class="user-query-container" style="visibility:hidden"><user-query-content class="user-query-container">' +
+    '<div class="user-query-container"><div class="file-preview-container">' +
+    (i ? '<button class="attachment-chip" data-file-name="sample.pdf">sample.pdf</button>' : '') +
+    '</div><div class="query-content"' + (i ? ' role="toolbar"' : '') + '><span>  ' + text + '  </span>' +
+    '<button aria-label="朗读此消息">操作</button><svg>图标</svg></div></div>' +
+    '</user-query-content></span></user-query></div><model-response>合成答' + i + '</model-response>').join(''));
+  const doc = window.document;
+  for (const el of doc.querySelectorAll('user-query,span.user-query-container')) {
+    Object.defineProperty(el, 'innerText', { value: '' });
+    assert.ok(el.textContent.trim());
+  }
+  const original = doc.querySelector('main').innerHTML;
+  window.setTimeout = queueMicrotask;
+  const conv = await run();
+  const users = conv.messages.filter(m => m.role === 'user');
+  assert.deepEqual(users.map(row => row.content), prompts);
+  assert.deepEqual(users[1].attachments, ['sample.pdf']);
+  assert.equal(users[1].media.length, 1);
+  assert.deepEqual(conv.emptyShells, []);
+  assert.deepEqual(conv.issues, []);
+  assert.equal(doc.querySelector('main').innerHTML, original);
+});
+
+test('Gemini recovers normalized text beside an attachment and keeps attachment-only messages out of emptyShells', async () => {
+  const chip = '<div class="file-preview-container"><file-chip data-file-name="fixture.txt">fixture.txt</file-chip></div>';
+  const { window, run } = fixture(gem, '<user-query>' + chip +
+    '<span class="user-query-container" role="toolbar" style="visibility:hidden">甲   乙\n 丙' +
+    '<button aria-label="更多操作">菜单</button><button aria-label="编辑">操作</button></span></user-query>' +
+    '<model-response>回答</model-response><user-query>' + chip + '</user-query>');
+  window.setTimeout = queueMicrotask;
+  const conv = await run();
+  assert.deepEqual(conv.messages.map(m => m.content), ['甲 乙 丙', '回答', '']);
+  assert.deepEqual(conv.messages.filter(m => m.role === 'user').map(m => m.attachments), [['fixture.txt'], ['fixture.txt']]);
+  assert.deepEqual(conv.emptyShells, []);
+  assert.equal(conv.partial, false);
+});
+
 test('Gemini keeps eleven skipped-paint prompts and ignores a resident zero-size mat-progress-spinner', async () => {
   const questions = Array.from({ length: 11 }, (_, i) => '合成问题' + i + '甲'.repeat(150));
   const { window, run, progress } = fixture(gem, '<section>' +

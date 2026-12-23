@@ -81,6 +81,50 @@ try {
   assert.deepEqual(capture.issues, []);
   assert.equal(capture.after, 1200);
   console.log('PASS Chromium: offscreen Gemini text, idle spinner and restored scroll position');
+  // Use real scroll events. Prepending does not move this pane away from
+  // zero, so assigning zero again would strand the second history page.
+  const history = await page.evaluate(async () => {
+    const main = document.querySelector('main');
+    main.style.cssText = '';
+    main.innerHTML = '<aside><mat-progress-spinner aria-label="正在加载 Gem 和近期对话" ' +
+      'style="display:block;visibility:hidden;width:0;height:0"></mat-progress-spinner></aside>' +
+      '<mat-spinner style="display:block;width:16px;height:16px"></mat-spinner>' +
+      '<infinite-scroller class="chat-history" style="display:block;overflow:auto;overflow-anchor:none;height:340px"></infinite-scroller>';
+    const box = main.querySelector('infinite-scroller');
+    let first = 31, loads = 0;
+    function prepend() {
+      const rows = [];
+      for (let i = first - 10; i < first; i++) {
+        const chip = i === 5 ? '<button class="attachment-chip">demo.pdf</button>' : '';
+        rows.push('<div style="visibility:hidden;content-visibility:auto;height:60px"><user-query>' +
+          '<span class="user-query-container" style="visibility:hidden"><user-query-content class="user-query-container">' +
+          '<div class="file-preview-container">' + chip + '</div>' +
+          '<div class="query-content"' + (chip ? ' role="toolbar"' : '') + '>合成问' + i + '</div>' +
+          '</user-query-content></span></user-query></div><model-response style="display:block;height:60px">合成答' +
+          i + '</model-response>');
+      }
+      first -= 10;
+      box.insertAdjacentHTML('afterbegin', rows.join(''));
+    }
+    prepend();
+    box.scrollTop = 800;
+    const anchor = box.lastElementChild, y = anchor.getBoundingClientRect().top;
+    box.addEventListener('scroll', () => {
+      if (box.scrollTop === 0 && first > 1) {
+        loads++;
+        setTimeout(prepend, 60);
+      }
+    });
+    const result = await window.threadPickGemini({ url: location.href }, () => {}, () => true);
+    return { loads, restored: y === anchor.getBoundingClientRect().top, issues: result.issues,
+      content: result.messages.map(m => m.content), files: result.messages.flatMap(m => m.attachments || []) };
+  });
+  assert.deepEqual(history.content, Array.from({ length: 30 }, (_, i) => ['合成问' + (i + 1), '合成答' + (i + 1)]).flat());
+  assert.deepEqual(history.files, ['demo.pdf']);
+  assert.deepEqual(history.issues, []);
+  assert.equal(history.loads, 2);
+  assert.ok(history.restored);
+  console.log('PASS Chromium: exact Gemini scroller, two history pages, hidden attached prompt and anchor');
   await page.goto(root);
   await page.getByText('服务已连接').waitFor();
   await page.fill('#target', 'https://example.org/c/demo');

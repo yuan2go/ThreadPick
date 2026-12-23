@@ -11,7 +11,7 @@ globalThis.threadPickDOM = (() => {
     /^(?:复制|编辑|朗读|点赞|点踩|重试|更多|分享|展开|收起|折叠|显示更多|显示更少)(?:代码|消息|提示词|问题|全文|内容|选项)?$/.test(text) ||
     /^(?:copy|edit|read aloud|like|dislike|retry|more|share|expand|collapse|show more|show less)(?: (?:prompt|message|text|options|code))?$/i.test(text);
   const queryAction = node => node.matches(controls) && !node.matches(queryBody) && !node.querySelector(queryBody) &&
-    /^(复制|编辑|更多|点赞|点踩|copy\b|edit\b|more\b|like\b|dislike\b)/i.test((node.getAttribute('aria-label') || '').trim());
+    /^(复制|编辑|更多|朗读|点赞|点踩|copy\b|edit\b|more\b|read aloud\b|like\b|dislike\b)/i.test((node.getAttribute('aria-label') || '').trim());
   const fileCard = '[data-testid*="file"]:not([data-testid*="profile"]),[data-testid*="attachment"],.file-preview,.attachment-chip,.file-chip,.image-chip,.file-card,.attachment-card,' +
     'file-chip,attachment-chip,file-card,uploaded-file,[data-file-name],a[download]';
   const canvasSelector = 'canvas-editor,[data-canvas],.canvas-content,[data-testid="canvas"],immersive-editor';
@@ -22,9 +22,9 @@ globalThis.threadPickDOM = (() => {
     '[data-testid*="code-execution"],[data-testid*="tool-result"],' +
     '.thinking-content,.thoughts-content,[data-testid*="thinking"],[data-testid*="reasoning"]';
   // Gemini skips painting offscreen prompts, including the entire question
-  // subtree. Only that subtree can ignore visibility; display:none and the
-  // explicit hidden/aria/inert filters still apply everywhere.
-  const deferredQuery = 'user-query,span.user-query-container';
+  // subtree. Ignore inherited visibility only when reading those prompts;
+  // display:none and the explicit hidden/aria/inert filters still apply.
+  const deferredQuery = 'user-query,user-query-content,span.user-query-container';
   function invisible(node, deferred = false) {
     const style = getComputedStyle(node);
     return style.display === 'none' || (!deferred && style.visibility === 'hidden') || style.visibility === 'collapse';
@@ -109,7 +109,7 @@ globalThis.threadPickDOM = (() => {
     return (n.shadowRoot || n).childNodes;
   }
 
-  function markdown(root, warnings, excluded = new Set(), media = [], attachments = []) {
+  function markdown(root, warnings, excluded = new Set(), media = [], attachments = [], chips) {
     const query = roleOf(root) === 'user' && (root.matches(queryBody) || !!root.querySelector(queryBody));
     const deferred = query && root.matches(deferredQuery);
     function image(img, fallback) {
@@ -122,6 +122,7 @@ globalThis.threadPickDOM = (() => {
       return '〔图片 · ' + name + '〕';
     }
     function card(n) {
+      chips?.add(n);
       const chip = n.matches(fileCard) ? n : n.querySelector(fileCard);
       const anchor = n.closest('a[href]') || n.querySelector('a[href]');
       const raw = chip?.dataset.fileName || anchor?.download || n.getAttribute('aria-label') ||
@@ -167,6 +168,15 @@ globalThis.threadPickDOM = (() => {
         return '〔图片 · Canvas.png〕';
       }
       if (tag === 'img') return image(n);
+      if (query && n.matches('.file-preview-container')) {
+        // Gemini renders file labels and preview controls alongside .query-content.
+        // Collect each chip once without treating the preview text as the prompt.
+        chips?.add(n);
+        const before = media.length;
+        children(n);
+        if (before === media.length && !n.querySelector(fileCard) && filename.test(n.textContent)) card(n);
+        return '';
+      }
       if (n.matches(fileCard) ||
           (tag === 'a' && !bareLink(n, n.textContent) && !/^https?:\/\//i.test(n.textContent.trim()) &&
            filename.test(n.textContent.slice(0, 300)) && /^(?:data:|blob:|https?:)/.test(n.href))) return card(n);
@@ -251,34 +261,44 @@ globalThis.threadPickDOM = (() => {
   const escapeText = text => text.replace(/</g, '&lt;').replace(/>/g, '&gt;');
   const listLine = /^\s+(?:[-*+]|\d+[.)])\s+/;
 
-  function fallbackPrompt(node, media, attachments) {
+  function fallbackPrompt(node, media, attachments, chips) {
     const skip = hidden + ',' + thinking + ',svg,mat-icon,.material-icons,.material-symbols-outlined,script,style,template,textarea,input,nav,aside,' +
       '[data-testid="message-actions"],.response-actions';
     const deferred = node.matches(deferredQuery);
-    if (deferred && node.textContent.trim() && !node.shadowRoot &&
-        !node.querySelector('slot,a[href],img,[role="toolbar"]:not(.user-query-container),' + fileCard)) {
+    const clean = value => escapeText(value.replace(/\s+/g, ' ').trim());
+    const mediaSelector = fileCard + ',img';
+    const toolbar = '[role="toolbar"]:not(.user-query-container,.query-content,.query-text,.query-text-line)';
+    if (deferred && node.textContent.trim() && !node.shadowRoot && !node.querySelector('slot,a[href],' + toolbar)) {
       const originals = [...node.querySelectorAll('*')];
       if (!originals.some(el => el.shadowRoot)) {
         // Inert document: cloning cannot trigger custom elements or page requests.
         const clone = document.implementation.createHTMLDocument('').importNode(node, true);
         clone.querySelectorAll('*').forEach((el, i) => {
           const source = originals[i];
-          if (source.matches(skip) || invisible(source, true) || queryAction(source) || (source.matches(controls) &&
-              (action(source.getAttribute('aria-label') || source.title) || action(source.textContent.trim())))) el.remove();
-          else if (el.localName === 'br') el.replaceWith('\n');
+          if (!clone.contains(el)) return;
+          if (chips.has(source) || source.matches(skip) || invisible(source, true) || queryAction(source) ||
+              (source.matches(controls) && !source.matches(queryBody) && !source.querySelector(queryBody) &&
+               (action(source.getAttribute('aria-label') || source.title) || action(source.textContent.trim())))) {
+            el.remove();
+          } else if (source.matches(mediaSelector)) {
+            // A toolbar may have hidden a chip from the Markdown pass.
+            markdown(source, new Set(), new Set(), media, attachments);
+            el.remove();
+          } else if (el.localName === 'br') el.replaceWith(' ');
+          else if (el.matches('p,div,.query-text-line')) el.after(' ');
         });
-        return escapeText(clone.textContent.trim());
+        return clean(clone.textContent);
       }
     }
     // Preserve slots, links and file cards without exposing unassigned light DOM.
     function text(el) {
       if (el.nodeType === 3) return el.nodeValue;
       if (el.nodeType !== 1 || el.matches(skip) || invisible(el, deferred || !!el.closest(deferredQuery))) return '';
-      if (queryAction(el)) return '';
+      if (chips.has(el) || queryAction(el)) return '';
       if (el.localName === 'br') return '\n';
       // File cards can live inside a toolbar excluded by the normal Markdown pass.
-      if (el.matches(fileCard + ',img')) return markdown(el, new Set(), new Set(), media, attachments);
-      if (el.matches('[role="toolbar"]')) {
+      if (el.matches(mediaSelector)) return markdown(el, new Set(), new Set(), media, attachments);
+      if (el.matches(toolbar)) {
         return Array.from(renderedChildren(el)).filter(child => child.nodeType === 1 &&
           (child.shadowRoot || child.localName.includes('-') || child.matches(queryBody + ',' + fileCard +
             ',slot,img,a[href],.collapsed-text,.expandable-text') || child.querySelector(queryBody + ',' + fileCard))).map(text).join('');
@@ -289,7 +309,7 @@ globalThis.threadPickDOM = (() => {
       if (el.matches('a[href]') && link(el, value.trim()) === '〔临时链接〕') return '〔临时链接〕';
       return el.matches('p,.query-text-line') ? value + '\n' : value;
     }
-    return escapeText(text(node).trim());
+    return clean(text(node));
   }
 
   function roleOf(n) {
@@ -305,11 +325,13 @@ globalThis.threadPickDOM = (() => {
   function messageNodes(root, selector, composed = false) {
     const result = [];
     const skip = hidden + ',nav,aside,' + thinking;
-    const checked = new Map();
-    function suppressed(n) {
+    // The same ancestor can hide painting for a question and suppress an
+    // unrelated branch. Cache those decisions separately.
+    const regular = new Map(), deferred = new Map();
+    function suppressed(n, cache = n.matches(deferredQuery) ? deferred : regular) {
       if (!n) return false;
-      if (!checked.has(n)) checked.set(n, invisible(n, n.matches(deferredQuery)) || suppressed(parentOf(n)));
-      return checked.get(n);
+      if (!cache.has(n)) cache.set(n, n.matches(skip) || invisible(n, cache === deferred) || suppressed(parentOf(n), cache));
+      return cache.get(n);
     }
     function visit(node) {
       if (node.nodeType !== 1 || node.matches(skip)) return;
@@ -365,11 +387,12 @@ globalThis.threadPickDOM = (() => {
       const thought = Array.from(thoughtNodes)
         .filter(n => !Array.from(thoughtNodes).some(p => p !== n && p.contains(n)))
         .map(n => markdown(n, warnings, new Set(n.querySelectorAll('summary')))).filter(Boolean).join('\n\n');
-      const media = [], attachments = [];
-      let content = markdown(node, warnings, thoughtNodes, media, attachments);
-      if (!content && role === 'user' && !attachments.length && !media.length &&
-          (node.matches(queryBody) || node.querySelector(queryBody))) {
-        content = fallbackPrompt(node, media, attachments);
+      // Track the exact nodes, not filenames. A second pass must not duplicate
+      // a chip or merge two distinct uploads with the same name.
+      const media = [], attachments = [], chips = new Set();
+      let content = markdown(node, warnings, thoughtNodes, media, attachments, chips);
+      if (!content && role === 'user' && (node.matches(queryBody) || node.querySelector(queryBody))) {
+        content = fallbackPrompt(node, media, attachments, chips);
       }
       const empty = !content && !thought && !attachments.length && !media.length;
       if (empty && !keepShells) {
