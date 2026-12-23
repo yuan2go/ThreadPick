@@ -6,6 +6,14 @@ import { identify, selectMessages, toMarkdown } from '../extension/export.js';
 
 const source = name => readFileSync('extension/' + name, 'utf8');
 
+test('compact selection button, recovery example and initial Relay placeholder', () => {
+  const popup = new JSDOM(source('popup.html')).window.document;
+  const inspect = new JSDOM(source('inspect.html')).window.document;
+  assert.equal(popup.querySelector('#pick').textContent.trim(), '勾选导出');
+  assert.equal(inspect.querySelector('#target').placeholder, 'https://chatgpt.com/c/... 或会话 ID');
+  assert.match(inspect.querySelector('#relay[hidden] + .relay-empty').textContent, /交接稿/);
+});
+
 test('workbench keeps all inspection contracts, deep links, theme, panels and file events', async t => {
   const { window } = new JSDOM(source('inspect.html'), {
     url: 'https://example.org/inspect.html#recover=synthetic', runScripts: 'outside-only',
@@ -68,6 +76,9 @@ for (const path of ['https://chatgpt.com/c/synthetic', 'https://gemini.google.co
       runScripts: 'outside-only', pretendToBeVisual: true });
     t.after(() => window.close());
     const { document } = window;
+    let scrolls = 0;
+    Object.defineProperty(document.documentElement, 'scrollTop', { get: () => 820, set: () => scrolls++ });
+    window.Element.prototype.scrollIntoView = window.scrollTo = () => scrolls++;
     const attach = window.Element.prototype.attachShadow;
     let root, copied;
     window.Element.prototype.attachShadow = function(opts) {
@@ -104,6 +115,9 @@ for (const path of ['https://chatgpt.com/c/synthetic', 'https://gemini.google.co
     await new Promise(resolve => setImmediate(resolve));
     assert.match(copied, /002 · 助手[\s\S]*synthetic3/);
     assert.doesNotMatch(copied, /synthetic0/);
+    el('export').click();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(scrolls, 0);
     document.querySelector('main').prepend(document.querySelector('main').firstElementChild.cloneNode(true));
     await new Promise(resolve => window.setTimeout(resolve, 180));
     assert.deepEqual(selected(), [2,3,4]);

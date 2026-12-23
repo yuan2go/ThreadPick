@@ -24,12 +24,16 @@ const strings = (list) => Array.isArray(list) && list.every(string);
 const nonempty = s => string(s) && !!s.trim();
 const validAssets = assets => assets === undefined || (Array.isArray(assets) && assets.every(a =>
   nonempty(a?.name) && nonempty(a.path) && /^assets\/\d+_[\p{L}\p{N}._-]+$/u.test(a.path)));
+const validRefs = m => m.fileRefs === undefined || (Array.isArray(m.fileRefs) && m.fileRefs.every(ref =>
+  nonempty(ref?.name) && (ref.path === undefined || m.assets?.some(a => a.path === ref.path)) &&
+  (ref.url === undefined || (string(ref.url) &&
+    /^https:\/\/(?:chatgpt\.com\/library\?file_id=(?:file[_-]|libfile_)[\w-]{1,180}|(?:chatgpt\.com|chat\.openai\.com)\/(?:files|assets)\/[\w./-]+)$/.test(ref.url)))));
 const validMessages = rows => Array.isArray(rows) && rows.every(m =>
   ['user', 'assistant'].includes(m?.role) && nonempty(m.id) && string(m.content) &&
   (m.originalNumber === undefined || (Number.isSafeInteger(m.originalNumber) && m.originalNumber > 0)) &&
   (m.layerStart === undefined || nonempty(m.layerStart)) &&
   (m.thinking === undefined || string(m.thinking)) &&
-  validAssets(m.assets) &&
+  validAssets(m.assets) && validRefs(m) &&
   (m.issues === undefined || strings(m.issues)) && (m.notes === undefined || strings(m.notes)) &&
   (m.attachments === undefined || strings(m.attachments)));
 
@@ -117,6 +121,8 @@ export function filterConversation(conv, { startRound, endRound, assistantOnly =
       if (round < start || (endRound !== undefined && round > end) || (assistantOnly && m.role !== 'assistant') ||
           (indices && !indices.has(i)) || (ids && !ids.has(m.id))) return;
       const row = { ...m };
+      if (m.fileRefs) row.fileRefs = m.fileRefs.map(ref => ({ ...ref }));
+      if (m.media) row.media = m.media.map(item => ({ ...item }));
       if (precise && preserveOriginalNumbers) row.originalNumber = m.originalNumber ?? i + 1;
       else if (precise) delete row.originalNumber;
       selected.push(row);
@@ -181,9 +187,47 @@ export function diagnostics(conv) {
   return { issues, notes, partial: issues.length > 0 };
 }
 
+export function downloadSummary({ downloadStats: stats }) {
+  if (!stats?.total) return '';
+  const { total, downloaded, failed, noAddress, successRate, library } = stats;
+  return '附件已打包 ' + downloaded + ' / ' + total + '（' + successRate + '%）· 未打包 ' + failed +
+    (noAddress ? '（含无地址 ' + noAddress + '）' : '') +
+    (library.total ? ' · Library ' + library.downloaded + ' / ' + library.total : '');
+}
+
+// Resolve links from the exported rows, so filtering never exposes filenames
+// from omitted rounds. Only validated archive paths can be rendered locally.
+export function fileOverview(conv) {
+  const files = new Map();
+  for (const branch of conv.branches || [{ messages: conv.messages }]) {
+    branch.messages.forEach((row, i) => {
+      const number = (branch.index ? '分支 ' + branch.index + ' ' : '') + '#' + String(row.originalNumber ?? i + 1).padStart(3, '0');
+      const refs = row.fileRefs || [];
+      const assets = (row.assets || []).filter(a => !refs.some(ref => ref.path === a.path));
+      for (const ref of [...refs, ...assets]) {
+        const key = ref.fileId || ref.url || ref.path || ref;
+        if (!files.has(key)) files.set(key, { ...ref, indices: new Set() });
+        const entry = files.get(key);
+        if (entry.name === '下载文件') entry.name = ref.name;
+        entry.indices.add(number);
+      }
+    });
+  }
+  return [...files.values()].map(f => ({ ...f, numbers: [...f.indices].join('、') }));
+}
+
+const fileLabel = name => name.replace(/\s+/g, ' ').replace(/[|[\]\\`*]/g, '\\$&').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+function fileLink(ref) {
+  const name = fileLabel(ref.name);
+  const main = ref.path || ref.url;
+  return (main ? '[' + name + '](' + main + ')' : name) +
+    (ref.path && ref.url ? '（[在线原链](' + ref.url + ')）' : '') +
+    (ref.failed ? '〔未离线打包〕' : '');
+}
+
 // Transform prose before computing the Markdown index. Keep literals byte-for-byte
 // and do not shift the generated document or message headings.
-export function formatBody(value, shiftHeadings = false) {
+export function formatBody(value, shiftHeadings = false, refs = []) {
   const text = value.replace(/\r\n?/g, '\n');
   const tokens = new RegExp([
     /^[ \t]*(?<fence>`{3,}|~{3,})[^\n]*(?:\n|$)/,
@@ -204,7 +248,9 @@ export function formatBody(value, shiftHeadings = false) {
       continue;
     }
     let replacement;
-    if (heading && shiftHeadings) replacement = indent + '#'.repeat(Math.min(6, heading.length + 2));
+    const file = url && refs.find(ref => ref.url === url && (ref.path || ref.failed));
+    if (file) replacement = fileLink(file);
+    else if (heading && shiftHeadings) replacement = indent + '#'.repeat(Math.min(6, heading.length + 2));
     else if (block !== undefined) replacement = '$$' + block + '$$';
     else if (math !== undefined) replacement = '$' + math + '$';
     else if (label && !image && Array.from(label).length > 120) replacement = label + ' [来源](' + url + ')';
@@ -264,6 +310,13 @@ export function toMarkdown(conv, { includeThinking = false, indexed = false, pre
       label(layer.title) + '（' + layer.messageCount + ' 条）').join(' → ') + '\n';
   }
 
+  if (downloadSummary(conv)) md += '\n> ' + downloadSummary(conv) + '\n';
+  const files = fileOverview(conv);
+  if (files.length) {
+    md += '\n## 会话文件与附件总览\n\n| 文件名 | 所属消息 | 链接 |\n| --- | --- | --- |\n';
+    for (const file of files) md += '| ' + fileLabel(file.name) + ' | ' + file.numbers + ' | ' + fileLink(file) + ' |\n';
+  }
+
   // The v2 reader accepts one continuous conversation. Never splice alternate replies into it.
   const rows = [];
   function append(messages, primary) {
@@ -276,9 +329,16 @@ export function toMarkdown(conv, { includeThinking = false, indexed = false, pre
         const heading = preset === 'obsidian' ? '> [!note]- 思考过程' : '> **思考过程**';
         parts.push(heading + '\n> ' + formatBody(m.thinking, true).replace(/\n/g, '\n> '));
       }
-      if (m.content) parts.push(formatBody(m.content, true));
-      for (const name of m.attachments || []) parts.push('〔附件〕 ' + label(name));
+      const refs = m.fileRefs || [];
+      if (m.content) parts.push(formatBody(m.content, true, refs));
+      for (const ref of refs) {
+        if (!ref.url || !m.content.includes('](' + ref.url + ')')) parts.push(fileLink(ref));
+      }
+      for (const name of m.attachments || []) {
+        if (!refs.some(ref => ref.name === name)) parts.push('〔附件〕 ' + label(name));
+      }
       for (const asset of m.assets || []) {
+        if (!asset.image && refs.some(ref => ref.path === asset.path)) continue;
         parts.push((asset.image ? '!' : '') + '[' + label(asset.name).replace(/[[\]\\]/g, '\\$&') + '](' + asset.path + ')');
       }
       const body = (parts.join('\n\n') || '〔无可导出的正文〕').replace(/\r\n?/g, '\n');

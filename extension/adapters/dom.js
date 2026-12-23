@@ -10,6 +10,8 @@ globalThis.threadPickDOM = (() => {
   const action = text =>
     /^(?:复制|编辑|朗读|点赞|点踩|重试|更多|分享|展开|收起|折叠|显示更多|显示更少)(?:代码|消息|提示词|问题|全文|内容|选项)?$/.test(text) ||
     /^(?:copy|edit|read aloud|like|dislike|retry|more|share|expand|collapse|show more|show less)(?: (?:prompt|message|text|options|code))?$/i.test(text);
+  const queryAction = node => node.matches(controls) && !node.matches(queryBody) && !node.querySelector(queryBody) &&
+    /^(复制|编辑|更多|点赞|点踩|copy\b|edit\b|more\b|like\b|dislike\b)/i.test((node.getAttribute('aria-label') || '').trim());
   const fileCard = '[data-testid*="file"]:not([data-testid*="profile"]),[data-testid*="attachment"],.file-preview,.attachment-chip,.file-chip,.image-chip,.file-card,.attachment-card,' +
     'file-chip,attachment-chip,file-card,uploaded-file,[data-file-name],a[download]';
   const canvasSelector = 'canvas-editor,[data-canvas],.canvas-content,[data-testid="canvas"],immersive-editor';
@@ -19,9 +21,13 @@ globalThis.threadPickDOM = (() => {
     'code-execution,.code-execution,tool-execution,tool-result,.tool-execution,.tool-result,' +
     '[data-testid*="code-execution"],[data-testid*="tool-result"],' +
     '.thinking-content,.thoughts-content,[data-testid*="thinking"],[data-testid*="reasoning"]';
-  function invisible(node) {
+  // Gemini skips painting offscreen prompts, including the entire question
+  // subtree. Only that subtree can ignore visibility; display:none and the
+  // explicit hidden/aria/inert filters still apply everywhere.
+  const deferredQuery = 'user-query,span.user-query-container';
+  function invisible(node, deferred = false) {
     const style = getComputedStyle(node);
-    return style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse';
+    return style.display === 'none' || (!deferred && style.visibility === 'hidden') || style.visibility === 'collapse';
   }
 
   function bareLink(n, label) {
@@ -105,6 +111,7 @@ globalThis.threadPickDOM = (() => {
 
   function markdown(root, warnings, excluded = new Set(), media = [], attachments = []) {
     const query = roleOf(root) === 'user' && (root.matches(queryBody) || !!root.querySelector(queryBody));
+    const deferred = query && root.matches(deferredQuery);
     function image(img, fallback) {
       if (img.closest('[class*="avatar" i],[data-testid*="avatar" i]') ||
           /avatar|profile picture|头像/i.test(img.alt)) return '';
@@ -142,8 +149,9 @@ globalThis.threadPickDOM = (() => {
       }
       if (n.nodeType !== 1 || excluded.has(n) || n.matches(noise) ||
           (n !== root && n.matches(thinking) && !root.matches(thinking)) ||
-          (n !== root && (n.matches(hidden) || invisible(n)))) return '';
+          (n !== root && (n.matches(hidden) || invisible(n, deferred || (query && !!n.closest(deferredQuery)))))) return '';
       const tag = n.localName;
+      if (query && queryAction(n)) return '';
       if (n.matches(canvasSelector)) {
         const item = canvasText(n);
         if (item) {
@@ -244,13 +252,29 @@ globalThis.threadPickDOM = (() => {
   const listLine = /^\s+(?:[-*+]|\d+[.)])\s+/;
 
   function fallbackPrompt(node, media, attachments) {
-    // A light DOM clone would include unassigned children and miss shadow text.
-    // Walk rendered nodes without modifying the page or loading any resources.
     const skip = hidden + ',' + thinking + ',svg,mat-icon,.material-icons,.material-symbols-outlined,script,style,template,textarea,input,nav,aside,' +
       '[data-testid="message-actions"],.response-actions';
+    const deferred = node.matches(deferredQuery);
+    if (deferred && node.textContent.trim() && !node.shadowRoot &&
+        !node.querySelector('slot,a[href],img,[role="toolbar"]:not(.user-query-container),' + fileCard)) {
+      const originals = [...node.querySelectorAll('*')];
+      if (!originals.some(el => el.shadowRoot)) {
+        // Inert document: cloning cannot trigger custom elements or page requests.
+        const clone = document.implementation.createHTMLDocument('').importNode(node, true);
+        clone.querySelectorAll('*').forEach((el, i) => {
+          const source = originals[i];
+          if (source.matches(skip) || invisible(source, true) || queryAction(source) || (source.matches(controls) &&
+              (action(source.getAttribute('aria-label') || source.title) || action(source.textContent.trim())))) el.remove();
+          else if (el.localName === 'br') el.replaceWith('\n');
+        });
+        return escapeText(clone.textContent.trim());
+      }
+    }
+    // Preserve slots, links and file cards without exposing unassigned light DOM.
     function text(el) {
       if (el.nodeType === 3) return el.nodeValue;
-      if (el.nodeType !== 1 || el.matches(skip) || invisible(el)) return '';
+      if (el.nodeType !== 1 || el.matches(skip) || invisible(el, deferred || !!el.closest(deferredQuery))) return '';
+      if (queryAction(el)) return '';
       if (el.localName === 'br') return '\n';
       // File cards can live inside a toolbar excluded by the normal Markdown pass.
       if (el.matches(fileCard + ',img')) return markdown(el, new Set(), new Set(), media, attachments);
@@ -284,7 +308,7 @@ globalThis.threadPickDOM = (() => {
     const checked = new Map();
     function suppressed(n) {
       if (!n) return false;
-      if (!checked.has(n)) checked.set(n, invisible(n) || suppressed(parentOf(n)));
+      if (!checked.has(n)) checked.set(n, invisible(n, n.matches(deferredQuery)) || suppressed(parentOf(n)));
       return checked.get(n);
     }
     function visit(node) {

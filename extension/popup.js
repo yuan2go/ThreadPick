@@ -274,7 +274,8 @@ async function start() {
       await assertActive(tab);
       // activeTab also covers pages opened before installation or without the dock.
       const [frame] = await chrome.scripting.executeScript({
-        target: { tabId: tab.id }, files: ['adapters/dom.js'],
+        target: { tabId: tab.id }, files: target.platform === 'chatgpt' ?
+          ['adapters/dom.js', 'adapters/tree.js', 'adapters/upstream.js', 'adapters/chatgpt.js'] : ['adapters/dom.js'],
       });
       const [reply] = await chrome.scripting.executeScript({
         target: { tabId: tab.id, documentIds: [frame.documentId] },

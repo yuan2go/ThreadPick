@@ -60,6 +60,27 @@ try {
     const [d] = await Promise.all([page.waitForEvent('download'), click(label)]);
     return [d.suggestedFilename(), readFileSync(await d.path())];
   };
+  // Reproduce skipped rendering in Chromium without a live account or a synthetic innerText getter.
+  await page.setContent('<main style="overflow:auto;height:320px">' +
+    '<mat-progress-spinner style="display:block;visibility:hidden;width:0;height:0"></mat-progress-spinner>' +
+    '<user-query style="display:block;height:280px;visibility:hidden;content-visibility:auto">' +
+    '<span class="user-query-container">离屏测试</span></user-query>' +
+    '<model-response style="display:block;height:1800px">合成回答</model-response></main>');
+  for (const adapter of ['dom', 'gemini']) {
+    await page.addScriptTag({ path: resolve(process.env.EXTENSION_DIR || 'extension', 'adapters', adapter + '.js') });
+  }
+  const capture = await page.evaluate(async () => {
+    const main = document.querySelector('main'), prompt = document.querySelector('user-query');
+    main.scrollTop = 1200;
+    const before = [prompt.innerText, prompt.textContent, prompt.getBoundingClientRect().height, main.scrollTop];
+    const result = await window.threadPickGemini({ url: location.href }, () => {}, () => true);
+    return { before, after: main.scrollTop, messages: result.messages.map(m => m.content), issues: result.issues };
+  });
+  assert.deepEqual(capture.before, ['', '离屏测试', 280, 1200]);
+  assert.deepEqual(capture.messages, ['离屏测试', '合成回答']);
+  assert.deepEqual(capture.issues, []);
+  assert.equal(capture.after, 1200);
+  console.log('PASS Chromium: offscreen Gemini text, idle spinner and restored scroll position');
   await page.goto(root);
   await page.getByText('服务已连接').waitFor();
   await page.fill('#target', 'https://example.org/c/demo');
@@ -163,10 +184,19 @@ if (!executablePath || process.env.TEST_MV3) {
     const page = await ctx.newPage();
     await page.goto('chrome-extension://' + new URL(worker.url()).host + '/inspect.html');
     await page.click('[data-page="handoff"]');
+    const empty = page.locator('.relay-empty');
+    await empty.waitFor();
+    const cards = page.locator('#handoff .columns > article');
+    const heights = () => cards.evaluateAll(nodes => nodes.map(n => n.getBoundingClientRect().height));
+    const [left, right] = await heights();
+    assert.ok(left > 0 && left === right);
+    assert.equal(await empty.evaluate(n => getComputedStyle(n).borderTopStyle), 'dashed');
     await page.setInputFiles('#input', file(md));
     await page.getByText('已读取网页索引').waitFor();
     const editor = page.locator('#draft');
     await editor.waitFor();
+    assert(!(await empty.isVisible()));
+    assert.equal(new Set(await heights()).size, 1);
     assert((await editor.inputValue()).includes('怎样记录一盆薄荷'));
     await editor.fill('仅导出手工核对后的内容');
     const [download] = await Promise.all([page.waitForEvent('download'), page.click('#save')]);
@@ -175,6 +205,7 @@ if (!executablePath || process.env.TEST_MV3) {
     await page.getByText('截断').waitFor();
     assert(!(await editor.isVisible()));
     assert.equal(await editor.inputValue(), '');
+    assert(await empty.isVisible());
     await page.setInputFiles('#input', 'tests/fixtures/checkpoint-v02.json');
     await page.locator('#resume').waitFor();
     assert(!(await editor.isVisible()));
